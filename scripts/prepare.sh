@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified in wojo/dsv41-1214-2x-spark-4m-turbo (2026-12): PF_8K/KV_SPLIT=1 asset & image-hash integration.
 # Prepare two DGX Sparks to serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) with upstream TensorFold (ashhart/TensorFold):
 #   1. Preflight: docker, GPU, ssh to WORKER, CX7 link detection
 #   2. Engine image (zig/Dockerfile: tensorfold-dsv41, tf-dsv41, tf-dsv41-token-map, tf-dsv41-assets,
@@ -49,6 +50,7 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
   trap 'rm -rf -- "$ctx"' EXIT
   cp zig/Dockerfile "$ctx/Dockerfile"
+  [[ ! -f zig/pfdense-table.json ]] || cp zig/pfdense-table.json "$ctx/pfdense-table.json"
   mkdir -p "$ctx/patches-upstream"
   cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)

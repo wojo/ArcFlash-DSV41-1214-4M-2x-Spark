@@ -1,0 +1,676 @@
+From 2f71bbc3bbb69ead50a71be6753ddca55c855957 Mon Sep 17 00:00:00 2001
+From: ashhart <71890694+ashhart@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:30:00 +0000
+Subject: [PATCH] perf(dsv41/cuda): omit padding from negotiated split KV
+ prefill unions
+
+- Include prerequisite split-KV selection agreement scratch (eb96eaf33,
+  3672034a7 errdefer) so Exchange.agree is allocated and packed windows
+  pack rank 0's selection across ranks.
+- Reject unsplittable union rows that exceed staging capacity and unwind
+  partial allocations cleanly.
+- Record per-owner row counts in split KV union blocks and omit owner
+  padding on negotiated variable-length transports when compact exchange
+  saves bytes.
+- Gather and verify exact selection agreement across ranks before planning
+  compact prefill unions, keeping larger or unsupported unions padded.
+- Add union_compact mode and union_padding_saved accounting to the KV gate
+  and host unit tests.
+---
+ docs/environment.md                           |   2 +-
+ zig/src/families/deepseek_v41/cuda_kv.zig     |  93 +++++++----
+ zig/src/families/deepseek_v41/gate_kv.zig     |  21 ++-
+ zig/src/families/deepseek_v41/kv/split.zig    |  87 ++++++++++-
+ .../families/deepseek_v41/kv/split_test.zig   | 145 ++++++++++++++++++
+ .../deepseek_v41/kv/union_plan_test.zig       |  34 +++-
+ zig/src/families/deepseek_v41/tool_main.zig   |   2 +-
+ 7 files changed, 343 insertions(+), 41 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 0dd01d897..dfa017170 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -758,7 +758,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_BOOT_GROWTH_GIB` | a finite number from 0 (default existing budget) |
+ | `TF_DSV41_SERVE_DIP_GIB` | a finite number from 0 (default existing budget) |
+ | `TF_DSV41_BOOT_MEASURED` | auto or 1 or on or yes or true or 0 or off or no or false (case-insensitive) |
+-| `TF_DSV41_KV_SPLIT_COMPACT` | 0 or off or no or false or 1 or on or yes or true or force (case-insensitive) |
++| `TF_DSV41_KV_SPLIT_COMPACT` | 0 or off or no or false or 1 or on or yes or true or force (case-insensitive). On a negotiated variable-length transport, `1` also omits padding from host-planned CUDA prefill unions whose selections fit the shared scratch and match exactly across ranks. Larger unions use the padded exchange. History exchanges retain their existing layout. The CUDA KV gate reports `union_padding_saved` as avoided logical receive payload bytes. |
+ | `TF_DSV41_PREFILL_CHUNK` | a whole count 32..8064, a multiple of 16 (default automatic) |
+ | `TF_DSV41_FRONT_STAGE` | 0 or 1; `1` opens a CUDA DeepSeek-V4.1 TP rank as a headless front stage (layers 0..31, no LM head or DSpark) for disaggregated 3-node serving |
+ | `TF_DSV41_FRONT_ONCE` | 0 or 1; `1` stops `tf-dsv41 front-serve` after one client disconnect or connect timeout instead of re-entering the accept loop |
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index c2195010e..ec98d1284 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -191,6 +191,8 @@ pub const Kv = struct {
+     lens: ?cuda.DeviceBuffer = null,
+     /// TF_DSV41_KV_SPLIT_DEDUP's map and scratch (kv/split.zig Dedup)
+     dedup: ?cuda.DeviceBuffer = null,
++    /// Every rank's selections for packed exchanges (kv/split.zig Agree)
++    agree: ?cuda.DeviceBuffer = null,
+     /// TF_DSV41_KV_SPLIT_HISTORY: a union that fits the cap sends the slot's owned rows (kv/split.zig HistArgs)
+     hist: bool = false,
+     /// Last history union gathered into recv within the current segment (reused by shared-source index layers like L24/28/32/36).
+@@ -199,20 +201,24 @@ pub const Kv = struct {
+     /// the last union's row blocks when it took several (empty: one block); longpf.zig exchanges them block by block
+     blocks: std.ArrayList(kv.split.Block) = .empty,
+     block_phys: std.ArrayList(u32) = .empty,
+-    union_at: struct { comp: u64 = 0, send: u64 = 0, recv: u64 = 0 } = .{},
++    union_at: UnionBuffers = .{},
+     /// a union's pinned staging: the selection read back, the tokens and rows sent up (reused after the next drain)
+     pin_sel: ?cuda.HostBuffer = null,
+     pin_up: ?cuda.HostBuffer = null,
+     /// TF_DSV41_KV_MIRROR: each slot's first positions of every source whole on this rank (null: off)
+     mirror: ?Mirror = null,
+ 
+-    pub const Stats = struct { dense: u64 = 0, unions: u64 = 0, union_rows_max: u64 = 0, bytes: u64 = 0 };
++    pub const Stats = struct { dense: u64 = 0, unions: u64 = 0, union_rows_max: u64 = 0, bytes: u64 = 0, union_padding_saved: u64 = 0 };
++    const UnionBuffers = struct { comp: u64 = 0, send: u64 = 0, recv: u64 = 0, selection_agreed: bool = false };
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, ctx: *const cuda.Context, cfg: *const Config, o: Options, runner: *run.Runner, comm: tp.collective.Collective) !*Kv {
+         const world: u32 = @intCast(comm.world());
+         const k = try gpa.create(Kv);
+         errdefer gpa.destroy(k);
+         k.* = .{ .gpa = gpa, .layout = try kv.Layout.fromConfig(cfg, .{ .split = o.split and world > 1 }), .pool = undefined, .dev = undefined, .slot = undefined, .opts = o, .world = world, .rank = @intCast(comm.rank()), .comm = comm, .runner = runner };
++        errdefer if (k.lens) |*b| b.free();
++        errdefer if (k.dedup) |*b| b.free();
++        errdefer if (k.agree) |*b| b.free();
+         k.pool = try poolOf(gpa, &k.layout, o.tokens, k.rank, world);
+         errdefer k.pool.deinit();
+         k.slots = try gpa.alloc(*sessions.Slot, @max(o.slots, 1));
+@@ -234,9 +240,10 @@ pub const Kv = struct {
+             // the compact mode's transport agreement happens here, once, outside any graph
+             k.x = try kv.split.Exchange.init(comm, k.ops.kernels(), try kv.split.compactMode());
+             if ((try kv.split.dedupOn())) try k.initDedup(d, cfg.index_topk);
++            if (k.x.compact != .off) try k.initAgree(d, cfg.index_topk);
+             if ((try kv.split.historyOn())) {
+                 if (runner.kernels.ops.kv_hist == null) {
+-                    std.log.err("[tensorfold] TF_DSV41_KV_SPLIT_HISTORY=1: the kvsplit fatbin has no history kernels (rebuild it)", .{});
++                    if (!quiet) std.log.err("[tensorfold] TF_DSV41_KV_SPLIT_HISTORY=1: the kvsplit fatbin has no history kernels (rebuild it)", .{});
+                     return error.MissingKernel;
+                 }
+                 k.hist = true;
+@@ -245,6 +252,15 @@ pub const Kv = struct {
+         return k;
+     }
+ 
++    /// Every rank's selection of a row window (64 rows, the row graphs' cap; a larger window exchanges dense).
++    fn initAgree(k: *Kv, d: *const cuda.Driver, topk: u32) !void {
++        const entries = 64 * @as(u64, topk);
++        const buf = try cuda.DeviceBuffer.alloc(d, @intCast(4 * entries * k.world));
++        k.agree = buf;
++        k.x.agree = .{ .buf = buf.ptr, .entries = entries };
++        if (k.rank == 0) std.log.info("[tensorfold] split KV agree: rank 0's selection packed ({d} KiB)", .{buf.len >> 10});
++    }
++
+     /// The dedup scratch: a key map over every slot's rows (ratio 1), INT_MAX; entries for 64 rows (wider: no dedup).
+     fn initDedup(k: *Kv, d: *const cuda.Driver, topk: u32) !void {
+         if (k.runner.kernels.ops.kv_dedup == null) {
+@@ -285,6 +301,7 @@ pub const Kv = struct {
+         if (k.phys) |*b| b.free();
+         if (k.lens) |*b| b.free();
+         if (k.dedup) |*b| b.free();
++        if (k.agree) |*b| b.free();
+         if (k.pin_sel) |*b| b.free();
+         if (k.pin_up) |*b| b.free();
+         if (k.mirror) |*m| m.deinit();
+@@ -421,10 +438,17 @@ pub const Kv = struct {
+             if (m > 0 and m <= k.opts.union_cap / ((@as(u64, k.world) + 1) * block.Pool.row_bytes)) return k.historyOf(r, a, n, kk, m);
+         }
+         k.hist_cached = null;
+-        // the drain also ends the last union's async uploads, so its pinned staging is free again
++        const entries = n * kk;
++        const selected = try r.tensorAddr(a.sel);
++        const gathered = try k.x.gatherUnionSelection(selected, entries, r.stream.handle);
++        // the drain completes the selection gather and the last union's async uploads
+         try r.stream.synchronize();
+-        const sel = (try pinned(r.d, &k.pin_sel, n * kk * 4)).slice(i32)[0 .. n * kk];
+-        try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = try r.tensorAddr(a.sel), .len = sel.len * 4 }, 0, std.mem.sliceAsBytes(sel));
++        if (gathered != null) try k.comm.check();
++        const read_entries = if (gathered != null) entries * k.world else entries;
++        const readback = (try pinned(r.d, &k.pin_sel, 4 * read_entries)).slice(i32)[0..read_entries];
++        try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = gathered orelse selected, .len = 4 * read_entries }, 0, std.mem.sliceAsBytes(readback));
++        const sel = if (gathered != null) try kv.split.agreedUnionSelection(readback, entries) else readback;
++        const buf: UnionBuffers = .{ .comp = a.comp, .send = a.send, .recv = a.recv, .selection_agreed = gathered != null };
+         const table = try k.gpa.alloc(u32, k.slot.max_pages);
+         defer k.gpa.free(table);
+         for (table, 0..) |*t, i| t.* = k.slot.localTableAt(@intCast(i));
+@@ -434,22 +458,23 @@ pub const Kv = struct {
+             blocks.deinit(k.gpa);
+         }
+         try kv.split.planUnion(k.gpa, .{ .sel = sel, .k = kk, .table = table, .psh = a.psh, .world = k.world, .rank = k.rank, .row_bytes = block.Pool.row_bytes, .cap = k.opts.union_cap }, &blocks);
+-        if (blocks.items.len != 1) return k.keepBlocks(r, a.comp, a.send, a.recv, a.tok, kk, &blocks);
++        if (blocks.items.len != 1) return k.keepBlocks(r, buf, a.tok, kk, &blocks);
+         const b = blocks.items[0];
+-        if (k.phys == null or k.phys.?.len < 4 * b.phys.len) {
++        const lengths = k.x.unionLengths(b, block.Pool.row_bytes, buf.selection_agreed);
++        const phys_words = b.phys.len + if (lengths != null) @as(usize, k.world) else 0;
++        if (k.phys == null or k.phys.?.len < 4 * phys_words) {
+             if (k.phys) |*p| p.free();
+             k.phys = null;
+-            k.phys = try cuda.DeviceBuffer.alloc(r.d, @max(4 * b.phys.len, 256));
++            k.phys = try cuda.DeviceBuffer.alloc(r.d, @max(4 * phys_words, 256));
+         }
+-        const up = (try pinned(r.d, &k.pin_up, 4 * (b.phys.len + b.tokens.len))).slice(u32);
++        const up = (try pinned(r.d, &k.pin_up, 4 * (phys_words + b.tokens.len))).slice(u32);
+         @memcpy(up[0..b.phys.len], b.phys);
+-        @memcpy(up[b.phys.len..][0..b.tokens.len], std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b.tokens)));
+-        try cuda.DeviceBuffer.uploadAsync(k.phys.?, 0, std.mem.sliceAsBytes(up[0..b.phys.len]), r.stream.handle);
+-        try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = a.tok, .len = 4 * b.tokens.len }, 0, std.mem.sliceAsBytes(up[b.phys.len..][0..b.tokens.len]), r.stream.handle);
+-        try k.x.unionBlock(a.comp, block.Pool.row_bytes, k.phys.?.ptr, b.m, a.send, a.recv, r.stream.handle);
+-        k.stats.unions += 1;
+-        k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, b.m) * k.world);
+-        k.stats.bytes += @as(u64, b.m) * block.Pool.row_bytes * k.world;
++        if (lengths) |l| @memcpy(up[b.phys.len..phys_words], l.lengths[0..k.world]);
++        const token_words = up[phys_words..][0..b.tokens.len];
++        @memcpy(token_words, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b.tokens)));
++        try cuda.DeviceBuffer.uploadAsync(k.phys.?, 0, std.mem.sliceAsBytes(up[0..phys_words]), r.stream.handle);
++        try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = a.tok, .len = 4 * b.tokens.len }, 0, std.mem.sliceAsBytes(token_words), r.stream.handle);
++        try k.sendUnion(r, buf, b, k.phys.?.ptr, lengths);
+     }
+ 
+     /// The union by history (TF_DSV41_KV_SPLIT_HISTORY): no selection read back, no plan, no drain; M rows an owner.
+@@ -476,9 +501,7 @@ pub const Kv = struct {
+         }
+         try k.x.history(h, a.recv, r.stream.handle);
+         k.hist_cached = cache_key;
+-        k.stats.unions += 1;
+-        k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, m) * k.world);
+-        k.stats.bytes += @as(u64, m) * block.Pool.row_bytes * k.world;
++        k.recordUnion(m, null);
+     }
+ 
+     /// A pinned staging buffer of at least `len` bytes (grown, never shrunk).
+@@ -496,10 +519,11 @@ pub const Kv = struct {
+     }
+ 
+     /// A union of several row blocks: every block's rows and tokens uploaded once; exchanges wait for `fetchBlock`.
+-    fn keepBlocks(k: *Kv, r: *run.Runner, comp: u64, send: u64, recv: u64, tok: u64, kk: u32, blocks: *std.ArrayList(kv.split.Block)) !void {
++    fn keepBlocks(k: *Kv, r: *run.Runner, buf: UnionBuffers, tok: u64, kk: u32, blocks: *std.ArrayList(kv.split.Block)) !void {
+         k.block_phys.clearRetainingCapacity();
+         for (blocks.items) |b| {
+             try k.block_phys.appendSlice(k.gpa, b.phys);
++            if (k.x.unionLengths(b, block.Pool.row_bytes, buf.selection_agreed)) |l| try k.block_phys.appendSlice(k.gpa, l.lengths[0..k.world]);
+             try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = tok + 4 * @as(u64, b.a) * kk, .len = 4 * b.tokens.len }, 0, std.mem.sliceAsBytes(b.tokens));
+         }
+         const bytes = 4 * k.block_phys.items.len;
+@@ -509,7 +533,7 @@ pub const Kv = struct {
+             k.phys = try cuda.DeviceBuffer.alloc(r.d, @max(bytes, 256));
+         }
+         try cuda.DeviceBuffer.upload(k.phys.?, 0, std.mem.sliceAsBytes(k.block_phys.items));
+-        k.union_at = .{ .comp = comp, .send = send, .recv = recv };
++        k.union_at = buf;
+         std.mem.swap(std.ArrayList(kv.split.Block), &k.blocks, blocks);
+     }
+ 
+@@ -517,12 +541,29 @@ pub const Kv = struct {
+     pub fn fetchBlock(k: *Kv, r: *run.Runner, j: usize) !void {
+         k.hist_cached = null;
+         var off: u64 = 0;
+-        for (k.blocks.items[0..j]) |b| off += b.phys.len;
++        for (k.blocks.items[0..j]) |b| off += b.phys.len + if (k.x.unionLengths(b, block.Pool.row_bytes, k.union_at.selection_agreed) != null) @as(u64, k.world) else 0;
+         const b = k.blocks.items[j];
+-        try k.x.unionBlock(k.union_at.comp, block.Pool.row_bytes, k.phys.?.ptr + 4 * off, b.m, k.union_at.send, k.union_at.recv, r.stream.handle);
++        const lengths = k.x.unionLengths(b, block.Pool.row_bytes, k.union_at.selection_agreed);
++        try k.sendUnion(r, k.union_at, b, k.phys.?.ptr + 4 * off, lengths);
++    }
++
++    fn sendUnion(k: *Kv, r: *run.Runner, buf: UnionBuffers, b: kv.split.Block, phys: u64, lengths: ?kv.split.UnionLengths) !void {
++        if (lengths != null) {
++            try k.x.unionBlockCompact(buf.comp, block.Pool.row_bytes, phys, b, phys + 4 * b.phys.len, buf.send, buf.recv, r.stream.handle);
++        } else {
++            try k.x.unionBlock(buf.comp, block.Pool.row_bytes, phys, b.m, buf.send, buf.recv, r.stream.handle);
++        }
++        k.recordUnion(b.m, lengths);
++    }
++
++    fn recordUnion(k: *Kv, m: u32, lengths: ?kv.split.UnionLengths) void {
++        const rows = @as(u64, m) * k.world;
++        const padded = rows * block.Pool.row_bytes;
++        const actual = if (lengths) |l| l.bytes else padded;
+         k.stats.unions += 1;
+-        k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, b.m) * k.world);
+-        k.stats.bytes += @as(u64, b.m) * block.Pool.row_bytes * k.world;
++        k.stats.union_rows_max = @max(k.stats.union_rows_max, rows);
++        k.stats.bytes += actual;
++        k.stats.union_padding_saved += padded - actual;
+     }
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/gate_kv.zig b/zig/src/families/deepseek_v41/gate_kv.zig
+index b7967d8fd..facf562ce 100644
+--- a/zig/src/families/deepseek_v41/gate_kv.zig
++++ b/zig/src/families/deepseek_v41/gate_kv.zig
+@@ -1,4 +1,4 @@
+-//! `tf-dsv41 kv MODE PACK REF OUT` (a process a rank): the KV pool's paged / split / compact / park checks.
++//! `tf-dsv41 kv MODE PACK REF OUT` (a process a rank): the KV pool's paged, split, compact, union and park checks.
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+@@ -7,7 +7,7 @@ const model = @import("cuda_model.zig");
+ const block = @import("block.zig");
+ const Value = std.json.Value;
+ 
+-pub const Mode = enum { paged, split, compact, park };
++pub const Mode = enum { paged, split, compact, union_compact, park };
+ 
+ fn sha(bytes: []const u8) [64]u8 {
+     var d: [32]u8 = undefined;
+@@ -56,9 +56,14 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, mode_name: []const u8, pack: []c
+     try environment.check("TF_DSV41_KV_CHECK_POOL_TOKENS", pool_tokens);
+     try put("TF_DSV41_POOL_TOKENS", pool_tokens orelse "16384");
+     try put("TF_DSV41_BOOT_MEASURED", "0");
+-    const split = mode == .split or mode == .compact or (mode == .park and std.mem.eql(u8, envOr("TF_DSV41_KV_CHECK_PARK", "pool"), "split"));
++    const split = mode == .split or mode == .compact or mode == .union_compact or (mode == .park and std.mem.eql(u8, envOr("TF_DSV41_KV_CHECK_PARK", "pool"), "split"));
+     try put("TF_DSV41_KV_SPLIT", if (split) "1" else "0");
+-    try put("TF_DSV41_KV_SPLIT_COMPACT", if (mode == .compact) "force" else "0");
++    try put("TF_DSV41_KV_SPLIT_COMPACT", switch (mode) {
++        .compact => "force",
++        .union_compact => "1",
++        else => "0",
++    });
++    if (mode == .union_compact) try put("TF_DSV41_KV_SPLIT_HISTORY", "0");
+     if (mode == .park) try put("TF_DSV41_SESSION_DISK", try std.fmt.allocPrint(a, "{s}/disk-r{d}", .{ out, rank }));
+     if (environment.rawText("TF_DSV41_KV_CHECK_TOPP")) |text| {
+         try environment.check("TF_DSV41_KV_CHECK_TOPP", text);
+@@ -88,7 +93,13 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, mode_name: []const u8, pack: []c
+         all_ok = all_ok and ok;
+         try ss.reset();
+     }
+-    if (m.f.kv) |kx| try log.writer.print("{{\"rank\": {d}, \"exchanges\": {{\"dense\": {d}, \"unions\": {d}, \"union_rows_max\": {d}, \"bytes\": {d}}}}}\n", .{ rank, kx.stats.dense, kx.stats.unions, kx.stats.union_rows_max, kx.stats.bytes });
++    if (m.f.kv) |kx| {
++        try log.writer.print("{{\"rank\": {d}, \"exchanges\": {{\"dense\": {d}, \"unions\": {d}, \"union_rows_max\": {d}, \"bytes\": {d}, \"union_padding_saved\": {d}}}}}\n", .{ rank, kx.stats.dense, kx.stats.unions, kx.stats.union_rows_max, kx.stats.bytes, kx.stats.union_padding_saved });
++        if (mode == .union_compact and kx.stats.union_padding_saved == 0) {
++            std.debug.print("rank {d}: no transport-eligible union omitted any padding\n", .{rank});
++            all_ok = false;
++        }
++    }
+     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/kv-rank{d}.jsonl", .{ out, rank }), .data = log.written() });
+     std.debug.print("{s} kv {s} rank {d}: {d} prompt(s)\n", .{ if (all_ok) "PASS" else "FAIL", mode_name, rank, dirs.items.len });
+     return if (all_ok) 0 else 1;
+diff --git a/zig/src/families/deepseek_v41/kv/split.zig b/zig/src/families/deepseek_v41/kv/split.zig
+index 557ecc456..8d50bbf6d 100644
+--- a/zig/src/families/deepseek_v41/kv/split.zig
++++ b/zig/src/families/deepseek_v41/kv/split.zig
+@@ -93,6 +93,18 @@ pub const Dedup = struct {
+     }
+ };
+ 
++/// Every rank's top-k selection of a packed window, gathered [W, entries] int32; every rank packs rank 0's.
++pub const Agree = struct {
++    buf: u64,
++    entries: u64,
++
++    /// A window whose selection fits the scratch; larger windows use dense exchange.
++    pub fn covers(g: Agree, a: PackArgs) bool {
++        const n = @as(u64, a.rows) * a.k;
++        return n > 0 and n <= g.entries;
++    }
++};
++
+ /// TF_DSV41_KV_SPLIT_DEDUP=1: packed exchanges send each slot's unique rows (default off).
+ pub fn dedupOn() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT_DEDUP", false);
+@@ -332,6 +344,7 @@ pub const Block = struct {
+     a: u32,
+     b: u32,
+     m: u32,
++    owner_rows: [max_world]u32,
+     phys: []u32,
+     tokens: []i32,
+ 
+@@ -362,6 +375,11 @@ pub const max_world = 8;
+ pub fn planUnion(gpa: std.mem.Allocator, in: UnionIn, out: *std.ArrayList(Block)) !void {
+     if (in.world < 1 or in.world > max_world or in.rank >= in.world) return error.BadWorld;
+     const rows: u32 = @intCast(in.sel.len / in.k);
++    const first = out.items.len;
++    errdefer {
++        for (out.items[first..]) |*blk| blk.deinit(gpa);
++        out.shrinkRetainingCapacity(first);
++    }
+     // a row's mark, then its index + 1 in its owner's list (every row a selection names is in the table's pages)
+     const seen = try gpa.alloc(u32, in.table.len << @intCast(in.psh));
+     defer gpa.free(seen);
+@@ -384,13 +402,17 @@ fn planRange(gpa: std.mem.Allocator, in: UnionIn, seen: []u32, a: u32, b: u32, o
+     };
+     var m: u32 = 1;
+     for (sizes[0..in.world]) |sz| m = @max(m, sz);
+-    if (@as(u64, in.world + 1) * m * in.row_bytes > in.cap and b - a > 1) {
++    if (@as(u64, in.world + 1) * m * in.row_bytes > in.cap) {
++        if (b - a <= 1) return error.UnionCapTooSmall;
+         const h = a + (b - a) / 2;
+         try planRange(gpa, in, seen, a, h, out);
+         return planRange(gpa, in, seen, h, b, out);
+     }
+-    var blk: Block = .{ .a = a, .b = b, .m = m, .phys = try gpa.alloc(u32, m), .tokens = try gpa.alloc(i32, part.len) };
+-    errdefer blk.deinit(gpa);
++    const phys = try gpa.alloc(u32, m);
++    errdefer gpa.free(phys);
++    const tokens = try gpa.alloc(i32, part.len);
++    errdefer gpa.free(tokens);
++    const blk: Block = .{ .a = a, .b = b, .m = m, .owner_rows = sizes, .phys = phys, .tokens = tokens };
+     @memset(blk.phys, 0); // padding: any stored row
+     const mask = (@as(u32, 1) << @intCast(in.psh)) - 1;
+     for (seen, 0..) |x, t| if (x != 0 and ownerOf(@intCast(t), in.psh, in.world) == in.rank) {
+@@ -422,6 +444,19 @@ pub fn compactMode() error{InvalidEnvironment}!Compact {
+     return parseCompact(@import("sys").environment.Process.get(.{}, compact_env) orelse "");
+ }
+ 
++pub const UnionLengths = struct { lengths: [max_world]u32 = @splat(0), bytes: u64 = 0 };
++
++/// The gathered logical rows must match in order, including duplicates and masked entries.
++pub fn agreedUnionSelection(gathered: []const i32, entries: usize) error{UnionSelectionMismatch}![]const i32 {
++    std.debug.assert(entries > 0 and gathered.len >= entries and gathered.len % entries == 0);
++    const first = gathered[0..entries];
++    var at = entries;
++    while (at < gathered.len) : (at += entries) {
++        if (!std.mem.eql(i32, first, gathered[at..][0..entries])) return error.UnionSelectionMismatch;
++    }
++    return first;
++}
++
+ /// The exchange itself: kernels to fill the send buffer, the communicator's all-gather to fill the receive buffer.
+ pub const Exchange = struct {
+     comm: tp.Collective,
+@@ -431,6 +466,8 @@ pub const Exchange = struct {
+     var_ok: bool = false,
+     /// TF_DSV41_KV_SPLIT_DEDUP's scratch (null: off)
+     dedup: ?Dedup = null,
++    /// The gathered selections (null: the caller gives every rank the same selection, as the host tests do)
++    agree: ?Agree = null,
+ 
+     /// An exchange under `mode`; every rank calls it alike outside graphs (`on` asks the communicator once).
+     pub fn init(comm: tp.Collective, kernels: Kernels, mode: Compact) !Exchange {
+@@ -445,11 +482,18 @@ pub const Exchange = struct {
+     /// The window's exchange as the knob says: densePacked where `packs`, else dense (a.lens unused then).
+     pub fn window(x: Exchange, a: PackArgs, recv: DevicePtr, stream: Stream) !void {
+         if (x.packs(@as(u64, a.rows) * a.k * a.row_bytes)) {
+-            if (x.dedup) |d| if (x.kernels.vtable.dedup) |f| if (d.covers(a)) {
+-                try f(x.kernels.ptr, d.args(a), stream);
+-                return x.comm.allGatherV(a.send, recv, @as(usize, a.rows) * a.k * a.row_bytes, a.lens, .u8, stream);
++            var p = a;
++            if (x.agree) |g| {
++                if (!g.covers(a)) return x.dense(a.dense(), recv, stream);
++                // places and lengths count each owner's entries: ranks whose top-k differs at a tie share rank 0's
++                try x.comm.allGather(a.sel, g.buf, 4 * @as(usize, a.rows) * a.k, .u8, stream);
++                p.sel = g.buf;
++            }
++            if (x.dedup) |d| if (x.kernels.vtable.dedup) |f| if (d.covers(p)) {
++                try f(x.kernels.ptr, d.args(p), stream);
++                return x.comm.allGatherV(p.send, recv, @as(usize, p.rows) * p.k * p.row_bytes, p.lens, .u8, stream);
+             };
+-            return x.densePacked(a, recv, stream);
++            return x.densePacked(p, recv, stream);
+         }
+         return x.dense(a.dense(), recv, stream);
+     }
+@@ -485,4 +529,33 @@ pub const Exchange = struct {
+         try x.kernels.vtable.gather(x.kernels.ptr, base, row_bytes, phys, m, send, stream);
+         try x.comm.allGather(send, recv, @as(usize, m) * row_bytes, .u8, stream);
+     }
++
++    /// The shared shape alone decides whether every rank joins this fixed-size gather before planning.
++    pub fn gatherUnionSelection(x: Exchange, selection: DevicePtr, entries: usize, stream: Stream) !?DevicePtr {
++        if (x.compact != .on or !x.var_ok) return null;
++        const agree = x.agree orelse return null;
++        if (entries == 0 or entries > agree.entries) return null;
++        try x.comm.allGather(selection, agree.buf, @sizeOf(i32) * entries, .u8, stream);
++        return agree.buf;
++    }
++
++    /// Omit padding only after exact selection agreement and when the negotiated transport saves bytes.
++    pub fn unionLengths(x: Exchange, b: Block, row_bytes: u32, selection_agreed: bool) ?UnionLengths {
++        const stride = @as(u64, b.m) * row_bytes;
++        if (!selection_agreed or x.compact != .on or stride > std.math.maxInt(i32) or !x.packs(stride)) return null;
++        const world = x.comm.world();
++        var plan: UnionLengths = .{};
++        for (b.owner_rows[0..world], plan.lengths[0..world]) |rows, *length| {
++            length.* = rows * row_bytes;
++            plan.bytes += length.*;
++        }
++        return if (plan.bytes < stride * world) plan else null;
++    }
++
++    /// Keep the original rank stride and token indices, but gather and send only the rows they reference.
++    pub fn unionBlockCompact(x: Exchange, base: u64, row_bytes: u32, phys: DevicePtr, b: Block, lens: DevicePtr, send: DevicePtr, recv: DevicePtr, stream: Stream) !void {
++        const owned = b.owner_rows[x.comm.rank()];
++        if (owned > 0) try x.kernels.vtable.gather(x.kernels.ptr, base, row_bytes, phys, owned, send, stream);
++        try x.comm.allGatherV(send, recv, @as(usize, b.m) * row_bytes, lens, .u8, stream);
++    }
+ };
+diff --git a/zig/src/families/deepseek_v41/kv/split_test.zig b/zig/src/families/deepseek_v41/kv/split_test.zig
+index 264812d77..abe0c7d63 100644
+--- a/zig/src/families/deepseek_v41/kv/split_test.zig
++++ b/zig/src/families/deepseek_v41/kv/split_test.zig
+@@ -98,6 +98,51 @@ fn rank(comm: tp.Collective, me: u32, ctx: *const Ctx) anyerror!void {
+             for (row, 0..) |b, j| try testing.expectEqual(value(2, @intCast(t), j), b);
+         }
+     }
++
++    // The first owner has three rows, the second one, and (in a three-rank run) the third has none.
++    const selected = [_]i32{ -1, 1, 1, 34, 2, 0 };
++    var compact = try split.Exchange.init(comm, hk.kernels(), .on);
++    try testing.expectEqual(@as(?u64, null), try compact.gatherUnionSelection(@intFromPtr(&selected), selected.len, null));
++    var gathered: [tp.host.max_ranks * selected.len]i32 = undefined;
++    compact.agree = .{ .buf = @intFromPtr(&gathered), .entries = selected.len };
++    try testing.expectEqual(@as(?u64, null), try compact.gatherUnionSelection(@intFromPtr(&selected), selected.len + 1, null));
++    const all = gathered[0 .. W * selected.len];
++    // Changing a mask to a repeated row keeps the owner counts. Adding a new row changes the lengths, but keeps M.
++    for ([_]i32{ 1, 35 }) |replacement| {
++        var different = selected;
++        if (me == W - 1) different[0] = replacement;
++        try testing.expectEqual(@as(?u64, @intFromPtr(&gathered)), try compact.gatherUnionSelection(@intFromPtr(&different), selected.len, null));
++        try testing.expectError(error.UnionSelectionMismatch, split.agreedUnionSelection(all, selected.len));
++    }
++    try testing.expectEqual(@as(?u64, @intFromPtr(&gathered)), try compact.gatherUnionSelection(@intFromPtr(&selected), selected.len, null));
++    const agreed = try split.agreedUnionSelection(all, selected.len);
++    try testing.expectEqualSlices(i32, &selected, agreed);
++    const index = blocks.items.len;
++    try split.planUnion(gpa, .{ .sel = agreed, .k = selected.len, .table = &table2, .psh = psh, .world = W, .rank = me, .row_bytes = rb, .cap = 3 * 4 * rb }, &blocks);
++    try testing.expectEqual(index + 1, blocks.items.len);
++    const blk = blocks.items[index];
++    try testing.expectEqual(@as(?split.UnionLengths, null), compact.unionLengths(blk, rb, false));
++    const lengths = compact.unionLengths(blk, rb, true) orelse return error.MissingCompactUnion;
++    try testing.expectEqual(@as(u64, 4 * rb), lengths.bytes);
++    var dense_send: [3 * rb]u8 = undefined;
++    var dense_recv: [tp.host.max_ranks * 3 * rb]u8 = undefined;
++    try x.unionBlock(base, rb, @intFromPtr(blk.phys.ptr), blk.m, @intFromPtr(&dense_send), @intFromPtr(&dense_recv), null);
++    var compact_send: [3 * rb]u8 = @splat(0xcc);
++    var compact_recv: [tp.host.max_ranks * 3 * rb]u8 = @splat(0xcc);
++    try compact.unionBlockCompact(base, rb, @intFromPtr(blk.phys.ptr), blk, @intFromPtr(&lengths.lengths), @intFromPtr(&compact_send), @intFromPtr(&compact_recv), null);
++    for (selected, blk.tokens) |t, o| {
++        if (t < 0) {
++            try testing.expectEqual(@as(i32, -1), o);
++            continue;
++        }
++        const at = @as(usize, @intCast(o)) * rb;
++        try testing.expectEqualSlices(u8, dense_recv[at..][0..rb], compact_recv[at..][0..rb]);
++        for (compact_recv[at..][0..rb], 0..) |v, i| try testing.expectEqual(value(2, @intCast(t), i), v);
++    }
++    for (lengths.lengths[0..W], 0..) |used, owner| {
++        for (compact_recv[owner * 3 * rb + used ..][0 .. 3 * rb - used]) |v| try testing.expectEqual(@as(u8, 0xcc), v);
++    }
++    for (compact_send[lengths.lengths[me]..]) |v| try testing.expectEqual(@as(u8, 0xcc), v);
+ }
+ 
+ test "split == replicated: dense row-mode and capped union exchanges on two and three ranks" {
+@@ -317,6 +362,106 @@ test "packed == dedup == dense == replicated, history union: 1 / 6 / 16 rows x K
+     try tp.host.runWith(2, .{ .var_refuse = 1 }, &PCtx{ .seed = 3, .refuse = 1 }, packedRank);
+ }
+ 
++// -- packed exchange, ranks whose own top-k selections differ at a tie ---------------------------------------------
++
++/// Rank me's own selection: rank 0's, but for entries that a rank above 0 moves one page on (another owner).
++fn tieSel(sel: []i32, rows: u32, fpsh: u32, me: u32, every: usize) void {
++    if (me == 0) return;
++    for (sel, 0..) |*t, i| {
++        if (i % every != 3 or t.* < 0) continue;
++        const moved = @as(u32, @intCast(t.*)) + (@as(u32, 1) << @intCast(fpsh));
++        if (moved < rows) t.* = @intCast(moved);
++    }
++}
++
++const ACtx = struct { agree: bool };
++
++fn tieRank(comm: tp.Collective, me: u32, ctx: *const ACtx) anyerror!void {
++    const gpa = testing.allocator;
++    const W = comm.world();
++    var pool = try sessions.Pool.init(gpa, .{ .families = &pfams, .page = page }, 96 * page, W, me);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(gpa, &pool);
++    defer host.deinit();
++    const lens = [_]u64{ 11 * page + 5, 3 * page, 17 * page + 40 };
++    var slots: [3]*sessions.Slot = undefined;
++    for (&slots, lens) |*s, n| {
++        s.* = try pool.newSlot(24 * page);
++        try s.*.ensure(n);
++    }
++    const per: u32 = page / pfams[0].ratio;
++    const fpsh: u32 = std.math.log2_int(u32, per);
++    for (slots, 0..) |s, si| for (s.mapped(), 0..) |pg, k| {
++        if (!pool.owns(pg)) continue;
++        const v = host.pageOf(0, pool.localPage(pg));
++        for (0..per) |r| for (0..rb) |i| {
++            v[r * rb + i] = pvalue(0, si, k * per + r, i);
++        };
++    };
++    const pts = 24;
++    var tables: [3 * pts]i32 = undefined;
++    for (slots, 0..) |s, si| for (0..pts) |k| {
++        tables[si * pts + k] = @intCast(s.localTableAt(@intCast(k)));
++    };
++    var prng = std.Random.DefaultPrng.init(7);
++    const rnd = prng.random();
++    const R = 6;
++    const K = 512;
++    const n = R * K;
++    var rslot: [R]i32 = undefined;
++    for (&rslot, 0..) |*s, r| s.* = @intCast(r % 3);
++    const want = try gpa.alloc(i32, n); // rank 0's selection
++    defer gpa.free(want);
++    for (want, 0..) |*t, i| {
++        const rows: u32 = @intCast(lens[@intCast(rslot[i / K])] / pfams[0].ratio);
++        t.* = if (rnd.uintLessThan(u32, 8) == 0) -1 else @intCast(rnd.uintLessThan(u32, rows));
++    }
++    const own = try gpa.dupe(i32, want);
++    defer gpa.free(own);
++    for (0..R) |r| tieSel(own[r * K ..][0..K], @intCast(lens[@intCast(rslot[r])] / pfams[0].ratio), fpsh, me, 37);
++    const g = try gpa.alloc(i32, W * n);
++    defer gpa.free(g);
++    const send = try gpa.alloc(u8, n * rb);
++    defer gpa.free(send);
++    const recv = try gpa.alloc(u8, W * n * rb);
++    defer gpa.free(recv);
++    @memset(recv, 0xEE);
++    const tok = try gpa.alloc(i32, n);
++    defer gpa.free(tok);
++    var plens: [split.max_world]i32 = @splat(-7);
++    var hk: split.HostKernels = .{};
++    var x = try split.Exchange.init(comm, hk.kernels(), .force);
++    if (ctx.agree) x.agree = .{ .buf = @intFromPtr(g.ptr), .entries = n };
++    const da: split.DenseArgs = .{ .sel = @intFromPtr(own.ptr), .rows = R, .k = K, .table = @intFromPtr(&tables), .pts = pts, .rslot = @intFromPtr(&rslot), .psh = fpsh, .base = @intFromPtr(host.tensors[0].ptr), .row_bytes = rb, .world = W, .send = @intFromPtr(send.ptr), .tok = @intFromPtr(tok.ptr) };
++    const pa = split.PackArgs.of(da, me, @intFromPtr(&plens));
++    // planted fault: each rank packs its own selection; the host transport refuses the unequal lengths, RoCE does not
++    if (!ctx.agree) {
++        x.window(pa, @intFromPtr(recv.ptr), null) catch |e| return testing.expect(e == error.Invalid or e == error.Aborted);
++        return error.TestUnexpectedResult;
++    }
++    try x.window(pa, @intFromPtr(recv.ptr), null);
++    var count: [split.max_world]u32 = @splat(0);
++    for (want, tok, 0..) |t, o, i| {
++        if (t < 0) {
++            try testing.expectEqual(@as(i32, -1), o);
++            continue;
++        }
++        const ow = split.ownerOf(@intCast(t), fpsh, W);
++        try testing.expectEqual(@as(i32, @intCast(ow * n + count[ow])), o);
++        count[ow] += 1;
++        const row = recv[@as(usize, @intCast(o)) * rb ..][0..rb];
++        for (row, 0..) |b, j| try testing.expectEqual(pvalue(0, @intCast(rslot[i / K]), @intCast(t), j), b);
++    }
++    for (0..W) |o| try testing.expectEqual(@as(i32, @intCast(count[o] * rb)), plens[o]);
++}
++
++test "packed exchange: ranks whose selections differ read rank 0's rows; packing their own, the lengths differ" {
++    for ([_]u32{ 2, 3 }) |w| {
++        try tp.host.run(w, &ACtx{ .agree = true }, tieRank);
++        try tp.host.run(w, &ACtx{ .agree = false }, tieRank);
++    }
++}
++
+ test "TF_DSV41_KV_SPLIT_COMPACT values" {
+     try testing.expectEqual(split.Compact.off, try split.parseCompact(""));
+     try testing.expectEqual(split.Compact.off, try split.parseCompact("0"));
+diff --git a/zig/src/families/deepseek_v41/kv/union_plan_test.zig b/zig/src/families/deepseek_v41/kv/union_plan_test.zig
+index 23b43942c..00c2cc5ba 100644
+--- a/zig/src/families/deepseek_v41/kv/union_plan_test.zig
++++ b/zig/src/families/deepseek_v41/kv/union_plan_test.zig
+@@ -41,7 +41,7 @@ fn refRange(gpa: std.mem.Allocator, in: split.UnionIn, a: u32, b: u32, out: *std
+         lists[at[r]] = t;
+         at[r] += 1;
+     }
+-    var blk: split.Block = .{ .a = a, .b = b, .m = m, .phys = try gpa.alloc(u32, m), .tokens = try gpa.alloc(i32, part.len) };
++    var blk: split.Block = .{ .a = a, .b = b, .m = m, .owner_rows = sizes, .phys = try gpa.alloc(u32, m), .tokens = try gpa.alloc(i32, part.len) };
+     errdefer blk.deinit(gpa);
+     const mask = (@as(u32, 1) << @intCast(in.psh)) - 1;
+     const mine = lists[starts[in.rank]..][0..sizes[in.rank]];
+@@ -99,6 +99,7 @@ fn expectSame(in: split.UnionIn, want_blocks: ?usize) !void {
+         try testing.expectEqual(r.a, g.a);
+         try testing.expectEqual(r.b, g.b);
+         try testing.expectEqual(r.m, g.m);
++        try testing.expectEqual(r.owner_rows, g.owner_rows);
+         try testing.expectEqualSlices(u32, r.phys, g.phys);
+         try testing.expectEqualSlices(i32, r.tokens, g.tokens);
+     }
+@@ -132,3 +133,34 @@ test "union plan == the sort-and-search plan: 7K, 184K and 1M contexts (1M cappe
+     for (table, 0..) |*t, i| t.* = @intCast(i);
+     try expectSame(.{ .sel = sel, .k = 512, .table = table, .psh = psh, .world = 2, .rank = 1, .row_bytes = 584, .cap = 3 * 300 * 584 }, null);
+ }
++
++test "union cap rejects an unsplittable row and preserves blocks from previous plans" {
++    const gpa = testing.allocator;
++    const sel = [_]i32{ 3, -1, 3, 1, -1, 0 };
++    var in: split.UnionIn = .{
++        .sel = &sel,
++        .k = 3,
++        .table = &.{ 3, 5 },
++        .psh = 1,
++        .world = 2,
++        .rank = 0,
++        .row_bytes = 584,
++        .cap = 3 * 2 * 584,
++    };
++    var blocks: std.ArrayList(split.Block) = .empty;
++    defer {
++        for (blocks.items) |*blk| blk.deinit(gpa);
++        blocks.deinit(gpa);
++    }
++    try split.planUnion(gpa, in, &blocks);
++    try testing.expectEqual(@as(usize, 1), blocks.items.len);
++    try testing.expectEqual(@as(u32, 2), blocks.items[0].m);
++    try testing.expectEqualSlices(u32, &.{ 6, 7 }, blocks.items[0].phys);
++    try testing.expectEqualSlices(i32, &.{ 2, -1, 2, 1, -1, 0 }, blocks.items[0].tokens);
++
++    // The first half fits; the second half still needs two rows on rank 0 after splitting.
++    in.cap = 3 * 584;
++    try testing.expectError(error.UnionCapTooSmall, split.planUnion(gpa, in, &blocks));
++    try testing.expectEqual(@as(usize, 1), blocks.items.len);
++    try testing.expectEqualSlices(i32, &.{ 2, -1, 2, 1, -1, 0 }, blocks.items[0].tokens);
++}
+diff --git a/zig/src/families/deepseek_v41/tool_main.zig b/zig/src/families/deepseek_v41/tool_main.zig
+index 01841b238..1556a48e0 100644
+--- a/zig/src/families/deepseek_v41/tool_main.zig
++++ b/zig/src/families/deepseek_v41/tool_main.zig
+@@ -35,7 +35,7 @@ const usage =
+     \\                   1 / 8 / 32 / 64, the serving pool's batch times, idle and with spinning cores; no GPU)
+     \\       tf-dsv41 aot-needs SIGS OUT (host only: every Triton variant the served config (env) can launch, for
+     \\                   recipe/triton_fill.py compile; SIGS from its `sigs`)
+-    \\       tf-dsv41 kv paged|split|compact|park PACK REF OUT (a rank of TP=2 on the paged pool vs the pool reference)
++    \\       tf-dsv41 kv paged|split|compact|union_compact|park PACK REF OUT (a rank of TP=2 on the paged pool vs the pool reference)
+     \\       tf-dsv41 forward-digests PACK REF OUT (our forward vs recipe/dsv41_forward_digests.py's run, one GPU)
+     \\       tf-dsv41 decode-tp PACK REF OUT (one NCCL rank, against matching-world reference tokens and digests)
+     \\       tf-dsv41 follow PACK ASSETS (a served model's rank > 0: rank 0's forward operations until it stops)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -599,7 +599,7 @@ class PreparedState(ScriptTest):
                 self.assertChanges({key: value})
 
     def test_pool_and_slots_change_marker(self):
-        for key, value in (("CONTEXT", "32768"), ("POOL_TOKENS", "1048576"), ("KV_SPLIT", "1"), ("PARALLEL", "6")):
+        for key, value in (("CONTEXT", "32768"), ("POOL_TOKENS", "1048576"), ("KV_SPLIT", "0"), ("PARALLEL", "6")):
             with self.subTest(key=key):
                 self.assertChanges({key: value})
 
@@ -733,7 +733,7 @@ class OldestPrefill(ScriptTest):
 
     def test_optional_share_and_precedence(self):
         for extra, want in [
-            ({}, []),
+            ({}, ["TF_DSV41_PREFILL_OLDEST_PCT=0"]),
             ({"PREFILL_OLDEST_PCT": ""}, []),
             ({"PREFILL_OLDEST_PCT": "0"}, ["TF_DSV41_PREFILL_OLDEST_PCT=0"]),
             ({"TF_DSV41_PREFILL_OLDEST_PCT": "100"}, ["TF_DSV41_PREFILL_OLDEST_PCT=100"]),
@@ -778,11 +778,57 @@ class RuntimeMemoryGuardrails(StartRestart):
     def test_safe_runtime_defaults(self):
         m = self.env_map()
         self.assertEqual(m["TF_DSV41_FLOOR_HARD_GIB"], "2.0")
-        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "3.0")
+        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "2.5")
         self.assertEqual(m["TF_DSV41_GRAPH_FLOOR_GIB"], "3.5")
-        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "24")
+        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "48")
         self.assertEqual(m["TF_DSV41_PROGRAMS_MAX"], "64")
         self.assertNotIn("TF_DSV41_DRAFT_GRAPHS_MAX", m)
+        # Verified Championship 4M Turbo production defaults
+        self.assertEqual(m["TF_DSV41_KV_SPLIT_COMPACT"], "1")
+        self.assertEqual(m["TF_DSV41_KV_MIRROR"], "16384")
+        self.assertEqual(m["TF_DSV41_CODE_ACCEPT"], "1")
+        self.assertEqual(m["TF_DSV41_ATTN_SWA_DIRECT"], "1")
+        self.assertEqual(m["TF_DSV41_ENGRAM_POLL"], "1")
+        self.assertEqual(m["TF_DSV41_BATCH_SHORT"], "512")
+        self.assertEqual(m["TF_DSV41_PREFILL_SHARE"], "0.92")
+        self.assertEqual(m["TF_DSV41_PREFILL_CONCURRENT"], "6")
+        self.assertEqual(m["TF_DSV41_PREFILL_OLDEST_PCT"], "0")
+        self.assertEqual(m["TF_DSV41_PF_OVERLAP"], "0")
+        self.assertEqual(m["TF_DSV41_ROUTER_SK"], "1")
+        self.assertEqual(m["TF_DSV41_LIN2_CLUSTER"], "1")
+        self.assertEqual(m["TF_DSV41_DENSE3_MINB4"], "1")
+        self.assertEqual(m["TF_DSV41_ROUND_GRAPH"], "split,gate")
+        self.assertEqual(m["TF_DSV41_BRANCHES"], "1")
+        self.assertEqual(m["TF_DSV41_DRAFT_PLAIN_STREAMS"], "0")
+        self.assertEqual(m["TF_DSV41_SPEC_NUCLEUS"], "1")
+        self.assertEqual(m["TF_DSV41_STREAM_LAZY"], "1")
+        self.assertEqual(m["TF_DSV41_EXPERT_TOPP"], "0.85")
+        self.assertEqual(m["TF_DSV41_PF_DENSE_FP8"], "1")
+
+    def test_profile_presets_and_serve_flags(self):
+        m_q = self.env_map({"PROFILE": "quality"})
+        self.assertNotIn("TF_DSV41_EXPERT_TOPP", m_q)
+        self.assertEqual(m_q["TF_DSV41_PF_DENSE_FP8"], "1")
+        m_b = self.env_map({"PROFILE": "balanced"})
+        self.assertEqual(m_b["TF_DSV41_EXPERT_TOPP"], "0.90")
+        self.assertEqual(m_b["TF_DSV41_PF_DENSE_FP8"], "1")
+        m_s = self.env_map({"PROFILE": "strict"})
+        self.assertNotIn("TF_DSV41_EXPERT_TOPP", m_s)
+        self.assertEqual(m_s["TF_DSV41_PF_DENSE_FP8"], "0")
+        code_bad, out_bad = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PROFILE": "bogus"})
+        self.assertNotEqual(code_bad, 0, out_bad)
+        self.assertIn("PROFILE must be turbo, quality, balanced, or strict", out_bad)
+
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--tool-think-close", out)
+        self.assertNotIn("--thinking-reserve", out)
+
+        code2, out2 = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0",
+                                                     "TOOL_THINK_CLOSE": "0", "THINKING_RESERVE": "4096"})
+        self.assertEqual(code2, 0, out2)
+        self.assertNotIn("--tool-think-close", out2)
+        self.assertIn("--thinking-reserve 4096", out2)
 
     def test_derived_floors_scale_with_higher_hard_or_workspace_floor(self):
         m_hard = self.env_map({"FLOOR_GIB": "5.0", "FLOOR_HARD_GIB": "4.0"})
@@ -848,11 +894,11 @@ class RuntimeMemoryGuardrails(StartRestart):
     def test_lower_context_warns_only_when_pool_tokens_is_defaulted(self):
         code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0", "CONTEXT": "131072"})
         self.assertEqual(code, 0, out)
-        self.assertIn("POOL_TOKENS=1572864", out)
-        self.assertIn("POOL_TOKENS=524288", out)
+        self.assertIn("POOL_TOKENS=4194304", out)
+        self.assertIn("POOL_TOKENS=1048576", out)
 
         code2, out2 = self.run_script(["start.sh"], {
-            "DRY_RUN": "1", "PREPARE": "0", "CONTEXT": "131072", "POOL_TOKENS": "1572864",
+            "DRY_RUN": "1", "PREPARE": "0", "CONTEXT": "131072", "POOL_TOKENS": "4194304",
         })
         self.assertEqual(code2, 0, out2)
         self.assertNotIn("To reduce KV memory", out2)
@@ -1355,6 +1401,186 @@ class VisionStartupFailure(StartRestart):
         self.assertNotEqual(code, 0, out)
         self.assertIn("vision sidecar failed health check", out)
         self.assertIn("loading vision weights...", out)
+
+
+class SharedFamilyCachePaths(ScriptTest):
+    """ASSETS_DIR and RUNTIME_CACHE_DIR are shared across DERISKED=0/1; PREPARED_DIR and SESSIONS_DIR stay per-checkpoint."""
+
+    def paths(self, derisked):
+        (self.repo / "scripts/local.sh").unlink(missing_ok=True)
+        code, out = self.bash(
+            'for v in ASSETS_DIR WORKER_ASSETS_DIR RUNTIME_CACHE_DIR WORKER_RUNTIME_CACHE_DIR '
+            'PREPARED_DIR WORKER_PREPARED_DIR SESSIONS_DIR WORKER_SESSIONS_DIR; do '
+            'printf "%s=%s\\n" "$v" "${!v}"; done',
+            {"DERISKED": str(derisked), "MODEL_DIR": ""},
+        )
+        self.assertEqual(code, 0, out)
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_shared_assets_and_runtime_cache_per_checkpoint_prepared_and_sessions(self):
+        p0 = self.paths(0)
+        p1 = self.paths(1)
+        for shared in ("ASSETS_DIR", "WORKER_ASSETS_DIR", "RUNTIME_CACHE_DIR", "WORKER_RUNTIME_CACHE_DIR"):
+            self.assertEqual(p0[shared], p1[shared], f"{shared} should match across DERISKED=0/1")
+            self.assertIn("dsv41-1214", p0[shared])
+        for isolated in ("PREPARED_DIR", "WORKER_PREPARED_DIR", "SESSIONS_DIR", "WORKER_SESSIONS_DIR"):
+            self.assertNotEqual(p0[isolated], p1[isolated], f"{isolated} must remain distinct per checkpoint")
+
+
+class SwitchScript(unittest.TestCase):
+    """scripts/switch.sh toggles PROFILE, removes stale EXPERT_TOPP=, and handles --derisked / --no-restart."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tf-switch-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.repo = self.tmp / "repo"
+        shutil.copytree(ROOT / "scripts", self.repo / "scripts")
+        (self.repo / "scripts/local.sh").unlink(missing_ok=True)
+
+    def run_switch(self, *args):
+        return subprocess.run(
+            ["bash", "scripts/switch.sh", *args],
+            cwd=self.repo, capture_output=True, text=True, timeout=15,
+        )
+
+    def test_switch_toggles_profile_cleans_expert_topp_and_sets_derisked(self):
+        local = self.repo / "scripts/local.sh"
+        local.write_text(
+            "# keep comment\n"
+            "WORKER=user@10.0.0.2\n"
+            "# EXPERT_TOPP=\"\"\n"
+            "EXPERT_TOPP=0.85\n"
+            "PROFILE=turbo\n"
+            "DERISKED=1\n"
+        )
+        r = self.run_switch("quality", "--derisked", "0", "--no-restart")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed stale 'EXPERT_TOPP=0.85'", r.stdout)
+        text = local.read_text()
+        self.assertIn("# keep comment\n", text)
+        self.assertIn("WORKER=user@10.0.0.2\n", text)
+        self.assertIn('# EXPERT_TOPP=""\n', text)
+        self.assertNotIn("\nEXPERT_TOPP=0.85\n", text)
+        self.assertIn("PROFILE=quality\n", text)
+        self.assertIn("DERISKED=0\n", text)
+
+        # Toggle to balanced and strict without changing DERISKED
+        r2 = self.run_switch("balanced", "--no-restart")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        text2 = local.read_text()
+        self.assertIn("PROFILE=balanced\n", text2)
+        self.assertIn("DERISKED=0\n", text2)
+
+        r3 = self.run_switch("strict", "--no-restart")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        text3 = local.read_text()
+        self.assertIn("PROFILE=strict\n", text3)
+        self.assertIn("DERISKED=0\n", text3)
+
+    def test_switch_appends_when_local_sh_missing_and_rejects_bad_args(self):
+        r = self.run_switch("quality", "--no-restart")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.repo / "scripts/local.sh").read_text(), "PROFILE=quality\n")
+        for bad in (["bogus", "--no-restart"], ["turbo", "--derisked", "2", "--no-restart"], ["--no-restart"]):
+            res = self.run_switch(*bad)
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+
+
+class GenerateAssetsStampCache(unittest.TestCase):
+    """scripts/generate_assets.sh writes aot-needs.stamp and skips aot-needs & compile when unchanged."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tf-aot-stamp-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.repo = self.tmp / "repo"
+        self.home = self.tmp / "home"
+        self.bin = self.tmp / "bin"
+        self.home.mkdir()
+        self.bin.mkdir()
+        shutil.copytree(ROOT / "scripts", self.repo / "scripts")
+        (self.repo / "scripts/local.sh").unlink(missing_ok=True)
+        self.calls_log = self.tmp / "docker-calls.log"
+        # Fake docker: logs invocations and creates expected outputs under $ASSETS_DIR
+        fake_docker = self.bin / "docker"
+        fake_docker.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{self.calls_log}"\n'
+            'assets=""\n'
+            'for ((i=1; i<=$#; i++)); do\n'
+            '  arg="${!i}"\n'
+            '  if [[ "$arg" == *":/assets" ]]; then assets="${arg%:/assets}"; fi\n'
+            'done\n'
+            'if [[ "$*" == *"aot-needs"* ]]; then\n'
+            '  out="${!#}"\n'
+            '  base="$(basename "$out")"\n'
+            '  printf "{}\\n" > "$assets/$base"\n'
+            'elif [[ "$*" == *"triton_fill.py compile"* ]]; then\n'
+            '  mkdir -p "$assets/aot"\n'
+            '  printf "{\\"cubins\\": []}\\n" > "$assets/aot/aot.json"\n'
+            'fi\n'
+        )
+        fake_docker.chmod(0o755)
+
+    def test_stamp_skips_when_unchanged_and_reruns_on_change_or_force(self):
+        # Use a tiny CONTEXT=64 so rope.bin is small, and pre-seed steps 1..4 so only step 5 runs.
+        ctx = 64
+        rope_bytes = 16 + 2 * (ctx + 2048) * 64 * 4
+        cache_root = self.home / ".cache/dsv41-tensorfold"
+        assets_dir = cache_root / f"assets-dsv41-1214-ctx{ctx}"
+        assets_dir.mkdir(parents=True)
+        (assets_dir / "engram-token-map.bin").write_bytes(b"tokmap")
+        (assets_dir / "rope.bin").write_bytes(b"\0" * rope_bytes)
+        (assets_dir / "sigs.json").write_text('{"sigs": 1}\n')
+        # Pre-seed ref and tools directories using exact prefixes from config.sh
+        probe = subprocess.run(
+            ["bash", "-c", 'source scripts/config.sh; echo "${REF_TF_REV:0:8} ${REF_RECIPE_REV:0:8}"'],
+            cwd=self.repo, env={"PATH": os.environ["PATH"], "HOME": str(self.home), "IMAGE": "test-img"},
+            capture_output=True, text=True, check=True,
+        )
+        ref_rev, tools_rev = probe.stdout.strip().split()
+        ref_rope = cache_root / f"triton-ref-{ref_rev}" / "src/tensorfold/families/deepseek_v41/cuda/rope.py"
+        ref_rope.parent.mkdir(parents=True)
+        ref_rope.write_text("# stub\n")
+        tools_dir = cache_root / f"triton-tools-{tools_rev}"
+        tools_dir.mkdir(parents=True)
+        (tools_dir / "triton_fill.py").write_text("# stub\n")
+        (tools_dir / "dsv41_rope_tables.py").write_text("# stub\n")
+
+        def run_gen(**extra):
+            env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.home),
+                       IMAGE="test-img:1", CONTEXT=str(ctx), **extra)
+            return subprocess.run(
+                ["bash", "scripts/generate_assets.sh"],
+                cwd=self.repo, env=env, capture_output=True, text=True, timeout=15,
+            )
+
+        # 1. First run enumerates & compiles for rank 0 and rank 1 (4 docker calls) and writes stamp
+        r1 = run_gen()
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(len(self.calls_log.read_text().splitlines()), 4)
+        self.assertTrue((assets_dir / "aot-needs.stamp").is_file())
+        stamp1 = (assets_dir / "aot-needs.stamp").read_text().strip()
+        self.assertEqual(len(stamp1), 64)
+
+        # 2. Second run with identical env skips aot-needs & compile (still 4 total calls)
+        r2 = run_gen()
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("Triton AOT assets up to date (stamp match); skipping aot-needs & compile", r2.stdout)
+        self.assertEqual(len(self.calls_log.read_text().splitlines()), 4)
+
+        # 3. Changing an AOT_ENV knob invalidates stamp and re-runs (8 total calls)
+        r3 = run_gen(PREFILL_SHARE="0.5")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertNotIn("skipping aot-needs & compile", r3.stdout)
+        self.assertEqual(len(self.calls_log.read_text().splitlines()), 8)
+        self.assertNotEqual((assets_dir / "aot-needs.stamp").read_text().strip(), stamp1)
+
+        # 4. FORCE_AOT=1 bypasses a matching stamp (12 total calls)
+        r4 = run_gen(PREFILL_SHARE="0.5", FORCE_AOT="1")
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertNotIn("skipping aot-needs & compile", r4.stdout)
+        self.assertEqual(len(self.calls_log.read_text().splitlines()), 12)
+
 
 if __name__ == "__main__":
     unittest.main()

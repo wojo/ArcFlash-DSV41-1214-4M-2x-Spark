@@ -3,6 +3,7 @@
 #   - engram-token-map.bin (via tf-dsv41-token-map in $IMAGE)
 #   - rope.bin             (via dsv41_rope_tables.py in $IMAGE, CONTEXT + 2048 rows)
 #   - sigs.json & aot/     (Triton AOT cubins for sm_121, enumerated by tf-dsv41-assets aot-needs for both ranks)
+#   - aot-needs.stamp      (deterministic SHA-256 stamp skipping redundant 22-min aot-needs re-enumeration; set FORCE_AOT=1 to bypass)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./scripts/config.sh
@@ -57,7 +58,9 @@ fi
 # 3. RoPE tables (CONTEXT + 2048 rows)
 ROPE_ROWS=$(( CONTEXT + 2048 ))
 WANT_ROPE_BYTES=$(( 16 + 2 * ROPE_ROWS * 64 * 4 ))
-if [[ ! -s "$ASSETS_DIR/rope.bin" || "$(stat -c %s "$ASSETS_DIR/rope.bin" 2>/dev/null || echo 0)" != "$WANT_ROPE_BYTES" ]]; then
+ROPE_ACTUAL_BYTES=0
+[[ ! -f "$ASSETS_DIR/rope.bin" ]] || ROPE_ACTUAL_BYTES=$(wc -c < "$ASSETS_DIR/rope.bin" | tr -d '[:space:]')
+if [[ ! -s "$ASSETS_DIR/rope.bin" || "$ROPE_ACTUAL_BYTES" != "$WANT_ROPE_BYTES" ]]; then
   log "Generating rope.bin ($ROPE_ROWS rows for CONTEXT=$CONTEXT)"
   docker run --rm --network none --user "$(id -u):$(id -g)" \
     -e PYTHONPATH=/ref/src -e HOME=/tmp \
@@ -79,25 +82,48 @@ dsv41_engine_env AOT_ENV
 ENV_FLAGS=()
 for kv in "${AOT_ENV[@]}"; do ENV_FLAGS+=(-e "$kv"); done
 
-for r in 0 1; do
-  log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
-  docker run --rm --network none --user "$(id -u):$(id -g)" \
-    "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
-    -v "$ASSETS_DIR:/assets" \
-    "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json"
+SIGS_SHA=$(sha256sum "$ASSETS_DIR/sigs.json" | awk '{print $1}')
+WANT_STAMP=$(
+  {
+    printf 'IMAGE=%s\n' "$IMAGE"
+    printf 'SIGS_SHA=%s\n' "$SIGS_SHA"
+    printf 'CONTEXT=%s\n' "$CONTEXT"
+    printf 'POOL_TOKENS=%s\n' "$POOL_TOKENS"
+    printf 'PARALLEL=%s\n' "$PARALLEL"
+    printf 'DRAFTS=%s\n' "$DRAFTS"
+    printf '%s\n' "${AOT_ENV[@]}" | LC_ALL=C sort
+  } | sha256sum | awk '{print $1}'
+)
 
-  log "Compiling missing sm_121 Triton AOT cubins for rank $r"
-  docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" \
-    -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \
-    -v "$ASSETS_DIR:/assets" -v "$REF_DIR:/ref:ro" -v "$TOOLS_DIR:/tools:ro" \
-    "$IMAGE" python3 /tools/triton_fill.py compile \
-      --py /ref/src \
-      --needs "/assets/needs-r${r}.json" \
-      --options /tools/dsv41_triton_options.json \
-      --arch 121 \
-      --have /assets/aot \
-      --out /assets/aot
-done
+if [[ "${FORCE_AOT:-0}" != 1 \
+      && -s "$ASSETS_DIR/needs-r0.json" \
+      && -s "$ASSETS_DIR/needs-r1.json" \
+      && -s "$ASSETS_DIR/aot/aot.json" \
+      && -f "$ASSETS_DIR/aot-needs.stamp" \
+      && "$(cat "$ASSETS_DIR/aot-needs.stamp")" == "$WANT_STAMP" ]]; then
+  log "Triton AOT assets up to date (stamp match); skipping aot-needs & compile"
+else
+  for r in 0 1; do
+    log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
+    docker run --rm --network none --user "$(id -u):$(id -g)" \
+      "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
+      -v "$ASSETS_DIR:/assets" \
+      "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json"
+
+    log "Compiling missing sm_121 Triton AOT cubins for rank $r"
+    docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" \
+      -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \
+      -v "$ASSETS_DIR:/assets" -v "$REF_DIR:/ref:ro" -v "$TOOLS_DIR:/tools:ro" \
+      "$IMAGE" python3 /tools/triton_fill.py compile \
+        --py /ref/src \
+        --needs "/assets/needs-r${r}.json" \
+        --options /tools/dsv41_triton_options.json \
+        --arch 121 \
+        --have /assets/aot \
+        --out /assets/aot
+  done
+  printf '%s\n' "$WANT_STAMP" > "$ASSETS_DIR/aot-needs.stamp.tmp" && mv -f "$ASSETS_DIR/aot-needs.stamp.tmp" "$ASSETS_DIR/aot-needs.stamp"
+fi
 
 [[ -s "$ASSETS_DIR/engram-token-map.bin" && -s "$ASSETS_DIR/rope.bin" && -s "$ASSETS_DIR/aot/aot.json" ]] || \
   die "Asset generation incomplete in $ASSETS_DIR"

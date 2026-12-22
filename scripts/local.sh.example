@@ -1,67 +1,54 @@
-# Copy to scripts/local.sh (gitignored) and fill in your setup; scripts/config.sh loads it first.
-WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-copy-id user@192.0.2.2)
-# FABRIC_PEER=192.0.2.12       # Worker's ConnectX-7 IPv4 address (when WORKER is reached over another network)
+# Copy to scripts/local.sh (gitignored) and set WORKER / FABRIC_PEER for your 2x DGX Spark pair.
+# Launch with: ./start.sh --top-p 0.95
+#
+# Four built-in presets (switch safely with `./scripts/switch.sh <turbo|quality|balanced|strict>`):
+#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, ADAPT_BYPASS=0
+#                    Official SparkIndex 2.3 = 75.39 (#1/7 OVERALL TP=2, 11/12 Quality, 20.0/20 Fidelity,
+#                    5,904 tok/s cold prefill, 161.9 tok/s C=8, 27.35s staggered C4)
+#   PROFILE=quality           : EXPERT_TOPP="" (unpruned 6/6 routed experts), PF_DENSE_FP8=1, ADAPT_BYPASS=4
+#                    Official SparkIndex 2.3 = 73.94 (#1/7 OVERALL TP=2 UNPRUNED, 11/12 Quality, 20.0/20 Fidelity,
+#                    148.5 tok/s C=8, 29.19s C4; ReceiptBench 0.4.0 43/43 VALID, Tool-Eval Hard 92.0/90.0)
+#   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, ADAPT_BYPASS=0
+#                    Middle ground (11/12 Quality, 28.29s C4, 157.2 tok/s C=8)
+#   PROFILE=strict            : EXPERT_TOPP="" (unpruned 6/6 routed experts), PF_DENSE_FP8=0, ADAPT_BYPASS=4
+#                    Pure BF16 dense prefill (zero rebuild)
+#
+# All Championship non-lossy defaults are already active in scripts/config.sh:
+#   DERISKED=0 (stock 1214 EXL3 2.92 bpw, rev 8aa45ea4118e), PARALLEL=8, CONTEXT=1048576,
+#   POOL_TOKENS=4194304 (4.0M), KV_SPLIT=1, KV_SPLIT_COMPACT=1, KV_MIRROR=16384, PF_KEEP_WS=0,
+#   PF_WS_FLOOR_GIB=2.5, PF_8K=1 (PREFILL_CHUNK/ROWS=8064), PREFILL_CONCURRENT=6, PREFILL_SHARE=0.92,
+#   PF_OVERLAP=0, ROUTER_SK=1, LIN2_CLUSTER=1, DENSE3_MINB4=1, ROUND_GRAPH=split,gate, BRANCHES=1,
+#   GRAPHS_MAX=48, CODE_ACCEPT=1, ATTN_SWA_DIRECT=1, ENGRAM_POLL=1, BATCH_SHORT=512,
+#   PREFILL_OLDEST_PCT=0, DRAFT_PLAIN_STREAMS=0, SPEC_NUCLEUS=1, STREAM_LAZY=1, VISION_ON_WORKER=1,
+#   LOOP_GUARD=1, TOOL_THINK_CLOSE=1, THINKING_RESERVE=0, THINKING_BUDGET_LOW=2048, THINKING_BUDGET_MEDIUM=4096.
 
-# Checkpoint variant: 0 = stock 1214 EXL3 (default), 1 = DERISKED EXL3 (Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw).
-# DERISKED=0
-# Local EXL3 (mul1) checkpoint path on this Spark (auto-selected from DERISKED; synced to WORKER_MODEL_DIR by prepare.sh).
-# MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
-# WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+WORKER=user@10.0.0.2
+FABRIC_PEER=10.0.0.2
 
-# Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
-# Note: lowering CONTEXT alone does NOT shrink POOL_TOKENS; lower POOL_TOKENS as well to reclaim KV RAM.
-# CONTEXT=1048576
-# POOL_TOKENS=1572864
-# MAX_TOKENS=262144              # default output cap when omitted by client (clamped to remaining context room)
-# ROCE_EXT_VERBS=1               # 0111 RoCE thread-domain extended verbs (0 restores legacy locked verbs)
-# ROCE_INLINE=924                # 0111 negotiated RC inline write limit in bytes
-# L2PF_SKIP_IX=1                 # 0112 omit unused ix_wq_b from site .x L2PF when short-context indexer skip is active
-# FLOOR_GIB=3.5
-# FLOOR_HARD_GIB=2.0
-# SERVE_DIP_GIB=2.0
-# PF_WS_FLOOR_GIB=3.0            # optional 4K/TBO workspace floor (default: max(3.0, FLOOR_HARD_GIB))
-# GRAPH_FLOOR_GIB=3.5            # CUDA graph capture floor (default: max(3.5, FLOOR_HARD_GIB+0.0625, PF_WS_FLOOR_GIB+0.125))
-# GRAPHS_MAX=24                  # max row/decode graph keys per cache (24 keys = up to 48 split graphs; 0 disables)
-# PROGRAMS_MAX=64                # max host programs per cache (0 keeps every program)
-# DRAFT_GRAPHS_MAX=              # optional cap on DSpark draft graphs (unset: engine default 64; 0 disables)
-# POST_BOOT_GIB=1.5              # startup check also reserves memory that grows once after startup (unset: 0)
-# MEMGUARD_GIB=2.0
-# Engine memory reclaim defaults (all 1/pack by default; set 0 to opt out):
-# ENGINE_NCCL_TRIM=1             # cap NCCL to 4 ch x 2 MiB (Simple proto under RoCE), saving ~1.13 GiB shmem/Spark
-# ENGINE_MALLOC_TUNING=1         # glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds on engine ranks (~1.4 GiB heap reclaimed)
-# ARENA=pack                     # pack ~3,090 permanent boot GPU buffers into 1 contiguous mapping
-# EX_STACKS=1                    # read routed+shared expert suh/svh stacks in place (~0.55 GiB GPU RAM saved/Spark)
-# STREAM_LAZY=1                  # allocate 256 MiB 1M-ctx stream top-k scratch only during streaming prefills
+# Preset selector: turbo (default), quality, balanced, or strict
+# Tip: use `./scripts/switch.sh <turbo|quality|balanced|strict> [--derisked 0|1] [--no-restart]` to toggle safely.
+# ASSETS_DIR and RUNTIME_CACHE_DIR are shared across DERISKED=0 and DERISKED=1 (PREPARED_DIR and
+# SESSIONS_DIR stay per-checkpoint), so switching profiles or checkpoints avoids re-running aot-needs.
+# PROFILE=quality
 
-# Optional prompt segment size in rows. Leave unset for the engine default.
-# Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).
-# Changing this can require new Triton kernels. Let ./start.sh restart prepare
-# and sync them on both nodes. Do not skip preparation with PREPARE=0.
-# PREFILL_ROWS=1024
+# Optional: switch to DERISKED 2.92 bpw checkpoint (default is DERISKED=0 stock 1214)
+# DERISKED=1
 
-# Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
-# SESSIONS=1
-# SESSION_SLOTS=1
-# SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
-# SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
+# Security: start.sh binds 0.0.0.0:8888 with auth disabled by default. On any untrusted LAN, enable:
+# API_KEY=1
 
-# Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
-# Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
-# VISION=1
-# VISION_ON_WORKER=0
-# VISION_WARMUP=0                # 1 encodes one synthetic 640x480 image before listening so boot memory check sees first-use RSS
-# VISION_MALLOC_TUNING=1         # 1 (default) passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
-# VISION_EMBED_CACHE_MIB=0       # opt-in bounded CPU LRU embedding cache in vision_encoder.py (MiB, 0..4096; 0 disables)
-# VISION_IDLE_UNLOAD_S=0         # idle timeout in seconds to unload vision weights (defaults to 60 when VISION_ON_WORKER=1, 0 on head; nonzero also skips startup preload)
-# VISION_MAX_IMAGES=50
-# VISION_MAX_ROWS=40000
+# Require spark-attic (~2.0 GiB display carveout per Spark); leave 'auto' (default) if not installed.
+# SPARK_ATTIC=1
 
-# Optional: spark-attic GB10 display carveout (https://github.com/bertholomus/spark-attic).
-# Defaults to auto: borrows unused display memory (~2 GiB/Spark on headless nodes) for the KV pool whenever atticd is ready.
-# SPARK_ATTIC=auto              # auto | 1 (require on both ranks) | 0 (disable)
-# SPARK_ATTIC_MIB=auto          # auto (largest free run up to SPARK_ATTIC_MAX_MIB) or even integer MiB (e.g. 1792, 2044)
-# SPARK_ATTIC_MAX_MIB=2044
+# Optional: interactive-agent thinking headroom above max_tokens (default 0 for strict max_tokens compliance)
+# THINKING_RESERVE=4096
 
-# Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
-# HF_CACHE=$HOME/.cache/huggingface
-# HF_TOKEN=hf_...
+# Optional: raise workspace floor to 3.0 GiB if running heavy simultaneous vision + cold 256K prefills
+# PF_WS_FLOOR_GIB=3.0
+
+# Optional: retain the 3.12 GiB 8K prefill workspace between prompts (saves ~140 ms on cold >=8K prompts,
+# but reduces idle RAM — not recommended with heavy concurrent vision).
+# PF_KEEP_WS=1
+
+# Optional: disable vision sidecar
+# VISION=0

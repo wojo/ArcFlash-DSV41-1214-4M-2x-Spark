@@ -1,0 +1,758 @@
+From 8a412b95367d6d625f5792ba229b7cf1252ae464 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Tue, 22 Dec 2026 11:31:23 -0500
+Subject: [PATCH] dsv41: support cache_salt in dsv41-cuda session prefix cache
+
+---
+ zig/src/core/lane_rounds.zig                  |  4 +-
+ zig/src/families/deepseek_v41/draft/iface.zig |  7 ++
+ zig/src/families/deepseek_v41/draft/lanes.zig |  2 +
+ zig/src/families/deepseek_v41/forward.zig     |  3 +
+ .../families/deepseek_v41/forward_follow.zig  | 14 ++++
+ .../families/deepseek_v41/phases_timed.zig    |  6 +-
+ .../deepseek_v41/request_admission.zig        | 11 +++-
+ zig/src/families/deepseek_v41/sched_host.zig  |  5 +-
+ .../families/deepseek_v41/serve_engine.zig    |  7 +-
+ .../families/deepseek_v41/sessions_gpu.zig    | 50 ++++++++++++--
+ zig/src/families/deepseek_v41/target.zig      | 22 ++++++-
+ zig/src/families/deepseek_v41/vision_key.zig  | 18 ++++-
+ zig/src/sessions/prefix.zig                   | 65 +++++++++++++++++--
+ zig/src/sessions/store.zig                    | 24 +++++--
+ zig/src/sessions/store_miss.zig               | 10 ++-
+ zig/src/sessions/store_ram.zig                |  8 ++-
+ 16 files changed, 217 insertions(+), 39 deletions(-)
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index ede62100a..aca9503a2 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, images: []const api.Image = &.{} };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, images: []const api.Image = &.{}, cache_salt: ?u64 = null };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -83,7 +83,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .images = job.request.images }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .images = job.request.images, .cache_salt = job.request.cacheSalt() }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index a1748b41a..240c08130 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -57,6 +57,8 @@ pub const Target = struct {
+         warm: ?*const fn (ptr: *anyopaque, asks: []const Warm) void = null,
+         /// Before `prefill`: the slot's prompt images (their rows replace placeholder ids); borrowed until it returns.
+         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
++        /// Before `prefill` / `begin`: the request's optional cache_salt for session isolation; null: unsalted.
++        salt: ?*const fn (ptr: *anyopaque, slot: u32, salt: ?u64) void = null,
+         /// Before `prefill` / `begin`: the request's prompt structure for TF_DSV41_SESSION_MARKS; borrowed until it returns.
+         marks: ?*const fn (ptr: *anyopaque, slot: u32, marks: Marks) anyerror!void = null,
+         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
+@@ -83,6 +85,11 @@ pub const Target = struct {
+         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+     }
+ 
++    /// The slot's optional cache_salt for its next `prefill` / `begin`; a no-op when the target has no salt hook.
++    pub fn setSalt(t: Target, slot: u32, salt: ?u64) void {
++        if (t.vtable.salt) |f| f(t.ptr, slot, salt);
++    }
++
+     /// The slot's prompt structure for its next `prefill` / `begin`; a no-op when the target does not mark.
+     pub fn setMarks(t: Target, slot: u32, m: Marks) !void {
+         if (t.vtable.marks) |f| return f(t.ptr, slot, m);
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 2b2a8baeb..c12dcfd5d 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -195,6 +195,7 @@ pub const Lanes = struct {
+         x.policy.depth.reset(slot);
+         const ids = s.prompt();
+         x.target.admit(slot, s.max_new);
++        x.target.setSalt(slot, s.cache_salt);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
+@@ -233,6 +234,7 @@ pub const Lanes = struct {
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         x.target.admit(slot, s.max_new);
++        x.target.setSalt(slot, s.cache_salt);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+         const b = try x.target.begin(slot, s.prompt());
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 28e084604..a5767386f 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -489,6 +489,8 @@ pub const Forward = struct {
+         admit: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
+         /// a slot's content-hashed image spans (op_sess_vision's message), synced before commits/saves
+         vision: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
++        /// a slot's optional cache_salt (op_sess_salt's message), synced before saves
++        salt: ?*const fn (ptr: *anyopaque, msg: []const i64) anyerror!void = null,
+     };
+ 
+     pub const op_calib_mark = fwd_follow.op_calib_mark;
+@@ -502,6 +504,7 @@ pub const Forward = struct {
+     pub const sendSess = fwd_follow.sendSess;
+     pub const sendSessAdmit = fwd_follow.sendSessAdmit;
+     pub const sendSessVision = fwd_follow.sendSessVision;
++    pub const sendSessSalt = fwd_follow.sendSessSalt;
+ 
+     /// The drafter's operations a follower runs (dspark_gpu.zig): its collectives pair up with the leader's.
+     pub const Drafter = struct {
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index b10306e98..617b15bce 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -40,6 +40,8 @@ pub const op_sess_prompt: i64 = 45;
+ pub const op_sess_admit: i64 = 48;
+ /// 49: [op, slot, n, (at, tokens, hash, gh, gw)...] a slot's image span descriptors for content-hashed session keys
+ pub const op_sess_vision: i64 = 49;
++/// 50: [op, slot, has_salt, salt_bits] a slot's optional cache_salt for isolated session keys
++pub const op_sess_salt: i64 = 50;
+ 
+ /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
+ pub const op_pf_multi: i64 = 52;
+@@ -198,6 +200,13 @@ pub fn sendSessVision(f: *Forward, slot: u32, spans: []const vk.Span) !void {
+     try f.link.?.send(msg);
+ }
+ 
++/// Rank 0: a slot's cache_salt to the followers before saving salted prompts (not sent when unchanged).
++pub fn sendSessSalt(f: *Forward, slot: u32, salt: ?u64) !void {
++    if (!f.leads()) return;
++    const msg = [_]i64{ op_sess_salt, slot, @intFromBool(salt != null), @bitCast(salt orelse 0) };
++    try f.link.?.send(&msg);
++}
++
+ pub fn dsResetOp() [1]i64 {
+     return .{op_ds_reset};
+ }
+@@ -321,6 +330,11 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             const run_ = x.vision orelse return error.BadPlan;
+             try run_(x.ptr, msg);
+         },
++        op_sess_salt => {
++            const x = f.sess orelse return error.BadPlan;
++            const run_ = x.salt orelse return error.BadPlan;
++            try run_(x.ptr, msg);
++        },
+         op_pf_multi => {
+             const ns: usize = @intCast(msg[1]);
+             if (ns == 0 or ns > max_slots or msg.len < 2 + 3 * ns) return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/phases_timed.zig b/zig/src/families/deepseek_v41/phases_timed.zig
+index 635dc70e1..c3086e564 100644
+--- a/zig/src/families/deepseek_v41/phases_timed.zig
++++ b/zig/src/families/deepseek_v41/phases_timed.zig
+@@ -17,7 +17,11 @@ pub const TimedTarget = struct {
+         return .{ .ptr = t, .vtable = if (t.inner.vtable.scored_prompt != null) &scored_vtable else &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .resumed = resumed, .first_mask = firstMask };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .salt = salt, .resumed = resumed, .first_mask = firstMask };
++
++    fn salt(p: *anyopaque, slot: u32, s: ?u64) void {
++        self(p).inner.setSalt(slot, s);
++    }
+ 
+     fn images(p: *anyopaque, slot: u32, list: []const lanes.stream.Image) anyerror!void {
+         return self(p).inner.setImages(slot, list);
+diff --git a/zig/src/families/deepseek_v41/request_admission.zig b/zig/src/families/deepseek_v41/request_admission.zig
+index 364321971..1b4658bac 100644
+--- a/zig/src/families/deepseek_v41/request_admission.zig
++++ b/zig/src/families/deepseek_v41/request_admission.zig
+@@ -32,10 +32,17 @@ pub fn beginSession(s: anytype, planned: anytype, prompt: []const u32, max_new:
+ 
+ /// Sync `spans` to `s` on `slot`, then resume (using `planned` or clamping short image prefixes).
+ pub fn beginVision(s: anytype, slot: u32, planned: anytype, key_ids: []const u32, spans: anytype, max_new: u64) !Resumed {
++    return beginVisionSalted(s, slot, planned, key_ids, spans, null, max_new);
++}
++
++/// Sync `salt` and `spans` to `s` on `slot`, then resume under `(tag, salt)`.
++pub fn beginVisionSalted(s: anytype, slot: u32, planned: anytype, key_ids: []const u32, spans: anytype, salt: ?u64, max_new: u64) !Resumed {
++    try s.setSalt(slot, salt);
+     try s.setImageKeys(slot, spans);
+-    if (planned == null and spans.len > 0) {
++    if (planned == null) {
+         const before = s.stats.damaged;
+-        const r = try resumeWith(s, key_ids, max_new, try s.findWithSpans(key_ids, spans));
++        const hit = if (spans.len > 0) try s.findWithSpansSalted(key_ids, spans, salt) else try s.findSalted(key_ids, salt);
++        const r = try resumeWith(s, key_ids, max_new, hit);
+         return .{ .at = r.at, .damaged = r.damaged or s.stats.damaged != before, .miss = r.miss };
+     }
+     return beginSession(s, planned, key_ids, max_new);
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index d8e182c35..f8458c98a 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -148,7 +148,10 @@ pub const SchedHost = struct {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+         const ss = h.gt.sessions.?;
+-        const x = if (h.cur.images.len > 0) try ss.findWithImages(h.cur.prompt, h.cur.images) else try ss.find(h.cur.prompt);
++        const x = if (h.cur.images.len > 0)
++            try ss.findWithImagesSalted(h.cur.prompt, h.cur.images, h.cur.cache_salt)
++        else
++            try ss.findSalted(h.cur.prompt, h.cur.cache_salt);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 63dbf3a7d..81bd05e5e 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -173,6 +173,7 @@ pub const Served = struct {
+         s.x.attach(&s.core);
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
++        if (m.sessions != null) s.host.share_store = .{ .salted = true };
+         publishLogprobs(&s.host.info_, tgt);
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+         s.vision_sc = try @import("vision_sidecar.zig").Sidecar.openFromEnv(gpa, io, dir, vision_open, m.f.cfg.hidden, m.f.images, m.f.image_bias);
+@@ -466,6 +467,7 @@ fn hostInfo(o: HostInfo) api.Info {
+         .prefill_step = o.prefill_step,
+         .structures = o.structures,
+         .prompt_cache = o.sessions,
++        .cache_salt = o.sessions,
+     };
+ }
+ 
+@@ -478,17 +480,18 @@ fn draftSources(dspark: bool, copies: bool) api.DraftSources {
+     return .{ .copies = copies, .drafter = if (dspark) .{ .kind = "DSpark" } else null };
+ }
+ 
+-test "host info: DeepSeek CUDA advertises prompt_cache iff sessions are open without enabling warm_turns" {
++test "host info: DeepSeek CUDA advertises prompt_cache and cache_salt iff sessions are open without enabling warm_turns" {
+     const t = std.testing;
+     const open_info = hostInfo(.{ .lanes = 4, .context_window = 65536, .prefill_step = 4096, .structures = true, .sessions = true }).ofLanes();
+     try t.expect(open_info.prompt_cache and open_info.capability(.prompt_cache));
+     try t.expect(!open_info.warm_turns and !open_info.capability(.warm_turns));
+-    try t.expect(!open_info.cache_salt and !open_info.capability(.cache_salt));
++    try t.expect(open_info.cache_salt and open_info.capability(.cache_salt));
+     try t.expect(open_info.structures and open_info.lanes == 4 and open_info.context_window == 65536);
+ 
+     const closed_info = hostInfo(.{ .lanes = 4, .context_window = 65536, .sessions = false }).ofLanes();
+     try t.expect(!closed_info.prompt_cache and !closed_info.capability(.prompt_cache));
+     try t.expect(!closed_info.warm_turns and !closed_info.capability(.warm_turns));
++    try t.expect(!closed_info.cache_salt and !closed_info.capability(.cache_salt));
+ }
+ 
+ test "host info: DeepSeek CUDA advertises logprobs iff the target scores prompts" {
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 3f785166d..3f0570ec0 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -97,6 +97,8 @@ pub const Sessions = struct {
+     hist: []std.ArrayList(i32),
+     /// each slot's content-hashed image spans (synced from rank 0 via op_sess_vision); cleared on reset
+     image_keys: []std.ArrayList(vk.Span) = &.{},
++    /// each slot's optional cache_salt (synced from rank 0 via op_sess_salt); cleared on reset
++    salts: []?u64 = &.{},
+     /// each slot's drafter context start (0 after a reset, pos - n after restoring n rows), for the measure
+     ds_valid: []u64,
+     measure: kv.sess.Measure,
+@@ -125,6 +127,8 @@ pub const Sessions = struct {
+         @memset(s.hist, .empty);
+         s.image_keys = try na.alloc(std.ArrayList(vk.Span), shape.slots);
+         @memset(s.image_keys, .empty);
++        s.salts = try na.alloc(?u64, shape.slots);
++        @memset(s.salts, null);
+         s.ds_valid = try na.alloc(u64, shape.slots);
+         @memset(s.ds_valid, 0);
+         // the bounded roles in a fixed order (both ranks); in row mode a slot's bytes are the plan's / S
+@@ -202,7 +206,7 @@ pub const Sessions = struct {
+             const kept = if (s.agreement) |*a| try s.store.reconcileSplit(a.peer()) else try s.store.reconcile();
+             if (!quiet and kept > 0 and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: reconciled {d} saved conversations from NVMe", .{kept});
+         }
+-        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .vision = visionFn };
++        f.sess = .{ .ptr = s, .reserve = reserveFn, .commit = commitFn, .save = saveFn, .restore = restoreFn, .reset = resetFn, .prompt = promptFn, .admit = admitFn, .vision = visionFn, .salt = saltFn };
+         return s;
+     }
+ 
+@@ -254,10 +258,29 @@ pub const Sessions = struct {
+         return vk.followOn(@as(*Sessions, @ptrCast(@alignCast(ptr))), msg);
+     }
+ 
++    fn saltFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
++        const s: *Sessions = @ptrCast(@alignCast(ptr));
++        if (msg.len != 4 or msg[1] < 0 or (msg[2] != 0 and msg[2] != 1)) return error.BadPlan;
++        const slot: u64 = @intCast(msg[1]);
++        if (slot >= s.salts.len) return error.BadPlan;
++        s.salts[@intCast(slot)] = if (msg[2] == 1) @as(u64, @bitCast(msg[3])) else null;
++    }
++
+     pub fn setImageKeys(s: *Sessions, slot: u32, spans: []const vk.Span) !void {
+         return vk.setOn(s, slot, spans);
+     }
+ 
++    pub fn setSalt(s: *Sessions, slot: u32, salt: ?u64) !void {
++        if (slot >= s.salts.len) return error.SlotRange;
++        if (s.salts[slot] == salt) return;
++        try s.f.sendSessSalt(slot, salt);
++        s.salts[slot] = salt;
++    }
++
++    fn saltOf(s: *const Sessions, slot: u32) ?u64 {
++        return if (slot < s.salts.len) s.salts[slot] else null;
++    }
++
+     pub fn drain(s: *Sessions) !void {
+         try s.f.runner.stream.synchronize();
+         try s.kx.dev.io.synchronize();
+@@ -404,7 +427,7 @@ pub const Sessions = struct {
+         const snap = try s.snapshot();
+         var bounded = snap.bounded();
+         bounded.logical_bytes = snap.measure;
+-        const id = s.store.save(s.kx.slot, bounded, h.items, s.tag(), 0) catch |e| {
++        const id = s.store.saveSalted(s.kx.slot, bounded, h.items, s.tag(), s.saltOf(s.cur()), 0) catch |e| {
+             Snap.release(snap);
+             return e;
+         };
+@@ -424,7 +447,7 @@ pub const Sessions = struct {
+         const snap = try s.snapshot();
+         var bounded = snap.bounded();
+         bounded.logical_bytes = snap.measure;
+-        const id = s.store.save(s.kx.slot, bounded, h.items, s.tag(), prompt_kind) catch |e| {
++        const id = s.store.saveSalted(s.kx.slot, bounded, h.items, s.tag(), s.saltOf(s.cur()), prompt_kind) catch |e| {
+             Snap.release(snap);
+             return e;
+         };
+@@ -446,6 +469,7 @@ pub const Sessions = struct {
+         s.f.slot = .{};
+         s.hist[s.cur()].clearRetainingCapacity();
+         if (s.cur() < s.image_keys.len) s.image_keys[s.cur()].clearRetainingCapacity();
++        if (s.cur() < s.salts.len) s.salts[s.cur()] = null;
+         s.ds_valid[s.cur()] = 0;
+     }
+ 
+@@ -457,22 +481,34 @@ pub const Sessions = struct {
+ 
+     /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
+     pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
++        return s.findSalted(prompt, null);
++    }
++
++    pub fn findSalted(s: *Sessions, prompt: []const u32, salt: ?u64) !?sessions.store.Hit {
+         const ids = try s.gpa.alloc(i32, prompt.len);
+         defer s.gpa.free(ids);
+         for (ids, prompt) |*d, t| {
+             if (t > std.math.maxInt(i32)) return error.BadToken;
+             d.* = @intCast(t);
+         }
+-        const h = (try s.store.find(s.tag(), ids)) orelse return null;
++        const h = (try s.store.findSalted(s.tag(), salt, ids)) orelse return null;
+         return if (h.pos >= prompt.len) null else h;
+     }
+ 
+     pub fn findWithSpans(s: *Sessions, key_ids: []const u32, spans: []const vk.Span) !?sessions.store.Hit {
+-        return if (spans.len == 0) s.find(key_ids) else vk.findOn(s, s.tag(), key_ids, spans);
++        return s.findWithSpansSalted(key_ids, spans, null);
++    }
++
++    pub fn findWithSpansSalted(s: *Sessions, key_ids: []const u32, spans: []const vk.Span, salt: ?u64) !?sessions.store.Hit {
++        return if (spans.len == 0) s.findSalted(key_ids, salt) else vk.findOnSalted(s, s.tag(), salt, key_ids, spans);
+     }
+ 
+     pub fn findWithImages(s: *Sessions, prompt: []const u32, images: anytype) !?sessions.store.Hit {
+-        return if (images.len == 0) s.find(prompt) else vk.findImagesOn(s, s.tag(), prompt, images);
++        return s.findWithImagesSalted(prompt, images, null);
++    }
++
++    pub fn findWithImagesSalted(s: *Sessions, prompt: []const u32, images: anytype, salt: ?u64) !?sessions.store.Hit {
++        return if (images.len == 0) s.findSalted(prompt, salt) else vk.findImagesOnSalted(s, s.tag(), salt, prompt, images);
+     }
+ 
+     /// The pool decision for a request (kv/sess.zig `admit`; the round planner's: kv/sched.zig).
+@@ -577,7 +613,7 @@ pub const Sessions = struct {
+         defer ids.deinit(s.gpa);
+         var id = s.store.oldest;
+         while (id != sessions.store.none) : (id = s.store.entry(id).extra.newer) try ids.append(s.gpa, id);
+-        for (ids.items) |e| if (try s.store.beginPark(e)) |j| {
++        for (ids.items) |e| if (s.store.entry(e).salt == null) if (try s.store.beginPark(e)) |j| {
+             _ = try s.store.settle(j);
+             n += 1;
+         };
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 5f9c1c5d7..94381f677 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -102,6 +102,8 @@ pub const GpuTarget = struct {
+     replayed: [iface.max_slots]bool = @splat(false),
+     replay_runs: u64 = 0,
+     vision: vc.Slots = .{},
++    /// each slot's next request's optional cache_salt (`setSalt`, before prefill/begin); null: unsalted
++    slot_salt: [iface.max_slots]?u64 = @splat(null),
+     /// TF_DSV41_SESSION_MARKS=1: up to two extra prefix snapshots per prompt (system cuts + rewind point)
+     session_marks: bool = false,
+     slot_marks: [iface.max_slots]iface.Marks = @splat(.{}),
+@@ -116,7 +118,18 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .marks = setMarks };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .salt = setSalt, .marks = setMarks };
++
++    fn setSalt(p: *anyopaque, slot: u32, salt: ?u64) void {
++        const t = self_(p);
++        if (slot < t.slot_salt.len) t.slot_salt[slot] = salt;
++    }
++
++    fn takeSalt(t: *GpuTarget, slot: u32) ?u64 {
++        if (slot >= t.slot_salt.len) return null;
++        defer t.slot_salt[slot] = null;
++        return t.slot_salt[slot];
++    }
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         return self_(p).vision.set(slot, images);
+@@ -246,8 +259,9 @@ pub const GpuTarget = struct {
+         defer t.vision.releaseRows(slot, t.f);
+         const eff = t.vision.idsOf(slot, ids);
+         const has_img = t.vision.has(slot);
++        const salt = t.takeSalt(slot);
+         const at: usize = if (t.sessions) |ss| blk: {
+-            const r = try @import("request_admission.zig").beginVision(ss, slot, @as(?Planned, null), t.vision.keyIdsOf(slot, ids), t.vision.spansOf(slot), max_new orelse 0);
++            const r = try @import("request_admission.zig").beginVisionSalted(ss, slot, @as(?Planned, null), t.vision.keyIdsOf(slot, ids), t.vision.spansOf(slot), salt, max_new orelse 0);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+             break :blk @intCast(r.at);
+         } else 0;
+@@ -353,8 +367,9 @@ pub const GpuTarget = struct {
+         }
+         try t.vision.prepare(slot, t.f, ids);
+         pf.state(t.f).taps_rows = 0;
++        const salt = t.takeSalt(slot);
+         const ss = t.sessions orelse return .{};
+-        const r = try @import("request_admission.zig").beginVision(ss, slot, planned, t.vision.keyIdsOf(slot, ids), t.vision.spansOf(slot), max_new orelse 0);
++        const r = try @import("request_admission.zig").beginVisionSalted(ss, slot, planned, t.vision.keyIdsOf(slot, ids), t.vision.spansOf(slot), salt, max_new orelse 0);
+         t.markPieces(slot, t.vision.idsOf(slot, ids).len, if (r.damaged) 0 else r.at, hints);
+         return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+     }
+@@ -690,6 +705,7 @@ pub const GpuTarget = struct {
+     fn completeRelease(t: *GpuTarget, slot: u32) !void {
+         if (t.abandoning[slot]) try t.empty(slot) else try t.releaseNow(slot);
+         t.vision.clear(slot, t.f);
++        if (slot < t.slot_salt.len) t.slot_salt[slot] = null;
+         if (slot < t.slot_cuts.len) t.slot_cuts[slot].clear();
+         t.releasing[slot] = false;
+         t.abandoning[slot] = false;
+diff --git a/zig/src/families/deepseek_v41/vision_key.zig b/zig/src/families/deepseek_v41/vision_key.zig
+index 83b44a953..5a74aee31 100644
+--- a/zig/src/families/deepseek_v41/vision_key.zig
++++ b/zig/src/families/deepseek_v41/vision_key.zig
+@@ -181,9 +181,13 @@ pub fn followOn(s: anytype, msg: []const i64) !void {
+ }
+ 
+ pub fn findEncoded(s: anytype, tag_val: u32, ids: []const i32, spans: []const Span) !?@import("kv").sessions.store.Hit {
++    return findEncodedSalted(s, tag_val, null, ids, spans);
++}
++
++pub fn findEncodedSalted(s: anytype, tag_val: u32, salt: ?u64, ids: []const i32, spans: []const Span) !?@import("kv").sessions.store.Hit {
+     var limit = ids.len;
+     while (limit > 0) {
+-        const h = (try s.store.find(tag_val, ids[0..limit])) orelse return null;
++        const h = (try s.store.findSalted(tag_val, salt, ids[0..limit])) orelse return null;
+         if (h.pos >= limit) {
+             limit -|= 1;
+             continue;
+@@ -195,21 +199,29 @@ pub fn findEncoded(s: anytype, tag_val: u32, ids: []const i32, spans: []const Sp
+ }
+ 
+ pub fn findOn(s: anytype, tag_val: u32, key_ids: []const u32, spans: []const Span) !?@import("kv").sessions.store.Hit {
++    return findOnSalted(s, tag_val, null, key_ids, spans);
++}
++
++pub fn findOnSalted(s: anytype, tag_val: u32, salt: ?u64, key_ids: []const u32, spans: []const Span) !?@import("kv").sessions.store.Hit {
+     const ids = try s.gpa.alloc(i32, key_ids.len);
+     defer s.gpa.free(ids);
+     for (ids, key_ids) |*d, t| {
+         if (t > std.math.maxInt(i32)) return error.BadToken;
+         d.* = @intCast(t);
+     }
+-    return findEncoded(s, tag_val, ids, spans);
++    return findEncodedSalted(s, tag_val, salt, ids, spans);
+ }
+ 
+ pub fn findImagesOn(s: anytype, tag_val: u32, prompt: []const u32, images: anytype) !?@import("kv").sessions.store.Hit {
++    return findImagesOnSalted(s, tag_val, null, prompt, images);
++}
++
++pub fn findImagesOnSalted(s: anytype, tag_val: u32, salt: ?u64, prompt: []const u32, images: anytype) !?@import("kv").sessions.store.Hit {
+     const spans = try fromImages(s.gpa, images);
+     defer s.gpa.free(spans);
+     const ids = try encodeI32(s.gpa, prompt, spans);
+     defer s.gpa.free(ids);
+-    return findEncoded(s, tag_val, ids, spans);
++    return findEncodedSalted(s, tag_val, salt, ids, spans);
+ }
+ 
+ test "vision_key: identical images match, any hash bit or geometry change diverges, wire round-trips" {
+diff --git a/zig/src/sessions/prefix.zig b/zig/src/sessions/prefix.zig
+index a02b20f71..66d9aa4a0 100644
+--- a/zig/src/sessions/prefix.zig
++++ b/zig/src/sessions/prefix.zig
+@@ -8,7 +8,12 @@ const Blake = std.crypto.hash.blake2.Blake2b128;
+ 
+ /// Chained digests of the full pages of ids under a tag: out[j] determines tag and ids[0 .. page (j + 1)].
+ pub fn chain(tag: u32, ids: []const i32, page: u32, out: []Digest) void {
+-    var prev = root(tag);
++    chainSalted(tag, null, ids, page, out);
++}
++
++/// Chained digests of the full pages of ids under (tag, salt); salt == null matches `chain` identically.
++pub fn chainSalted(tag: u32, salt: ?u64, ids: []const i32, page: u32, out: []Digest) void {
++    var prev = rootSalted(tag, salt);
+     for (out, 0..) |*o, j| {
+         o.* = step(prev, ids[j * page ..][0..page]);
+         prev = o.*;
+@@ -23,6 +28,16 @@ pub fn root(tag: u32) Digest {
+     return h.finalResult();
+ }
+ 
++/// The digest of a (tag, salt) empty prefix; unsalted (null) is identical to `root(tag)`.
++pub fn rootSalted(tag: u32, salt: ?u64) Digest {
++    const sv = salt orelse return root(tag);
++    var h = Blake.init(.{});
++    h.update("tf-sess-root-salt");
++    h.update(std.mem.asBytes(&tag));
++    h.update(std.mem.asBytes(&sv));
++    return h.finalResult();
++}
++
+ /// The next page's digest.
+ pub fn step(prev: Digest, page_ids: []const i32) Digest {
+     var h = Blake.init(.{});
+@@ -67,6 +82,7 @@ pub fn Index(comptime Extra: type) type {
+         pub const Entry = struct {
+             key: Digest,
+             tag: u32,
++            salt: ?u64 = null,
+             pos: u64,
+             node: u32,
+             tail: []i32,
+@@ -161,16 +177,21 @@ pub fn Index(comptime Extra: type) type {
+ 
+         /// Adds an entry for ids (chain: its full pages' digests), or returns the one with the same key.
+         pub fn insert(x: *Self, tag: u32, ids: []const i32, digests: []const Digest, ram: bool, extra: Extra) !Placed {
++            return x.insertSalted(tag, null, ids, digests, ram, extra);
++        }
++
++        /// Adds a salted entry for ids (`digests` computed with `chainSalted(tag, salt, ...)`).
++        pub fn insertSalted(x: *Self, tag: u32, salt: ?u64, ids: []const i32, digests: []const Digest, ram: bool, extra: Extra) !Placed {
+             const full: u32 = @intCast(ids.len / x.page);
+             std.debug.assert(digests.len >= full);
+-            const r = root(tag);
++            const r = rootSalted(tag, salt);
+             var n = x.by_digest.get(r) orelse try x.newNode(r, none, 0);
+             errdefer x.prune(n);
+             for (0..full) |j| {
+                 const d = digests[j];
+                 n = x.by_digest.get(d) orelse try x.newNode(d, n, @intCast(j + 1));
+             }
+-            const r2 = try x.place(tag, n, ids.len, ids[full * x.page ..], extra);
++            const r2 = try x.placeSalted(tag, salt, n, ids.len, ids[full * x.page ..], extra);
+             errdefer if (r2.new) x.remove(r2.id);
+             if (r2.new and ram) try x.setRam(r2.id, true, ids);
+             return r2;
+@@ -200,6 +221,10 @@ pub fn Index(comptime Extra: type) type {
+         }
+ 
+         fn place(x: *Self, tag: u32, n: u32, pos: u64, tail_ids: []const i32, extra: Extra) !Placed {
++            return x.placeSalted(tag, null, n, pos, tail_ids, extra);
++        }
++
++        fn placeSalted(x: *Self, tag: u32, salt: ?u64, n: u32, pos: u64, tail_ids: []const i32, extra: Extra) !Placed {
+             const key = entryKey(x.nodes.items[n].digest, pos, tail_ids);
+             if (x.by_key.get(key)) |e| return .{ .id = e, .new = false };
+             const tail = try x.gpa.dupe(i32, tail_ids);
+@@ -216,7 +241,7 @@ pub fn Index(comptime Extra: type) type {
+             };
+             x.by_key.putAssumeCapacity(key, id);
+             const nd = &x.nodes.items[n];
+-            x.entries.items[id] = .{ .key = key, .tag = tag, .pos = pos, .node = n, .tail = tail, .ram = false, .next_at = nd.first_entry, .extra = extra };
++            x.entries.items[id] = .{ .key = key, .tag = tag, .salt = salt, .pos = pos, .node = n, .tail = tail, .ram = false, .next_at = nd.first_entry, .extra = extra };
+             if (nd.first_entry != none) x.entries.items[nd.first_entry].prev_at = id;
+             nd.first_entry = id;
+             x.addPath(n, 1, 0);
+@@ -319,14 +344,19 @@ pub fn Index(comptime Extra: type) type {
+ 
+         /// The longest entry of tag whose ids strictly prefix prompt (RAM first on a tie); digests: the prompt's chain.
+         pub fn find(x: *Self, tag: u32, prompt: []const i32, digests: []const Digest, tier: Tier) ?u32 {
+-            return x.look(tag, prompt, digests, tier).best;
++            return x.lookSalted(tag, null, prompt, digests, tier).best;
+         }
+ 
+         /// `find`, plus how far the prompt shares a stored path, for a reply's miss reason (#3686).
+         pub fn look(x: *Self, tag: u32, prompt: []const i32, digests: []const Digest, tier: Tier) Look {
++            return x.lookSalted(tag, null, prompt, digests, tier);
++        }
++
++        /// `look` scoped to `(tag, salt)`: entries under any other salt (or unsalted) are invisible.
++        pub fn lookSalted(x: *Self, tag: u32, salt: ?u64, prompt: []const i32, digests: []const Digest, tier: Tier) Look {
+             const full: u32 = @intCast(prompt.len / x.page);
+             var out: Look = .{};
+-            const r = x.by_digest.get(root(tag)) orelse return out;
++            const r = x.by_digest.get(rootSalted(tag, salt)) orelse return out;
+             // the deepest node on the prompt's path: each prefix of an entry's path has a node: binary search
+             var lo: u32 = 0;
+             var hi: u32 = full;
+@@ -591,3 +621,26 @@ fn failedInsert(a: std.mem.Allocator) !void {
+ test "prefix insertion cleans up at every allocation failure" {
+     try std.testing.checkAllAllocationFailures(std.testing.allocator, failedInsert, .{});
+ }
++
++test "salted prefixes are strictly isolated across salts, zero salt, bit-63 flip and unsalted" {
++    const gpa = std.testing.allocator;
++    var x = T.init(gpa, 16);
++    defer x.deinit();
++    const chat = try seq(gpa, 100, 0);
++    defer gpa.free(chat);
++    var d: [8]Digest = undefined;
++    const salts = [_]?u64{ null, 0, 1, 2, 7, 7 ^ (@as(u64, 1) << 63) };
++    var ids: [salts.len]u32 = undefined;
++    for (salts, 0..) |salt, i| {
++        const len = 32 + 4 * i;
++        chainSalted(7, salt, chat[0..len], 16, d[0 .. len / 16]);
++        ids[i] = (try x.insertSalted(7, salt, chat[0..len], d[0 .. len / 16], true, @intCast(i))).id;
++    }
++    for (salts, 0..) |salt, i| {
++        chainSalted(7, salt, chat, 16, d[0..6]);
++        const got = x.lookSalted(7, salt, chat, d[0..6], .any).best;
++        try std.testing.expectEqual(@as(?u32, ids[i]), got);
++    }
++    chainSalted(7, 999, chat, 16, d[0..6]);
++    try std.testing.expectEqual(@as(?u32, null), x.lookSalted(7, 999, chat, d[0..6], .any).best);
++}
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 7434d7410..ab1f78e1b 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -149,9 +149,13 @@ pub const Store = struct {
+     }
+ 
+     pub fn digests(s: *Store, tag: u32, ids: []const i32) ![]const Digest {
++        return s.digestsSalted(tag, null, ids);
++    }
++
++    pub fn digestsSalted(s: *Store, tag: u32, salt: ?u64, ids: []const i32) ![]const Digest {
+         const n = ids.len / s.pool.page;
+         try s.scratch.resize(s.gpa, n);
+-        prefix.chain(tag, ids, s.pool.page, s.scratch.items);
++        prefix.chainSalted(tag, salt, ids, s.pool.page, s.scratch.items);
+         return s.scratch.items;
+     }
+ 
+@@ -161,9 +165,14 @@ pub const Store = struct {
+ 
+     /// The longest stored entry (RAM or NVMe) whose ids strictly prefix prompt, with the same tag.
+     pub fn find(s: *Store, tag: u32, prompt: []const i32) !?Hit {
+-        const d = try s.digests(tag, prompt);
+-        const l = s.index.look(tag, prompt, d, .any);
+-        s.last = miss.missOf(s, tag, prompt, d, l);
++        return s.findSalted(tag, null, prompt);
++    }
++
++    /// The longest stored entry whose ids strictly prefix prompt under `(tag, salt)`.
++    pub fn findSalted(s: *Store, tag: u32, salt: ?u64, prompt: []const i32) !?Hit {
++        const d = try s.digestsSalted(tag, salt, prompt);
++        const l = s.index.lookSalted(tag, salt, prompt, d, .any);
++        s.last = miss.missOfSalted(s, tag, salt, prompt, d, l);
+         const id = l.best orelse return null;
+         const e = s.index.get(id);
+         return .{ .id = id, .ram = e.ram, .pos = e.pos };
+@@ -195,6 +204,7 @@ pub const Store = struct {
+ 
+     // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
+     pub const save = @import("store_ram.zig").save;
++    pub const saveSalted = @import("store_ram.zig").saveSalted;
+     pub const restoreRam = @import("store_ram.zig").restoreRam;
+ 
+     /// A restored entry's ids (pos long): RAM from the index, else `given`, the prompt's prefix, checked.
+@@ -207,8 +217,8 @@ pub const Store = struct {
+         if (ids.len < e.pos) return error.BadLength;
+         const pos: usize = @intCast(e.pos);
+         const full = pos / s.pool.page;
+-        const d = try s.digests(e.tag, ids[0..pos]);
+-        const node = if (full == 0) prefix.root(e.tag) else d[full - 1];
++        const d = try s.digestsSalted(e.tag, e.salt, ids[0..pos]);
++        const node = if (full == 0) prefix.rootSalted(e.tag, e.salt) else d[full - 1];
+         if (!std.mem.eql(u8, &prefix.entryKey(node, e.pos, ids[full * s.pool.page .. pos]), &e.key)) return error.NotTheEntry;
+         @memcpy(out, ids[0..pos]);
+     }
+@@ -452,7 +462,7 @@ pub const Store = struct {
+             s.stats.covered_drops += 1;
+             return null;
+         }
+-        if (s.disk) |d| if (d.accepts(e.pos)) {
++        if (s.disk) |d| if (e.salt == null and d.accepts(e.pos)) {
+             const j = try s.beginPark(id) orelse return null;
+             if (!s.policy.async_io) _ = try s.settle(j);
+             return if (s.policy.async_io) j else null;
+diff --git a/zig/src/sessions/store_miss.zig b/zig/src/sessions/store_miss.zig
+index 7bbb3abd2..bb8e08a40 100644
+--- a/zig/src/sessions/store_miss.zig
++++ b/zig/src/sessions/store_miss.zig
+@@ -35,12 +35,12 @@ pub fn note(s: *Store, pos: u64, key: Digest, reason: Reason) void {
+ }
+ 
+ /// The deepest recorded removal that still prefixes `prompt` past `shared` (its key recomputed over it).
+-fn goneMatch(s: *const Store, tag: u32, prompt: []const i32, d: []const Digest, shared: u32) ?Gone {
++fn goneMatchSalted(s: *const Store, tag: u32, salt: ?u64, prompt: []const i32, d: []const Digest, shared: u32) ?Gone {
+     var best: ?Gone = null;
+     for (s.removed) |g| {
+         if (g.pos == 0 or g.pos > prompt.len or g.pos <= shared or (best != null and g.pos <= best.?.pos)) continue;
+         const full: usize = @intCast(g.pos / s.pool.page);
+-        const node = if (full == 0) prefix.root(tag) else d[full - 1];
++        const node = if (full == 0) prefix.rootSalted(tag, salt) else d[full - 1];
+         const key = prefix.entryKey(node, g.pos, prompt[full * s.pool.page .. @intCast(g.pos)]);
+         if (std.mem.eql(u8, &key, &g.key)) best = g;
+     }
+@@ -49,10 +49,14 @@ fn goneMatch(s: *const Store, tag: u32, prompt: []const i32, d: []const Digest,
+ 
+ /// `find`'s account of the lookup (its `look` result): a removal past `shared` names it, else the path's shape does.
+ pub fn missOf(s: *Store, tag: u32, prompt: []const i32, d: []const Digest, l: anytype) Miss {
++    return missOfSalted(s, tag, null, prompt, d, l);
++}
++
++pub fn missOfSalted(s: *Store, tag: u32, salt: ?u64, prompt: []const i32, d: []const Digest, l: anytype) Miss {
+     const resumed: u32 = if (l.best) |id| @intCast(s.index.get(id).pos) else 0;
+     var shared = @max(l.shared, resumed);
+     if (l.inside) shared = @intCast(prompt.len);
+-    const g = goneMatch(s, tag, prompt, d, shared);
++    const g = goneMatchSalted(s, tag, salt, prompt, d, shared);
+     if (g) |r| shared = @intCast(@max(shared, r.pos));
+     const reason: Reason = if (g) |r|
+         r.reason
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index cb3e2dd4a..3d3e5d528 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -8,11 +8,15 @@ const Bounded = sm.Bounded;
+ 
+ // Success transfers bounded; failure rolls back this publication, leaves ownership and may retain older evictions.
+ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32, kind: u32) !?u32 {
++    return saveSalted(s, slot, bounded, ids, tag, null, kind);
++}
++
++pub fn saveSalted(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32, salt: ?u64, kind: u32) !?u32 {
+     if (ids.len == 0) return error.EmptyEntry;
+     const need = pool_mod.pagesFor(ids.len, s.pool.page);
+     if (slot.len < need) return error.SlotTooShort;
+-    const d = try s.digests(tag, ids);
+-    const ins = try s.index.insert(tag, ids, d, false, .{ .kind = kind });
++    const d = try s.digestsSalted(tag, salt, ids);
++    const ins = try s.index.insertSalted(tag, salt, ids, d, false, .{ .kind = kind });
+     var published = false;
+     errdefer if (ins.new and !published) s.index.remove(ins.id);
+     const e = s.index.get(ins.id);
+-- 
+2.54.0 (Apple Git-157)
+

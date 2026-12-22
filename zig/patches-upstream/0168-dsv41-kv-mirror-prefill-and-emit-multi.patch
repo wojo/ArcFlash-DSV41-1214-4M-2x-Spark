@@ -1,0 +1,124 @@
+From a5be7f6110d736ac8e39fffe74a3925c768f19d8 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Mon, 21 Dec 2026 22:26:13 -0500
+Subject: [PATCH] dsv41: use local KV_MIRROR reads in prefill, unlock
+ emitMulti, and skip mirrorStore past mirror
+
+---
+ .../deepseek_v41/block_prefill_attn.zig       | 21 ++++++++++-----
+ .../deepseek_v41/block_prefill_emit.zig       |  7 ++++-
+ .../families/deepseek_v41/kv_mirror_test.zig  | 27 +++++++++++++++----
+ 3 files changed, 43 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index dbf7316f..0f72609e 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -106,7 +106,7 @@ pub fn compress(s: *Seg, L: u32, projection: Arg) !void {
+         .{ .name = "c_stride", .arg = .{ .i = 0 } },                                      .{ .name = "SPLIT", .arg = .{ .b = false } },
+     });
+     try s.kvStore(lat, try pool(e, L), ratio);
+-    try e.mirrorStore(lat, L, ratio); // TF_DSV41_KV_MIRROR: the prompt's rows into the mirror too (decode reads them)
++    if (s.multi != null or e.o.pool == null or e.o.pool.?.mirror == 0 or e.start < e.o.pool.?.mirror) try e.mirrorStore(lat, L, ratio); // TF_DSV41_KV_MIRROR: skip discard-page writes past mirror
+     const kp = try e.buf("L.ix_k", .{}, .bf16, &.{ n, ID });
+     try s.proj(try e.fmt("L{d}.attn.ix_wk", .{L}), .strips, lat, hd, ID, kp);
+     const kpg = try e.paging(ratio, false);
+@@ -399,11 +399,20 @@ fn coreInto(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+         cnt = sel[1];
+         t_stride = e.cfg.index_topk;
+         if (e.o.pool != null and e.o.pool.?.split) {
+-            // split: an index layer's selection brings its rows over the exchange; its reuse layers read them too
+-            const got = if (indexer) try e.exchange(src, e.cfg.compressRatio(src), sel[0]) else try e.received(src, e.cfg.compressRatio(src));
+-            cv = got.cv;
+-            cs = got.cs;
+-            tok = got.tok;
++            if (e.mirrorReads()) {
++                // TF_DSV41_KV_MIRROR: rows within the mirror are replicated locally, skip split-KV RoCE exchange
++                const m = try e.mirrorRows(src, e.cfg.compressRatio(src));
++                cv = m[0];
++                cs = m[1];
++                tok = sel[0];
++                fpg = try e.mirrorPaging(e.cfg.compressRatio(src));
++            } else {
++                // split: an index layer's selection brings its rows over the exchange; its reuse layers read them too
++                const got = if (indexer) try e.exchange(src, e.cfg.compressRatio(src), sel[0]) else try e.received(src, e.cfg.compressRatio(src));
++                cv = got.cv;
++                cs = got.cs;
++                tok = got.tok;
++            }
+         } else {
+             const p = try pool(e, src);
+             cv = p[0];
+diff --git a/zig/src/families/deepseek_v41/block_prefill_emit.zig b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+index 288542af..c4ae74c5 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_emit.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+@@ -25,7 +25,12 @@ fn rowsCap(o: block.Options) i64 {
+ /// Several slots' prompt segments or CED decoder replays in one run; each segment's CSA2 steps on its own slot.
+ pub fn emitMulti(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, spans_in: []const Span, part: Part) ![]calls.Call {
+     if (spans_in.len == 0 or o.image_rows != 0) return error.Unsupported;
+-    if (o.pool) |pl| if (pl.split) return error.Unsupported; // split KV's exchanges: one segment a run
++    if (o.pool) |pl| {
++        if (pl.split) {
++            if (pl.mirror == 0) return error.Unsupported;
++            for (spans_in) |sp| if (sp.start + sp.n > pl.mirror) return error.Unsupported;
++        }
++    }
+     const spans = try a.dupe(Span, spans_in);
+     var total: i64 = 0;
+     // decoder replay rows past the split mHC programs' 32; a prompt piece's past the short segment's 16
+diff --git a/zig/src/families/deepseek_v41/kv_mirror_test.zig b/zig/src/families/deepseek_v41/kv_mirror_test.zig
+index 48443078..f2199f13 100644
+--- a/zig/src/families/deepseek_v41/kv_mirror_test.zig
++++ b/zig/src/families/deepseek_v41/kv_mirror_test.zig
+@@ -261,7 +261,7 @@ test "TF_DSV41_KV_MIRROR: row mode stacks the mirror table as the page tables, i
+     try testing.expect(stores > 0 and reads > 0);
+ }
+ 
+-test "TF_DSV41_KV_MIRROR: a prefill segment also stores into the mirror and otherwise emits today's calls" {
++test "TF_DSV41_KV_MIRROR: prefill reads mirror locally inside mirror, exchanges past it, and skips mirror stores when start >= mirror" {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -269,7 +269,7 @@ test "TF_DSV41_KV_MIRROR: a prefill segment also stores into the mirror and othe
+     const w = try widths(a, &cfg);
+     var backbone: [40]u32 = undefined;
+     for (&backbone, 0..) |*l, i| l.* = @intCast(i);
+-    for ([_][2]i64{ .{ 0, 300 }, .{ 1700, 600 } }) |sn| {
++    for ([_][2]i64{ .{ 0, 300 }, .{ 1700, 600 }, .{ 2100, 300 } }) |sn| {
+         var o: block.Options = .{ .limit = limit };
+         o.pool = splitPool(0);
+         var on = o;
+@@ -278,9 +278,26 @@ test "TF_DSV41_KV_MIRROR: a prefill segment also stores into the mirror and othe
+         const on_cs = try block_prefill.emitPrefill(a, &cfg, &w, on, &backbone, sn[1], sn[0], true);
+         var stores: usize = 0;
+         const inner = try withoutStores(a, on_cs, on.pool.?, &stores);
+-        try testing.expect(stores > 0);
+-        try testing.expectEqual(off_cs.len, inner.len);
+-        for (off_cs, inner) |x, y| try testing.expectEqualStrings(try key(a, x, &.{}), try key(a, y, &.{}));
++        if (sn[0] >= mirror) {
++            try testing.expectEqual(@as(usize, 0), stores);
++            try testing.expectEqual(off_cs.len, inner.len);
++            for (off_cs, inner) |x, y| try testing.expectEqualStrings(try key(a, x, &.{}), try key(a, y, &.{}));
++        } else if (sn[0] + sn[1] > mirror) {
++            try testing.expect(stores > 0);
++            try testing.expectEqual(off_cs.len, inner.len);
++            for (off_cs, inner) |x, y| try testing.expectEqualStrings(try key(a, x, &.{}), try key(a, y, &.{}));
++        } else {
++            try testing.expect(stores > 0);
++            var kx_off: usize = 0;
++            var kx_on: usize = 0;
++            var mt_reads: usize = 0;
++            for (off_cs) |c| kx_off += @intFromBool(isKx(c));
++            for (inner) |c| {
++                kx_on += @intFromBool(isKx(c));
++                for (c.args) |x| if (std.mem.eql(u8, roleOf(x.arg), "s.kv.mt")) { mt_reads += 1; break; };
++            }
++            try testing.expect(kx_off > 0 and kx_on == 0 and mt_reads > 0);
++        }
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

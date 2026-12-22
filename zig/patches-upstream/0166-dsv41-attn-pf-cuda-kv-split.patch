@@ -1,0 +1,131 @@
+From 6cc400b5f7552384488811a403e89ab4d55732b1 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Mon, 21 Dec 2026 18:15:42 -0500
+Subject: [PATCH] dsv41: enable native CUDA prefill attention (ATTN_PF_CUDA +
+ fused wo_a) with KV_SPLIT=1
+
+attn_pf.cuh already handles flat unpaged exchange buffers (psh=0, pt=null, 8-byte aligned 584B rows from w.kx.recv). Removes the !split guards in block_prefill_attn.zig, adds tf_dsv41_attn_cuda_v1.pf sub-block slicing to longpf.zig for union-cap overflows, and adds split-KV validation to kv_emit_check.zig.
+---
+ .../deepseek_v41/block_prefill_attn.zig       |  6 +--
+ .../families/deepseek_v41/kv_emit_check.zig   | 11 +++++
+ zig/src/families/deepseek_v41/longpf.zig      | 46 +++++++++++++++++--
+ 3 files changed, 55 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 4b826760..dbf7316f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -257,7 +257,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+     var woa_fused: ?WoaFused = null;
+     if (k == 1 and s.multi == null and e.row0 == 0 and !pad and groups == 4 and hg == 8 and H == 32 and
+         e.o.attn_pf_cuda and hd == 512 and W == 128 and s.ring >= W and (s.ring & (s.ring - 1)) == 0 and
+-        (e.o.pool == null or !e.o.pool.?.split) and e.o.pf_dense_fp8 and e.o.format != .release_fp8 and e.o.pfd != null)
++        e.o.pf_dense_fp8 and e.o.format != .release_fp8 and e.o.pfd != null)
+     {
+         var ok = true;
+         for (0..4) |g| {
+@@ -416,7 +416,7 @@ fn coreInto(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+     const sink = if (pad) try pf_heads.sink(e, real_sink) else real_sink;
+     const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
+     const use_cuda_pf = e.o.attn_pf_cuda and hd == 512 and W == 128 and s.ring >= W and (s.ring & (s.ring - 1)) == 0 and
+-        @mod(H, 32) == 0 and (e.o.pool == null or !e.o.pool.?.split);
++        @mod(H, 32) == 0;
+     if (fused != null or use_cuda_pf) {
+         const out_arg: Arg = if (fused != null) .none else try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
+         var pf_args: [20]Arg = .{
+@@ -524,7 +524,7 @@ test "prefill attention emits tf_dsv41_attn_cuda_v1.pf when TF_DSV41_ATTN_PF_CUD
+         .{ .on = false, .split = false, .layer = 2, .want = "_fused" },
+         .{ .on = true, .split = false, .layer = 0, .want = "tf_dsv41_attn_cuda_v1.pf" },
+         .{ .on = true, .split = false, .layer = 2, .want = "tf_dsv41_attn_cuda_v1.pf" },
+-        .{ .on = true, .split = true, .layer = 2, .want = "_fused" },
++        .{ .on = true, .split = true, .layer = 2, .want = "tf_dsv41_attn_cuda_v1.pf" },
+     }) |tc| {
+         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+         defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/kv_emit_check.zig b/zig/src/families/deepseek_v41/kv_emit_check.zig
+index 26fd9a85..82b0c631 100644
+--- a/zig/src/families/deepseek_v41/kv_emit_check.zig
++++ b/zig/src/families/deepseek_v41/kv_emit_check.zig
+@@ -88,6 +88,17 @@ fn checkCalls(x: *Ctx, cfg: *const Config, cs: []const calls.Call, layers: []con
+                 if (!pending) try x.fail("attn before any exchange", .{});
+             } else if (!std.mem.startsWith(u8, cv, "s.kv.comp.L") or !std.mem.eql(u8, pt, "s.kv.pt") or psh <= 0)
+                 try x.fail("attn reads {s} through {s} psh {d}", .{ cv, pt, psh });
++        } else if (std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
++            const cv = roleOf(c.args[1].arg);
++            if (cv.len == 0) continue; // an SWA-only layer
++            const pt = roleOf(c.args[9].arg);
++            const psh = c.args[14].arg.i;
++            if (split) {
++                if (!std.mem.eql(u8, cv, "w.kx.recv") or !std.mem.eql(u8, roleOf(c.args[3].arg), "w.kx.tok") or pt.len != 0 or psh != 0)
++                    try x.fail("attn_pf reads {s} at {s} (pt {s}, psh {d})", .{ cv, roleOf(c.args[3].arg), pt, psh });
++                if (!pending) try x.fail("attn_pf before any exchange", .{});
++            } else if (!std.mem.startsWith(u8, cv, "s.kv.comp.L") or !std.mem.eql(u8, pt, "s.kv.pt") or psh <= 0)
++                try x.fail("attn_pf reads {s} through {s} psh {d}", .{ cv, pt, psh });
+         } else if (std.mem.eql(u8, c.name, "_fused")) {
+             if (!named(c, "COMP").?.b) continue;
+             const cv = roleOf(named(c, "CV").?);
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index 7721489f..251fbc7b 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -123,16 +123,52 @@ fn named(c: *const calls.Call, name: []const u8) ?calls.Tensor {
+     return null;
+ }
+ 
+-/// A `_fused` attention reading split KV's exchanged rows.
++/// A `_fused` or `tf_dsv41_attn_cuda_v1.pf` attention reading split KV's exchanged rows.
+ pub fn readsExchange(c: *const calls.Call) bool {
+-    if (!c.triton or !std.mem.eql(u8, c.name, "_fused")) return false;
+-    const cv = named(c, "CV") orelse return false;
+-    return cv.role == .buf and std.mem.eql(u8, cv.role.buf, "w.kx.recv");
++    if (c.triton and std.mem.eql(u8, c.name, "_fused")) {
++        const cv = named(c, "CV") orelse return false;
++        return cv.role == .buf and std.mem.eql(u8, cv.role.buf, "w.kx.recv");
++    }
++    if (!c.triton and std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf") and c.args.len >= 17) {
++        const cv = switch (c.args[1].arg) {
++            .t => |t| t,
++            else => return false,
++        };
++        return cv.role == .buf and std.mem.eql(u8, cv.role.buf, "w.kx.recv");
++    }
++    return false;
+ }
+ 
+-/// `c` (a `_fused` launch) over its rows [a, b): row-indexed tensors moved by a, POS its own, grid rows b - a.
++/// `c` (a `_fused` or `tf_dsv41_attn_cuda_v1.pf` launch) over its rows [a, b): row-indexed tensors moved by a, POS its own.
+ pub fn blockCall(al: std.mem.Allocator, c: *const calls.Call, a: i64, b: i64) !calls.Call {
+     const args = try al.dupe(calls.Named, c.args);
++    if (!c.triton and std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
++        // Positional args: 0=q, 3=tok, 4=cnt, 7=lo (row-indexed); 8=pos; 12=out, 17=x8, 18=xsc (group-major [G, or_rows, ...])
++        for ([_]usize{ 0, 3, 4, 7 }) |idx| {
++            if (idx < args.len) switch (args[idx].arg) {
++                .t => |t| {
++                    const shape = try al.dupe(i64, t.shape);
++                    shape[0] = b - a;
++                    args[idx].arg = .{ .t = .{ .role = t.role, .dt = t.dt, .shape = shape, .stride = t.stride, .offset = t.offset + a * t.stride[0] * dtSize(t.dt) } };
++                },
++                else => {},
++            };
++        }
++        if (8 < args.len) {
++            args[8].arg = .{ .t = .{ .role = .{ .buf = pos_role }, .dt = .i32, .shape = &.{1}, .stride = &.{1} } };
++        }
++        for ([_]usize{ 12, 17, 18 }) |idx| {
++            if (idx < args.len) switch (args[idx].arg) {
++                .t => |t| {
++                    args[idx].arg = .{ .t = .{ .role = t.role, .dt = t.dt, .shape = t.shape, .stride = t.stride, .offset = t.offset + a * t.stride[1] * dtSize(t.dt) } };
++                },
++                else => {},
++            };
++        }
++        var out = c.*;
++        out.args = args;
++        return out;
++    }
+     for (args) |*x| {
+         const t = switch (x.arg) {
+             .t => |t| t,
+-- 
+2.54.0 (Apple Git-157)
+

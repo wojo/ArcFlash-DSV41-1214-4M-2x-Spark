@@ -1,0 +1,102 @@
+From f50cb99966edf79d50b2836efaa9ba7f275ff6cf Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <mia@miaai.lab>
+Date: Mon, 21 Dec 2026 17:43:49 -0500
+Subject: [PATCH] dsv41: reserve oldest prefill share via
+ TF_DSV41_PREFILL_OLDEST_PCT (Mia 0099)
+
+Ported from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks patch 0099 (#238) onto TensorFold 1ce28b9630 + Wave 14.2.
+---
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/families/deepseek_v41/kv/sched.zig    | 30 +++++++++++++++++--
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 3 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 1730b628..b408411c 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 119, 62, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 119, 63, 34, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 84237970..7bf9447f 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -169,6 +169,7 @@ pub const Floor = struct {
+ 
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
++    oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+@@ -182,6 +183,10 @@ pub const Settings = struct {
+     pub fn fromEnv() !Settings {
+         var s: Settings = .{};
+         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
++        if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
++            if (pct > 100) return error.BadSettings;
++            s.oldest_pct = pct;
++        }
+         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
+         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+@@ -495,14 +500,35 @@ pub const Planner = struct {
+                 return la < lb or (la == lb and a.submitted < b.submitted);
+             }
+         }.less);
++        // Reserve a minimum for the oldest prompt when eligible (TF_DSV41_PREFILL_OLDEST_PCT).
++        // Spend slack on the usual shortest-first pass, including on that arrival itself.
++        var oldest: ?*Seq = null;
++        var reserved: u64 = 0;
++        if (p.s.oldest_pct != 0 and waiting.items.len > 1 and budget != 0) {
++            var first = waiting.items[0];
++            for (waiting.items[1..]) |candidate| {
++                if (candidate.submitted < first.submitted) first = candidate;
++            }
++            if (first != waiting.items[0] and (allow or first.n - 1 - first.done <= p.s.short)) {
++                const fraction: u64 = @intCast(@as(u128, budget) * p.s.oldest_pct / 100);
++                const share = @min(budget, @max(grid, fraction / grid * grid));
++                reserved = pieceEnd(first.done, first.target(), share, grid) - first.done;
++                oldest = first;
++            }
++        }
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
+-            if (budget == 0 or (left > p.s.short and !allow)) continue;
+-            const end = pieceEnd(x.done, x.target(), budget, grid);
++            const avail = if (oldest != null and x != oldest.?) budget -| reserved else budget;
++            if (avail == 0 or (left > p.s.short and !allow)) continue;
++            const end = pieceEnd(x.done, x.target(), avail, grid);
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+             budget -|= end - x.done;
++            if (oldest != null and x == oldest.?) {
++                oldest = null;
++                reserved = 0;
++            }
+             x.done = end;
+             if (save) x.save_at = null;
+         }
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 528a4501..751e12ad 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -103,6 +103,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },
+     .{ .name = "TF_DSV41_KV_MIRROR", .scope = .dsv41, .kind = .u64, .trim = " \t", .max = 1 << 40, .forms = "positions each slot mirrors (0: off)" },
+     .{ .name = "TF_DSV41_PREFILL_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count" },
++    .{ .name = "TF_DSV41_PREFILL_OLDEST_PCT", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 100, .forms = "a whole percentage from 0 to 100" },
+     .{ .name = "TF_DSV41_INDEX_BUDGET_MIB", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .max = 4096, .forms = "a whole MiB count from 1 to 4096" },
+     .{ .name = "TF_DSV41_BATCH_SHORT", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_LONG_PROMPT", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .forms = "a whole token count of at least 1" },
+-- 
+2.54.0 (Apple Git-157)
+

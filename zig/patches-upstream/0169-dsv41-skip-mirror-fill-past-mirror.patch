@@ -1,0 +1,57 @@
+From a3805b769b7899941c32c232dc8ab9902403c1a2 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Mon, 21 Dec 2026 22:26:13 -0500
+Subject: [PATCH] dsv41: skip Mirror.fill() RoCE rebuild when restored position
+ exceeds KV_MIRROR
+
+---
+ zig/src/families/deepseek_v41/cuda_kv.zig        | 4 ++--
+ zig/src/families/deepseek_v41/cuda_kv_mirror.zig | 3 ++-
+ zig/src/families/deepseek_v41/sessions_gpu.zig   | 2 +-
+ 3 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index 2e17b54e..c2195010 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -329,8 +329,8 @@ pub const Kv = struct {
+     }
+ 
+     /// After a restore (every rank, the leader's order): the slot's mirror from its owners' pages; nothing when off.
+-    pub fn mirrorFill(k: *Kv) !void {
+-        if (k.mirror) |*m| try m.fill(k);
++    pub fn mirrorFill(k: *Kv, pos: u64) !void {
++        if (k.mirror) |*m| try m.fill(k, pos);
+     }
+ 
+     pub fn external(_: *Kv, r: *run.Runner, plan: *const buffers.Plan, role: []const u8, b: cuda.DeviceBuffer) !void {
+diff --git a/zig/src/families/deepseek_v41/cuda_kv_mirror.zig b/zig/src/families/deepseek_v41/cuda_kv_mirror.zig
+index f949d6c7..c7d3abb7 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv_mirror.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv_mirror.zig
+@@ -82,7 +82,8 @@ pub const Mirror = struct {
+     }
+ 
+     /// The current slot's run from its owners' stored pages (a restore): a gather and all-gather a source, all ranks.
+-    pub fn fill(m: *Mirror, k: *Kv) !void {
++    pub fn fill(m: *Mirror, k: *Kv, pos: u64) !void {
++        if (pos == 0 or pos > m.positions) return;
+         const r = k.runner;
+         const page = k.pool.page;
+         const fams = k.layout.families();
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 93c47bca..3f785166 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -538,7 +538,7 @@ pub const Sessions = struct {
+             return false;
+         }
+         try s.kx.dev.syncTables();
+-        try s.kx.mirrorFill(); // TF_DSV41_KV_MIRROR: the restored rows were stored, not computed here
++        try s.kx.mirrorFill(pos); // TF_DSV41_KV_MIRROR: skip dead RoCE rebuild when pos > mirror
+         return true;
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

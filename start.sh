@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified in wojo/dsv41-1214-2x-spark-4m-turbo (2026-12): HOME=/cache digest persistence, vision_proxy.py launch, VISION_PORT <= 65534 guard.
 # Serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) on two DGX Sparks with upstream TensorFold (ashhart/TensorFold):
 #   - Rank 0 (this Spark): tensorfold-dsv41 serve /model ... (OpenAI/Anthropic API on PORT)
 #   - Rank 1 (WORKER):     tf-dsv41 follow /model /assets
@@ -150,6 +151,10 @@ wait_vision() {
 
 start_vision() {
   [[ "${VISION:-1}" == 1 ]] || return 0
+  local _vscript="/vision/vision_encoder.py"
+  if (( VISION_IDLE_UNLOAD_S > 0 )) && [[ "${VISION_WARMUP:-0}" == 0 ]] && [[ -r tools/vision/vision_proxy.py ]]; then
+    _vscript="/vision/vision_proxy.py"
+  fi
   if [[ "$VISION_MALLOC_TUNING" == 1 ]]; then
     log "Vision sidecar glibc settings: MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072"
   fi
@@ -173,7 +178,7 @@ start_vision() {
       local a
       for a in "${vision_args[@]}"; do wcmd+=" $(printf '%q' "$a")"; done
       wcmd+=" -v $(printf '%q' "$WORKER_MODEL_DIR"):/model:ro -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\""
-      wcmd+=" --entrypoint python3 $(printf '%q' "$IMAGE") /vision/vision_encoder.py"
+      wcmd+=" --entrypoint python3 $(printf '%q' "$IMAGE") $_vscript"
       wcmd+=" --model /model --host $(printf '%q' "$VISION_BIND") --port $(printf '%q' "$VISION_PORT")"
       wcmd+=" --max-images $(printf '%q' "$VISION_MAX_IMAGES") --max-rows $(printf '%q' "$VISION_MAX_ROWS")"
       wcmd+=" --idle-unload-s $(printf '%q' "$VISION_IDLE_UNLOAD_S") --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB") >/dev/null"
@@ -192,7 +197,7 @@ start_vision() {
         -v "$MODEL_DIR:/model:ro" \
         -v "$PWD/tools/vision:/vision:ro" \
         --entrypoint python3 \
-        "$IMAGE" /vision/vision_encoder.py \
+        "$IMAGE" $_vscript \
           --model /model --host "$VISION_BIND" --port "$VISION_PORT" \
           --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" \
           --idle-unload-s "$VISION_IDLE_UNLOAD_S" \
@@ -241,8 +246,15 @@ done
 [[ -z "$PREFILL_OLDEST_PCT" || "$PREFILL_OLDEST_PCT" =~ ^(0|[1-9][0-9]?|100)$ ]] || die "PREFILL_OLDEST_PCT must be a whole percentage from 0 to 100"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
-for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
+for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM THINKING_RESERVE; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
+done
+[[ "$TOOL_THINK_CLOSE" =~ ^[01]$ ]] || die "TOOL_THINK_CLOSE must be 0 or 1, not $TOOL_THINK_CLOSE"
+for v in CODE_ACCEPT ATTN_SWA_DIRECT ENGRAM_POLL; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^(0|1)$ ]] || die "$v must be 0 or 1, not ${!v}"
+done
+for v in BATCH_SHORT PREFILL_CONCURRENT; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] || die "$v must be a non-negative integer, not ${!v}"
 done
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
 [[ "$SPARK_ATTIC" =~ ^(auto|0|1)$ ]] || die "SPARK_ATTIC must be auto, 0, or 1, not $SPARK_ATTIC"
@@ -265,7 +277,9 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
 [[ "${THINKING_BUDGET_LOW:-0}" == 0 ]] || SERVE+=(--thinking-budget-low "$THINKING_BUDGET_LOW")
 [[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
+[[ "${THINKING_RESERVE:-0}" == 0 ]] || SERVE+=(--thinking-reserve "$THINKING_RESERVE")
 [[ "$LOOP_GUARD" != 1 ]] || SERVE+=(--loop-guard)
+[[ "$TOOL_THINK_CLOSE" != 1 ]] || SERVE+=(--tool-think-close)
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")
 
@@ -541,7 +555,7 @@ if (( ! DRY )); then
   scp -q "$RANK_SECRET_FILE" "$(worker_host 1):.local/state/dsv41-tensorfold/rank-secret"
   worker 1 "chmod 600 $WORKER_RANK_SECRET_FILE"
 fi
-ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret")
+ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret" "HOME=/cache")
 
 # ---------------------------------------------------------------- spark-attic (GB10 display carveout)
 ATTIC_ACTIVE=(0 0)

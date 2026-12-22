@@ -1,4 +1,5 @@
-# Upstream TensorFold (https://github.com/ashhart/TensorFold) native Zig CUDA engine for DeepSeek-V4.1-Flash-1017
+# Modified in wojo/dsv41-1214-2x-spark-4m-turbo (2026-12): TensorFold 1ce28b9630 + patches 0001..0179 + pfdense-table.json.
+# Upstream TensorFold (https://github.com/ashhart/TensorFold) native Zig CUDA engine for DeepSeek-V4.1-Flash-1214
 # (mul1 EXL3, TP=2 on DGX Spark sm_121):
 #   - tensorfold-dsv41 (rank 0 HTTP server)
 #   - tf-dsv41         (rank 1 follower + CLI tools)
@@ -36,7 +37,7 @@ ARG TF_REF
 ARG XGRAMMAR_TAG=v0.2.8
 ARG XGRAMMAR_COMMIT=97787376faee5ed8466cfad57c99855e4ce2f6aa
 
-# Fetch upstream TensorFold at the pinned commit and apply any minimal local patches
+# Fetch upstream TensorFold at the pinned commit and apply patch series 0001..0179
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
@@ -60,6 +61,9 @@ RUN cd /tensorfold && \
     test -x /opt/tensorfold/bin/tf-dsv41-token-map && \
     test -x /opt/tensorfold/bin/tf-dsv41-assets && \
     test -x /opt/tensorfold/bin/tf-dsv41-engram-pack
+
+# Pre-tuned sm_121 prefill-dense GEMM lookup table (from jayleaton/deepseek-v41-tensorfold-spark)
+COPY pfdense-table.json /opt/tensorfold/share/pfdense-table.json
 
 # Build libtfgrammar.so (xgrammar v0.2.8) for structured output & required tool calls
 RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules \

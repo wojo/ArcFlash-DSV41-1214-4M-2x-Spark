@@ -245,7 +245,7 @@ Ported strictly lossless engine, vision, config, and 2-Spark fleet operations im
   by **Hector Isaza ([hecisaza](https://github.com/hecisaza))** with the verify step of
   [inference-agent-kit](https://github.com/hecisaza/inference-agent-kit), checks it on a running server: on a pair it exits 1 on
   the image before the patch and 0 on `exl3-tp2-9d0f4a04af7f`, whose replies to `tools/exact.py`'s 39 prompts are identical
-  ([measurements](docs/measurements.md)).
+  (measurements (`docs/measurements.md`, upstream Mia archive)).
 - `zig/patches/0042-kv-shard-pieces.patch` (no switch of its own): with `KV_SHARD=1` a prompt pass runs in pieces, so
   `TF_FILL_CHUNKS`, `TF_FILL_CUT_IN` and the rest work with KV sharding. Before, `Lanes.prefillPart` ran every sharded
   pass whole: a short request waited for a cold long prompt (25.7 s for one sent 8 s into a 70K-token prompt; 0.37-0.5 s
@@ -409,7 +409,7 @@ Ported strictly lossless engine, vision, config, and 2-Spark fleet operations im
   `TENSORFOLD_PREPARE_FLOOR_GIB` (default 3; `0` off), and a kept-alive connection keeps at most 1 MiB between its
   requests. Replies are unchanged (`zig build test-golden`). By **Robert Wojciechowski ([wojo](https://github.com/wojo) on GitHub, [@rwojo](https://x.com/rwojo) on X)**.
 - **Port of Robert Wojciechowski's (**[wojo](https://github.com/wojo)** on GitHub, **[@rwojo](https://x.com/rwojo)** on X) GLM-5.3-Flash patches, off by default**
-  ([docs/PORT-RECIPE.md](docs/PORT-RECIPE.md), README "Spill v2 and KV sharding"): the spill tier and its v2 block store
+  (docs/PORT-RECIPE.md (`docs/PORT-RECIPE.md`, upstream Mia archive), README "Spill v2 and KV sharding"): the spill tier and its v2 block store
   with quotas and crash recovery (GLM `0088`/`0110`, PRs #78 and #124, on **[BadAd84](https://github.com/BadAd84)**'s
   block-tier design, #118), chat continuation (`0111`, #128), KV sharding with prompt borrowing and the ring exchange
   (`0118`, #152) and the parked-page startup budget (`0119`, #149), ported to the native engine as twelve

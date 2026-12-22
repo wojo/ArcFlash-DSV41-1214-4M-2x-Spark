@@ -1,0 +1,80 @@
+# Patch Inventory (`zig/patches-upstream/0001..0179`)
+
+All **179 patches** apply cleanly in order (`git apply --check`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Total diff across all 179 patches is **75,850 lines** (`64,575` upstream `jayleaton` + `5,459` ported MiaAI-Lab overlay + `3,068` custom 4M Turbo patches + **`2,748` lines** of 6 verified non-lossy upstream & community patches).
+
+---
+
+## 1. Base Optimization Stack: `jayleaton` `PF_8K` CUDA/FP8 Kernel Stack (`0001..0147`, 64,575 lines)
+
+- **Source:** [`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark) @ `5e5598003aba` (upstream "Wave 14.2" release series, Apache-2.0)
+- **Authors:** Jay Leaton (`@jayleaton`), Haki0x (`@Haki0x`, `0146` VL workspace fix), and upstream TensorFold / community contributors — verbatim upstream notice preserved at [`licenses/NOTICE.jayleaton`](licenses/NOTICE.jayleaton).
+- **Copied verbatim** alongside `zig/pfdense-table.json`.
+- **Highlights:** 8K prefill segments (`PF_8K=1`), workspace aliasing (`PF_WS_SHARE=1`), native CUDA CSA2/SWA prefill attention (`ATTN_PF_CUDA=1`, extended to `KV_SPLIT=1` by patch `0166`), 4-row streaming top-k (`STREAM_RB=4`), E4M3 Tensor Core routed-MoE (`GM_FP8_V2=1`) and dense prefill (`PF_DENSE_FP8=1`), BF16 TC router (`RG_TC=1`), fused/split FP8-comm mHC (`MHC_PF_FUSED`/`SPLIT`/`FP8_COMM`, `MHC_PFDEC=17`), dual-HCA bulk RoCE (`ROCE_BULK=1`), bit-exact `DENSE3_MINB4=1`, `DRAFT_TEMP_ADAPT=1`, VL workspace fix (`0146`), and AOT short-tail enumeration fix (`0147`).
+
+---
+
+## 2. Ported MiaAI-Lab Overlay (`0148..0165`, 5,459 lines)
+
+Ported cleanly from [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.2`, `f8a3630`, Apache-2.0) onto `1ce28b9630b8` + `0001..0147`:
+
+| Patch | Upstream Origin | Author(s) | Summary |
+|---|---|---|---|
+| `0148-mia-0078-server-tcp-nodelay.patch` | Mia `0078` | MiaAI-Lab | Enable `TCP_NODELAY` on HTTP sockets & bounded adaptive SSE flush (`SSE_PACE`) |
+| `0149-mia-0085-anthropic-budget-default.patch` | Mia `0085` (PR `#202`) | MiaAI-Lab | Anthropic `thinking: {"type": "enabled"}` accepts omitted `budget_tokens` |
+| `0150-mia-0086-whole-reply-withholds-cut-call.patch` | Mia `0086` (PR `#185`) | MiaAI-Lab | Non-streamed chat replies withhold unparseable tool calls cut at `max_tokens` |
+| `0151-mia-0094-open-engram-before-check.patch` | Mia `0094` (PR `#243`, fixes `#242`) | **m4rcde** | Open Engram table via `engramSource()` before checking `f.engram_rows == null` |
+| `0152-mia-0100-dsml-malformed-param-recovery.patch` | Mia `0100` (fixes `#176`) | MiaAI-Lab | Recover DSML parameters omitting `string="true"\|"false"` |
+| `0153-mia-0105-sessions-idle-recency.patch` | Mia `0105` (PR `#245`) | **krunkosaurus** | Preserve idle chat LRU eviction order when sibling chats share a hot prefix |
+| `0154-mia-0106-server-effort-budgets.patch` | Mia `0106` (PR `#220`) | **NiloLemos** | Opt-in per-effort reasoning token caps (`--thinking-budget-low` / `--thinking-budget-medium`) |
+| `0155-mia-0108-hide-dsml-opener-at-token-limit.patch` | Mia `0108` (PR `#246`) | **krunkosaurus** | Hide bare DSML tool-call opener cut at token limit + Unicode whitespace parity |
+| `0156-mia-0117-core-deliver-decode-before-finals.patch` | Mia `0117` (PR `#281`, `#279`) | **lxman** | Deliver active decode tokens (`deliverReady`) before blocking on non-join `runFinals()` |
+| `0157-mia-pr287-0119-count-piece-gpu-time-as-prefill.patch` | Mia PR `#287` (fixes `#286`) | **hackenschere** *(tested & ported by wojo)* | Count piece GPU time as prefill so `PREFILL_SHARE` keeps active decoders smooth |
+| `0158-mia-pr292-0119-sessions-forget-damaged.patch` | Mia PR `#292` (fixes `#289`) | **lxman** | Backport TensorFold `#9830` `forgetDamaged()` and slot growth recovery |
+| `0159-mia-0116-dsml-nested-markup.patch` | Mia `0116` (PR `#273`, fixes `#266`) | **lxman** | Support unspaced `<｜DSML｜parameter>` and balanced nested DSML tool-call markup |
+| `0160-mia-0090-0092-0107-session-marks.patch` | Mia `0090`+`0092`+`0107` (PR `#247`) | **NiloLemos**, **krunkosaurus**, MiaAI-Lab | `TF_DSV41_SESSION_MARKS=1` (system/rewind snapshots + short shared prefix fallback, adapted to `max_slots=32` & `vision_cuda`) |
+| `0161-mia-0099-prefill-oldest-share.patch` | Mia `0099` (PR `#239`, fixes `#238`) | **krunkosaurus** | `TF_DSV41_PREFILL_OLDEST_PCT` anti-starvation floor for oldest admitted prompt |
+| `0162-mia-0114-tool-choice-none-keep-prompt-tools.patch` | Mia `0114` (PR `#277`, fixes `#272`) | **lxman** | Keep rendered tools in prompt when `tool_choice="none"` to preserve prefix cache |
+| `0163-mia-0001-float-linear-engram-wkv.patch` | Mia `0001` | MiaAI-Lab | `engram.wkv` BF16 float-linear and MoE prefill plain dispatch for `2.92 bpw` weights |
+| `0164-mia-0002-exl3-v2-markov-and-ape.patch` | Mia `0002` | MiaAI-Lab | EXL3 v2/v3 `markov_w1/w2` and `compressor.ape` checkpoint loading |
+| `0165-mia-0005-0079-fast-plain-bf16-cublaslt.patch` | Mia `0005`+`0079` (PR `#217`) | MiaAI-Lab, **wojo** | cuBLASLt BF16 Tensor Core `PlainBlas` (4×8 MiB per-stream workspaces; keeps `.ix_wp` FP32 so `RG_TC=1` stays active) |
+
+---
+
+## 3. 4M Turbo Custom Patches (`0166..0173`, 3,068 lines)
+
+Authored by Robert Wojciechowski (`@wojo`, Apache-2.0) to make **`4.0M` `KV_SPLIT=1`** match or outperform unsplit `2.0M` (`KV_SPLIT=0`) across `8K–256K` prefill, concurrent TTFT, and multi-stream decode, and to add native `cache_salt` isolation and `prompt_logprobs` / `echo=true` scoring on `dsv41-cuda`:
+
+| Patch | Lines | Files | Summary & Role |
+|---|---:|---|---|
+| `0166-dsv41-attn-pf-cuda-kv-split.patch` | 131 | `block_prefill_attn.zig`, `kv_emit_check.zig`, `longpf.zig` | Lifts `!e.o.pool.?.split` guards so `ATTN_PF_CUDA=1`, fused `wo_a`, and `longpf` union-cap overflow run under `KV_SPLIT=1`, unlocking full native CUDA `PF_8K` prefill on a `4.0M` split KV pool. |
+| `0167-dsv41-kv-split-history-reuse.patch` | 204 | `cuda_kv.zig`, `kernels_ops.zig`, `kv/split.zig` | Caches `KV_SPLIT_HISTORY` `w.kx.recv` across shared-source index layers (`L20 → L24/28/32/36`), eliminating 4 of 5 `L20` `hist_gather` + RoCE `allGather` passes per chunk (`-61.5%` split-KV prefill RoCE bytes). |
+| `0168-dsv41-kv-mirror-prefill-and-emit-multi.patch` | 124 | `block_prefill_attn.zig`, `block_prefill_emit.zig`, `kv_mirror_test.zig` | Reads directly from the local `KV_MIRROR` during prefill when queried spans fit inside the mirror, unlocks batched `emitMulti` (`piece_runs` + `replay_runs`) under `KV_SPLIT=1`, and skips wasted `mirrorStore` writes past `KV_MIRROR`. |
+| `0169-dsv41-skip-mirror-fill-past-mirror.patch` | 57 | `cuda_kv.zig`, `cuda_kv_mirror.zig`, `sessions_gpu.zig` | Short-circuits dead RoCE `Mirror.fill()` rebuilds when restoring cached prefixes past `KV_MIRROR`. |
+| `0170-dsv41-k4-skip-redundant-memset.patch` | 25 | `forward_prefill_k4.zig` | Drops a redundant `3.2 GiB` full-slab memset inside `k4Acquire()` (`1,017 ms → 132–148 ms` per cold `>8K` allocation), making `PF_KEEP_WS=0` essentially free while preserving idle RAM headroom. |
+| `0171-dsv41-adaptive-plain-streams.patch` | 161 | `draft/calib_env.zig`, `draft/depth.zig`, `draft/lanes.zig`, `draft/policy.zig`, `env_validate_test.zig` | Fixes upstream `HeldMismatch` crash in `DRAFT_PLAIN_STREAMS` (`draft/policy.zig`) and adds `TF_DSV41_PLAIN_CONF_MAX` adaptive cutoff (opt-in via `DRAFT_PLAIN_STREAMS=6`; default `0` runs full DSpark drafting across all concurrency levels). |
+| `0172-dsv41-cache-salt.patch` | 758 | 16 files (`sessions/prefix.zig`, `sessions/store*.zig`, `sessions_gpu.zig`, `target.zig`, `vision_key.zig`, `forward*.zig`, `lane_rounds.zig`, …) | Native `cache_salt` isolation in the `dsv41-cuda` prefix KV store (RAM, GPU, and NVMe session tiers) so multi-tenant clients and SparkModelBench v2 cold-prefill verification (`cold_cache_verified: true`) isolate prefix namespaces cleanly without flushing the shared pool. |
+| `0173-dsv41-prompt-logprobs.patch` | 1,608 | 22 files (`pointwise.cu`, `prompt_logprobs.zig`, `forward_prefill.zig`, `block_prefill*.zig`, `target.zig`, `draft/lanes.zig`, …) | Native `prompt_logprobs` and `/v1/completions` `echo=true` CUDA kernel across `TP=1..4` (handles multi-piece 8K prefill, distributed vocabulary log-softmax over TP ranks, and exact token-aligned logprob reporting; `0` non-finite tokens across `54,957` scored tokens). |
+
+---
+
+## 4. Verified Non-Lossy Upstream & Community Patches (`0174..0179`, 2,748 lines)
+
+Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
+
+| Patch | Lines | Author(s) | Upstream Origin | Summary & Role |
+|---|---:|---|---|---|
+| `0174-dsv41-split-kv-compact-union.patch` | 676 | **ashhart** | TensorFold upstream | Omits padding from negotiated split-KV prefill unions (`KV_SPLIT_COMPACT=1`) and verifies exact top-k selection tie agreement across TP ranks before packing. |
+| `0175-dsv41-engram-demand-priority.patch` | 272 | **ashhart** | TensorFold upstream | Prioritizes full Engram demand groups ahead of queued read-ahead in both Linux and Darwin reader pools, preserving extent order and payload bytes. |
+| `0176-server-tool-grammar-defs-pattern.patch` | 398 | **lxman** | Mia PR `#307` (fixes `#303`/`#304`/`#305`) | Fixes DeepSeek DSML tool grammar probe, hoists local `$defs`/`definitions` in `.json` mode, rewrites unanchored regex patterns for xgrammar v0.2.8, and orders required object properties first. |
+| `0177-server-tool-choice-none-dsml-strip.patch` | 275 | **lxman** | Mia PR `#308` | Strips suppressed DSML/tool-call envelopes on whole and streamed replies under `tool_choice="none"` while keeping tools in the rendered prompt for prefix cache hits. |
+| `0178-cuda-graph-cache-retry.patch` | 305 | **hackenschere** | TensorFold upstream | One failed CUDA graph capture no longer disables graphs for the lifetime of the server: held graphs stay active, new keys retry after 64 steps with exponential backoff (disabling only after 8 consecutive failures). |
+| `0179-dsv41-index-tp-shard-embed-mmap.patch` | 822 | **ashhart** | TensorFold upstream | **2× faster** O(N²) TP-sharded long-context indexer selection (`TF_DSV41_INDEX_TP_SHARD`, default `1` on `TP>1`, bit-exact `[h, topk]` all-gather with zero new Triton cubins) + zero-copy reclaimable ATS file-mmap of BF16 `embed.weight` (`TF_DSV41_EMBED_MMAP`, auto on Linux ATS GPUs, reclaiming **`~644 MiB/rank`** / `~1.26 GiB` across 2× GB10). |
+
+---
+
+## 5. Recipe, Preset & Ops Additions (`scripts/`, `start.sh`, `tools/vision/`)
+
+- **Four built-in presets (`PROFILE=turbo` / `quality` / `balanced` / `strict`) + `./scripts/switch.sh`:** Safe single-command preset & checkpoint switcher (`./scripts/switch.sh <turbo|quality|balanced|strict> [--derisked 0|1] [--no-restart]`) that cleans stale `EXPERT_TOPP=` / `PF_DENSE_FP8=` / `ADAPT_BYPASS=` overrides in `scripts/local.sh`.
+- **Shared family `ASSETS_DIR` & `RUNTIME_CACHE_DIR` + `aot-needs.stamp` (`scripts/generate_assets.sh`):** Shares `assets-dsv41-1214-ctx${CONTEXT}` and `cache-dsv41-1214` across `DERISKED=0` and `DERISKED=1` (keeping `PREPARED_DIR` and `SESSIONS_DIR` strictly per-checkpoint) and hashes `(IMAGE, sigs.json, CONTEXT, POOL_TOKENS, PARALLEL, DRAFTS, sorted AOT_ENV)` into `aot-needs.stamp` to skip redundant 22-minute AOT re-enumeration (`FORCE_AOT=1` bypasses).
+- **`tools/vision/vision_proxy.py` & `HOME=/cache`:** Pure-stdlib worker TCP proxy (`~9.5–12 MiB` idle RSS, reaps PyTorch after `60s` idle) and persistent `/cache` digest/NV cache for `~3.2×` faster warm restarts.
+- **Championship `scripts/config.sh` defaults:** `DERISKED=0` (stock `1214`, rev `8aa45ea4118e`), `PROFILE=turbo`, `POOL_TOKENS=4194304` (`4.0M`), `CONTEXT=1048576`, `PARALLEL=8`, `KV_SPLIT=1`, `KV_SPLIT_COMPACT=1`, `KV_MIRROR=16384`, `PF_KEEP_WS=0`, `PF_WS_FLOOR_GIB=2.5`, `PF_8K=1` (`8064`), `PF_DENSE_FP8=1`, `PREFILL_CONCURRENT=6`, `PREFILL_SHARE=0.92`, `PF_OVERLAP=0`, `ROUTER_SK=1`, `LIN2_CLUSTER=1`, `DENSE3_MINB4=1`, `ROUND_GRAPH=split,gate`, `BRANCHES=1`, `GRAPHS_MAX=48`, `CODE_ACCEPT=1`, `ATTN_SWA_DIRECT=1`, `ENGRAM_POLL=1`, `BATCH_SHORT=512`, `PREFILL_OLDEST_PCT=0`, `DRAFT_PLAIN_STREAMS=0`, `SPEC_NUCLEUS=1`, `STREAM_LAZY=1`, `VISION_ON_WORKER=1`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1`, `THINKING_RESERVE=0`, `THINKING_BUDGET_LOW=2048`, `THINKING_BUDGET_MEDIUM=4096`.

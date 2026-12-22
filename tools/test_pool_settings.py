@@ -18,7 +18,7 @@ class PoolSettingsTest(unittest.TestCase):
         self.root = Path(temp.name)
         (self.root / "scripts").mkdir()
         for f in ("start.sh", "scripts/config.sh", "scripts/nodes.sh", "scripts/banner.sh",
-                  "scripts/memavail.sh", "scripts/port.sh"):
+                  "scripts/memavail.sh"):
             shutil.copy2(ROOT / f, self.root / f)
         # No SSH, Docker daemon or RDMA hardware. Keep the real preflight,
         # environment construction and command formatting for both ranks.
@@ -43,9 +43,9 @@ detect_links() {
                               text=True, timeout=15)
 
     def test_raw_engine_exports_cannot_override_rank_mapping(self):
-        for context, pool, slots, split in [(1048576, 1572864, 4, 0), (65536, 131072, 6, 1)]:
+        for context, pool, slots, split in [(1048576, 4194304, 8, 1), (65536, 131072, 6, 0)]:
             with self.subTest(slots=slots):
-                settings = {} if slots == 4 else dict(CONTEXT=str(context), POOL_TOKENS=str(pool),
+                settings = {} if slots == 8 else dict(CONTEXT=str(context), POOL_TOKENS=str(pool),
                                                       PARALLEL=str(slots), KV_SPLIT=str(split))
                 expected = {"TF_DSV41_CONTEXT": context, "TF_DSV41_POOL_TOKENS": pool,
                             "TF_DSV41_SLOTS": slots, "TF_DSV41_KV_SPLIT": split}

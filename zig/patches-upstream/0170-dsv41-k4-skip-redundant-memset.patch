@@ -1,0 +1,25 @@
+From 36f0b4688c532e718d0c490689c90067f3a57051 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Mon, 21 Dec 2026 22:26:13 -0500
+Subject: [PATCH] dsv41: skip redundant 3.2 GiB full-slab memset in k4Acquire()
+
+---
+ zig/src/families/deepseek_v41/forward_prefill_k4.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index 10a5fac0..30375663 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -256,7 +256,7 @@ pub fn k4Acquire(f: *Forward) !void {
+     errdefer for (pl.sizes.keys()) |k| {
+         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);
+     };
+-    try b.fill8(0, null);
++    // Explicit glue ops (gm_ticket, zeros) zero every role requiring zero-init; skip redundant 3.2 GiB full-slab memset.
+     for (pl.sizes.keys(), pl.sizes.values()) |k, v| {
+         if (std.mem.indexOf(u8, k, K4.tag) == null) continue;
+         try f.runner.external(k, b.ptr + layout.next(k, v));
+-- 
+2.54.0 (Apple Git-157)
+

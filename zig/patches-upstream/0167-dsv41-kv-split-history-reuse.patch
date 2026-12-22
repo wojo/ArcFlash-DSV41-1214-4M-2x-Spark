@@ -1,0 +1,204 @@
+From 264ebefc10af6104e3befef2256a6d090070ba71 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Mon, 21 Dec 2026 19:48:41 -0500
+Subject: [PATCH] dsv41: reuse KV_SPLIT_HISTORY recv buffer across
+ shared-source index layers (L20->L24/28/32/36)
+
+---
+ zig/src/families/deepseek_v41/cuda_kv.zig     | 24 ++++++++++++++++++-
+ zig/src/families/deepseek_v41/kernels_ops.zig | 11 +++++++++
+ zig/src/families/deepseek_v41/kv/split.zig    | 18 +++++++++++---
+ 3 files changed, 49 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index 2b4b6d78..2e17b54e 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -167,6 +167,8 @@ pub fn afterBoot(b: Boot) !void {
+     if (x.worst < b.target) if (!quiet) std.log.warn("kv: memory: floor {d:.2} GiB is under the {d} GiB target (TF_DSV41_FLOOR_GIB)", .{ x.worst, b.target });
+ }
+ 
++const HistCache = struct { comp: u64, recv: u64, pages: u32, psh: u32, m: u32 };
++
+ pub const Kv = struct {
+     gpa: std.mem.Allocator,
+     layout: kv.Layout,
+@@ -191,6 +193,8 @@ pub const Kv = struct {
+     dedup: ?cuda.DeviceBuffer = null,
+     /// TF_DSV41_KV_SPLIT_HISTORY: a union that fits the cap sends the slot's owned rows (kv/split.zig HistArgs)
+     hist: bool = false,
++    /// Last history union gathered into recv within the current segment (reused by shared-source index layers like L24/28/32/36).
++    hist_cached: ?HistCache = null,
+     stats: Stats = .{},
+     /// the last union's row blocks when it took several (empty: one block); longpf.zig exchanges them block by block
+     blocks: std.ArrayList(kv.split.Block) = .empty,
+@@ -293,6 +297,7 @@ pub const Kv = struct {
+     /// Slot i becomes the current one (slots.zig: one-slot operations on slot i).
+     pub fn select(k: *Kv, i: u32) void {
+         k.slot = k.slots[i];
++        k.hist_cached = null;
+     }
+ 
+     /// The emitter's view of the pool (block.Options.pool).
+@@ -335,18 +340,21 @@ pub const Kv = struct {
+ 
+     /// Maps every page holding positions < end and uploads the changed table entries (before a window's launches).
+     pub fn reserve(k: *Kv, end: u64) !void {
++        k.hist_cached = null;
+         try k.slot.ensure(end);
+         try k.dev.syncTables();
+     }
+ 
+     /// Keeps the pages holding positions < keep (a rollback, or a release at 0).
+     pub fn truncate(k: *Kv, keep: u64) !void {
++        k.hist_cached = null;
+         _ = try k.slot.truncate(keep);
+         try k.dev.syncTables();
+     }
+ 
+     /// The slot's pages back to the pool (a session entry may still hold them).
+     pub fn release(k: *Kv) !void {
++        k.hist_cached = null;
+         _ = try k.slot.releaseAll();
+         try k.dev.syncTables();
+     }
+@@ -376,6 +384,7 @@ pub const Kv = struct {
+ 
+     /// Every rank sends its owned selected rows (a discard row elsewhere) in one all-gather; token owner x R x K + j.
+     fn dense(k: *Kv, r: *run.Runner, c: *const calls.Call) !void {
++        k.hist_cached = null;
+         const a = try args(r, c);
+         const rows: u32 = @intCast(a.sel.shape[0]);
+         const kk: u32 = @intCast(a.sel.shape[1]);
+@@ -411,6 +420,7 @@ pub const Kv = struct {
+             const m = kv.split.historyRows(k.slot.len, a.psh, k.world);
+             if (m > 0 and m <= k.opts.union_cap / ((@as(u64, k.world) + 1) * block.Pool.row_bytes)) return k.historyOf(r, a, n, kk, m);
+         }
++        k.hist_cached = null;
+         // the drain also ends the last union's async uploads, so its pinned staging is free again
+         try r.stream.synchronize();
+         const sel = (try pinned(r.d, &k.pin_sel, n * kk * 4)).slice(i32)[0 .. n * kk];
+@@ -459,7 +469,13 @@ pub const Kv = struct {
+             .send = a.send,
+             .tok = a.tok,
+         };
++        const cache_key: HistCache = .{ .comp = a.comp, .recv = a.recv, .pages = k.slot.len, .psh = a.psh, .m = m };
++        if (k.hist_cached != null and std.meta.eql(k.hist_cached.?, cache_key) and k.x.kernels.vtable.history_tok != null) {
++            try k.x.historyTok(h, r.stream.handle);
++            return;
++        }
+         try k.x.history(h, a.recv, r.stream.handle);
++        k.hist_cached = cache_key;
+         k.stats.unions += 1;
+         k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, m) * k.world);
+         k.stats.bytes += @as(u64, m) * block.Pool.row_bytes * k.world;
+@@ -499,6 +515,7 @@ pub const Kv = struct {
+ 
+     /// Block j of the kept union: its rows from their owners into the receive buffer (on the compute stream).
+     pub fn fetchBlock(k: *Kv, r: *run.Runner, j: usize) !void {
++        k.hist_cached = null;
+         var off: u64 = 0;
+         for (k.blocks.items[0..j]) |b| off += b.phys.len;
+         const b = k.blocks.items[j];
+@@ -514,7 +531,7 @@ const Ops = struct {
+     r: *run.Runner,
+ 
+     fn kernels(o: *Ops) kv.split.Kernels {
+-        return .{ .ptr = o, .vtable = &.{ .dense = dense, .gather = gather, .pack = pack, .dedup = dedup, .history = history } };
++        return .{ .ptr = o, .vtable = &.{ .dense = dense, .gather = gather, .pack = pack, .dedup = dedup, .history = history, .history_tok = historyTok } };
+     }
+ 
+     fn self(ptr: *anyopaque) *Ops {
+@@ -541,6 +558,11 @@ const Ops = struct {
+         try r.kernels.others(r.stream).kvHistory(.{ .sel = a.sel, .rows = a.rows, .k = a.k, .table = a.table, .pages = a.pages, .psh = a.psh, .rank = a.rank, .world = a.world, .m = a.m, .row_bytes = a.row_bytes, .base = a.base, .send = a.send, .tok = a.tok });
+     }
+ 
++    fn historyTok(ptr: *anyopaque, a: kv.split.HistArgs, _: tp.collective.Stream) anyerror!void {
++        const r = self(ptr).r;
++        try r.kernels.others(r.stream).kvHistoryTok(.{ .sel = a.sel, .rows = a.rows, .k = a.k, .table = a.table, .pages = a.pages, .psh = a.psh, .rank = a.rank, .world = a.world, .m = a.m, .row_bytes = a.row_bytes, .base = a.base, .send = a.send, .tok = a.tok });
++    }
++
+     fn dedup(ptr: *anyopaque, a: kv.split.DedupArgs, _: tp.collective.Stream) anyerror!void {
+         const r = self(ptr).r;
+         const p = a.p;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index fba57423..47c969fa 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -519,6 +519,17 @@ pub const Ops = struct {
+         }
+     }
+ 
++    /// kvsplit history token remap only (reuses recv already gathered for the same source layer).
++    pub fn kvHistoryTok(o: Ops, a: kvsplit.HistArgs) !void {
++        const fs = o.f.kv_hist orelse return error.Unsupported;
++        if (a.row_bytes == 0 or a.row_bytes % 8 != 0 or a.k == 0 or a.world == 0 or a.world > 8 or a.psh > 30) return error.Shape;
++        const n = @as(u64, a.rows) * a.k;
++        if (n == 0) return;
++        var args: cuda.Args = .{};
++        args.add(a);
++        try o.go(fs[1], .{ kvsplit.grid(n), 1, 1 }, 256, 0, null, &args);
++    }
++
+     /// kvsplit gather: send[i] = base row phys[i] (uint32 [n]).
+     pub fn kvGather(o: Ops, base: u64, row_bytes: u32, phys: u64, n: u32, send: u64) !void {
+         if (row_bytes == 0 or row_bytes % 8 != 0) return error.Shape;
+diff --git a/zig/src/families/deepseek_v41/kv/split.zig b/zig/src/families/deepseek_v41/kv/split.zig
+index 36c79ba5..557ecc45 100644
+--- a/zig/src/families/deepseek_v41/kv/split.zig
++++ b/zig/src/families/deepseek_v41/kv/split.zig
+@@ -161,22 +161,22 @@ pub const Kernels = struct {
+         dedup: ?*const fn (ptr: *anyopaque, a: DedupArgs, stream: Stream) anyerror!void = null,
+         /// The history union's gather and tokens (kvsplit.cu hist_*: two launches); null: unions plan on the host.
+         history: ?*const fn (ptr: *anyopaque, a: HistArgs, stream: Stream) anyerror!void = null,
++        /// History token remap only (kvsplit.cu hist_tok_kernel): reuses recv already gathered for the same source.
++        history_tok: ?*const fn (ptr: *anyopaque, a: HistArgs, stream: Stream) anyerror!void = null,
+     };
+ };
+ 
+ /// The kernels on host memory (host pointers): the reference the device kernels must equal, and the host ranks' path.
+ pub const HostKernels = struct {
+     pub fn kernels(h: *HostKernels) Kernels {
+-        return .{ .ptr = h, .vtable = &.{ .dense = dense, .gather = gather, .pack = pack, .dedup = dedup, .history = history } };
++        return .{ .ptr = h, .vtable = &.{ .dense = dense, .gather = gather, .pack = pack, .dedup = dedup, .history = history, .history_tok = historyTok } };
+     }
+ 
+     /// hist_gather / hist_tok: row i of this rank's list is its page rank + W (i >> psh); the tokens by historyIndex.
+     fn history(_: *anyopaque, a: HistArgs, _: Stream) anyerror!void {
+-        const sel: [*]const i32 = @ptrFromInt(a.sel);
+         const table: [*]const i32 = @ptrFromInt(a.table);
+         const base: [*]const u8 = @ptrFromInt(a.base);
+         const send: [*]u8 = @ptrFromInt(a.send);
+-        const tok: [*]i32 = @ptrFromInt(a.tok);
+         const mask = (@as(u32, 1) << @intCast(a.psh)) - 1;
+         for (0..a.m) |i| {
+             const lp = a.rank + a.world * (@as(u32, @intCast(i)) >> @intCast(a.psh));
+@@ -184,6 +184,12 @@ pub const HostKernels = struct {
+             const phys = (@as(usize, @intCast(table[lp])) << @intCast(a.psh)) | (i & mask);
+             @memcpy(send[i * a.row_bytes ..][0..a.row_bytes], base[phys * a.row_bytes ..][0..a.row_bytes]);
+         }
++        try historyTok(undefined, a, null);
++    }
++
++    fn historyTok(_: *anyopaque, a: HistArgs, _: Stream) anyerror!void {
++        const sel: [*]const i32 = @ptrFromInt(a.sel);
++        const tok: [*]i32 = @ptrFromInt(a.tok);
+         for (0..@as(usize, a.rows) * a.k) |i| {
+             if (sel[i] < 0) {
+                 tok[i] = -1;
+@@ -468,6 +474,12 @@ pub const Exchange = struct {
+         try x.comm.allGather(a.send, recv, @as(usize, a.m) * a.row_bytes, .u8, stream);
+     }
+ 
++    /// Reuse an already-gathered history recv buffer (same source layer in the same segment): remap tokens only.
++    pub fn historyTok(x: Exchange, a: HistArgs, stream: Stream) !void {
++        const f = x.kernels.vtable.history_tok orelse return error.Unsupported;
++        try f(x.kernels.ptr, a, stream);
++    }
++
+     /// One union block: this rank's M rows (phys: the block's list on the device) to send, recv [W, M, rb].
+     pub fn unionBlock(x: Exchange, base: u64, row_bytes: u32, phys: DevicePtr, m: u32, send: DevicePtr, recv: DevicePtr, stream: Stream) !void {
+         try x.kernels.vtable.gather(x.kernels.ptr, base, row_bytes, phys, m, send, stream);
+-- 
+2.54.0 (Apple Git-157)
+

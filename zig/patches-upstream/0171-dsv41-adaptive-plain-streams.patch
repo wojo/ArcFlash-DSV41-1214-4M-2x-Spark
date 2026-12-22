@@ -1,0 +1,161 @@
+From 61ea820f2351f7a532f47917e56fcde9aa595c0d Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Mon, 21 Dec 2026 22:26:13 -0500
+Subject: [PATCH] dsv41: fix plain_streams HeldMismatch and add
+ TF_DSV41_PLAIN_CONF_MAX adaptive cutoff
+
+---
+ .../families/deepseek_v41/draft/calib_env.zig |  1 +
+ zig/src/families/deepseek_v41/draft/depth.zig |  1 +
+ zig/src/families/deepseek_v41/draft/lanes.zig | 36 +++++++++++++++----
+ .../families/deepseek_v41/draft/policy.zig    |  3 +-
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/platform/environment_deepseek.zig     |  1 +
+ 6 files changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 8f9dccb5..e39a17cf 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -227,6 +227,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     if (try @import("sys").environment.value(?u64, "TF_DSV41_GRAPH_ROWS_MAX", get("TF_DSV41_GRAPH_ROWS_MAX"), null)) |v|
+         s.max_rows = @max(1, @min(v, costs_mod.max_rows));
+     s.plain_streams = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_PLAIN_STREAMS", get("TF_DSV41_DRAFT_PLAIN_STREAMS"), s.plain_streams);
++    s.plain_conf_max = try @import("sys").environment.value(f64, "TF_DSV41_PLAIN_CONF_MAX", get("TF_DSV41_PLAIN_CONF_MAX"), s.plain_conf_max);
+     s.sampled_cal = try @import("sys").environment.value(bool, "TF_DSV41_SAMPLED_CAL", get("TF_DSV41_SAMPLED_CAL"), s.sampled_cal);
+     s.forespark = try @import("sys").environment.value(bool, "TF_DSV41_FORESPARK", get("TF_DSV41_FORESPARK"), s.forespark);
+     return s;
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 27d6acc9..43c71cfd 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -25,6 +25,7 @@ pub const Settings = struct {
+     code_accept: bool = false, // TF_DSV41_CODE_ACCEPT: expand high-acceptance short-context chains
+     context_bucket: u64 = 2048, // TF_DSV41_GRAPH_BUCKET; short contexts only use its linear buckets
+     plain_streams: usize = 0, // TF_DSV41_DRAFT_PLAIN_STREAMS: a round with this many active streams or more decodes plain; 0 = off
++    plain_conf_max: f64 = 1.0, // TF_DSV41_PLAIN_CONF_MAX: adaptive plain_streams cutoff on mean draft conf_ema (1.0 = unconditional)
+     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
+     forespark: bool = false, // TF_DSV41_FORESPARK: bucket-aware work-conserving fractional joint allocator
+     hybrid: hybrid_spark.Settings = .{}, // TF_DSV41_HYBRID_SPARK: opt-in 32/64-row post-MTP copy tail
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 3e50f54f..2b2a8bae 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -86,7 +86,8 @@ pub const Lanes = struct {
+     retired: [iface.max_slots]bool = @splat(false),
+     release_requested: [iface.max_slots]bool = @splat(false),
+     engine_cfg: ?*const lanes.Config = null, // `attach`'s engine: its copy windows (lane_copy_skip.zig)
+-    copy_skips: u64 = 0, // TF_DSV41_COPY_SKIP_DRAFT: slot windows carried by their copy without a DSpark ask
++    copy_skips: u64 = 0,
++    plain_probe: u32 = 0, // TF_DSV41_COPY_SKIP_DRAFT: slot windows carried by their copy without a DSpark ask
+     pub const init = @import("lane_owner.zig").init;
+     pub const deinit = @import("lane_owner.zig").deinit;
+ 
+@@ -147,7 +148,7 @@ pub const Lanes = struct {
+         for (shared, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = x.policy.depth.costs.rowsMs(@intCast(i + 1)) };
+         if (wide) x.policy.depth.set.max_rows = @max(x.policy.depth.set.max_rows, batch_rows);
+         const alloc = x.opts.lane_alloc;
+-        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = @intCast(max_r), .mtp = true, .speculate = true, .speculate_early = false, .drafts = if (x.policy.depth.set.hybrid.enabled) @intCast(max_r - 1) else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try envOn("TF_DSV41_TAIL_JOIN"), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
++        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = @intCast(max_r), .mtp = true, .speculate = true, .speculate_early = false, .drafts = if (x.policy.depth.set.hybrid.enabled) @intCast(max_r - 1) else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = if (x.opts.depth.plain_conf_max < 1.0) 0 else @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try envOn("TF_DSV41_TAIL_JOIN"), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
+     }
+ 
+     /// TF_DSV41_PIECE_RUNS=1: a round's prompt pieces of several slots in one forward (default off).
+@@ -462,15 +463,36 @@ pub const Lanes = struct {
+         }
+     }
+ 
+-    /// The plain switch: plain_streams or more streams decoding (past their prompts), so the round's windows are plain.
+-    fn wideRound(x: *const Lanes) bool {
++    /// The plain switch: plain_streams or more streams decoding, optionally gated by low mean draft confidence (TF_DSV41_PLAIN_CONF_MAX).
++    fn wideRound(x: *Lanes, req_len: usize) bool {
+         const at = x.opts.depth.plain_streams;
+         if (at == 0) return false;
+         var n: usize = 0;
++        var conf_sum: f64 = 0.0;
++        var conf_n: usize = 0;
+         for (x.by_slot) |o| if (o) |st| {
+-            n += @intFromBool(st.len > 0);
++            if (st.len > 0) {
++                n += 1;
++                if (st.conf_ema) |ce| {
++                    conf_sum += ce;
++                    conf_n += 1;
++                }
++            }
+         };
+-        return n >= at;
++        if (n < at) {
++            x.plain_probe = 0;
++            return false;
++        }
++        const max_c = x.opts.depth.plain_conf_max;
++        if (max_c >= 1.0) return true;
++        if (req_len < at or conf_n * 2 < n) return false;
++        const mean_c = conf_sum / @as(f64, @floatFromInt(conf_n));
++        if (mean_c > max_c) {
++            x.plain_probe = 0;
++            return false;
++        }
++        x.plain_probe +%= 1;
++        return (x.plain_probe % 16) != 0;
+     }
+ 
+     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+@@ -478,7 +500,7 @@ pub const Lanes = struct {
+         try x.settle();
+         _ = x.scratch.reset(.retain_capacity);
+         const a = x.scratch.allocator();
+-        const wide = x.wideRound();
++        const wide = x.wideRound(requests.len);
+         const asks = try a.alloc(iface.Ask, requests.len);
+         const whose = try a.alloc(*St, requests.len);
+         const req_s = try a.alloc(*Stream, requests.len);
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index 61cfa925..d27b8a21 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -82,6 +82,7 @@ pub const Policy = struct {
+         for (windows, 0..) |w, i| {
+             const st = x.state(w.stream);
+             if (!w.drafted or st == null or st.?.n == 0) {
++                if (w.drafted) out[i] = .{ .count = 0 };
+                 others += w.rows;
+                 other_windows += 1;
+                 continue;
+@@ -91,7 +92,7 @@ pub const Policy = struct {
+             try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+             try at.append(arena, i);
+         }
+-        if (p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) {
++        if (p.depth.set.plain_streams > 0 and p.depth.set.plain_conf_max >= 1.0 and windows.len >= p.depth.set.plain_streams) {
+             for (at.items) |i| out[i] = .{ .count = 0 };
+             return;
+         }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index b408411c..f192e6a7 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 119, 63, 34, 55 }, counts);
++    try t.expectEqual([4]usize{ 119, 63, 35, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 678e0424..d60de198 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -111,6 +111,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_SAMPLED_CAL", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_DRAFT_TEMP_SCALE", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite draft temperature scale of at least 0 (1 = unchanged, 0 = greedy draft)" },
+             .{ .name = "TF_DSV41_DRAFT_TEMP_ADAPT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
++            .{ .name = "TF_DSV41_PLAIN_CONF_MAX", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite confidence threshold 0..1 for adaptive plain_streams (1 = unconditional)" },
+             .{ .name = "TF_DSV41_HYBRID_SPARK", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_HYBRID_MAX_ROWS", .scope = .dsv41, .kind = .size, .min = 16, .max = 64, .trim = " \t\r\n", .blank_default = false, .forms = "a whole count 16..64 (default 32 when enabled, 16 when off)" },
+             .{ .name = "TF_DSV41_C1_CONCAVE_COPY", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+-- 
+2.54.0 (Apple Git-157)
+
