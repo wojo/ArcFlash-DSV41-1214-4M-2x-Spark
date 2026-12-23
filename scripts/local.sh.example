@@ -31,10 +31,16 @@ FABRIC_PEER=10.0.0.2
 # SESSIONS_DIR stay per-checkpoint), so switching profiles or checkpoints avoids re-running aot-needs.
 # PROFILE=quality
 
-# Optional: serve BeastLlama v1.0 (3.00 bpw MIT, 8-bit head/shared/dense, k2=16 patches 0180+0181)
+# Optional: serve BeastLlama v1.0 (3.00 bpw MIT, 8-bit head/shared/dense, k2=16 patches 0180+0181+0191)
 # MODEL_REPO=randomllama/DeepSeek-V4.1-Flash-1214-BeastLlama
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-BeastLlama
 # SERVED_NAME=DeepSeek-V4.1-Flash-1214-BeastLlama
+
+# Optional: low decode-gap tuning for staggered multi-agent workloads (e.g. ReceiptBench staggered C4)
+# Setting PREFILL_CHUNK <= 2048 automatically sets PF_8K=0 and syncs PREFILL_ROWS so serve_knobs + kv/sched match.
+# (Note: PREFILL_DECODE_ROWS is a legacy unused variable in TensorFold; use PREFILL_CHUNK + PREFILL_SHARE.)
+# PREFILL_CHUNK=2048
+# PREFILL_SHARE=0.75
 
 # Optional: switch to DERISKED 2.92 bpw checkpoint (default is DERISKED=0 stock 1214)
 # DERISKED=1

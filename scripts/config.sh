@@ -172,18 +172,29 @@ KV_SPLIT_EARLY="${KV_SPLIT_EARLY:-1}"
 KV_SPLIT_HISTORY="${KV_SPLIT_HISTORY:-1}"
 KV_MIRROR="${KV_MIRROR:-16384}"
 KV_SPLIT_UNION_MIB="${KV_SPLIT_UNION_MIB:-256}"
-# 4M Turbo defaults (override any knob to 0 in scripts/local.sh)
+# 4M Turbo defaults (override any knob to 0 in scripts/local.sh).
+# To A/B smaller prefill chunks for low decode-gap workloads (e.g. ReceiptBench staggered C4),
+# set PREFILL_CHUNK=2048 (and e.g. PREFILL_SHARE=0.75) in scripts/local.sh; when PF_8K is unset
+# and PREFILL_CHUNK/PREFILL_ROWS <= 2048 is requested, PF_8K auto-defaults to 0 so serve_knobs
+# and kv/sched stay in sync.
 PF_4K="${PF_4K:-0}"
-PF_8K="${PF_8K:-1}"
+if [[ -z "${PF_8K:-}" ]]; then
+  if [[ -n "${PREFILL_CHUNK:-}" && "${PREFILL_CHUNK}" != 8064 ]] || \
+     [[ -n "${PREFILL_ROWS:-}" && "${PREFILL_ROWS}" != 8064 ]]; then
+    PF_8K=0
+  else
+    PF_8K=1
+  fi
+fi
 if [[ "$PF_8K" == 1 ]]; then
   PREFILL_CHUNK="${PREFILL_CHUNK:-8064}"
   PREFILL_ROWS="${PREFILL_ROWS:-8064}"
 elif [[ "$PF_4K" == 1 ]]; then
-  PREFILL_CHUNK="${PREFILL_CHUNK:-4032}"
-  PREFILL_ROWS="${PREFILL_ROWS:-4032}"
+  PREFILL_CHUNK="${PREFILL_CHUNK:-4096}"
+  PREFILL_ROWS="${PREFILL_ROWS:-4096}"
 else
   PREFILL_CHUNK="${PREFILL_CHUNK:-}"
-  PREFILL_ROWS="${PREFILL_ROWS:-}"
+  PREFILL_ROWS="${PREFILL_ROWS:-$PREFILL_CHUNK}"
 fi
 RG_TC="${RG_TC:-1}"
 GM_FP8="${GM_FP8:-1}"
@@ -497,15 +508,19 @@ check_runtime_memory_knobs() {
 }
 
 check_prefill_rows() {
-  [[ -n "$PREFILL_ROWS" ]] || return 0
-  if [[ "${PF_8K:-0}" == 1 ]]; then
-    [[ "$PREFILL_ROWS" == 8064 ]] || die "PF_8K=1 requires PREFILL_ROWS unset or 8064"
-  elif [[ "${PF_4K:-0}" == 1 ]]; then
-    [[ "$PREFILL_ROWS" == 4096 ]] || die "PF_4K=1 requires PREFILL_ROWS unset or 4096"
-  elif ! [[ "$PREFILL_ROWS" =~ ^[1-9][0-9]{1,3}$ ]] || \
-       (( PREFILL_ROWS < 32 || PREFILL_ROWS > 2048 || PREFILL_ROWS % 16 != 0 )); then
-    die "PREFILL_ROWS must be a multiple of 16 from 32 to 2048 (4096 with PF_4K=1, 8064 with PF_8K=1)"
-  fi
+  local v name
+  for name in PREFILL_ROWS PREFILL_CHUNK; do
+    v="${!name:-}"
+    [[ -n "$v" ]] || continue
+    if [[ "${PF_8K:-0}" == 1 ]]; then
+      [[ "$v" == 8064 ]] || die "PF_8K=1 requires $name unset or 8064"
+    elif [[ "${PF_4K:-0}" == 1 ]]; then
+      [[ "$v" == 4096 ]] || die "PF_4K=1 requires $name unset or 4096"
+    elif ! [[ "$v" =~ ^[1-9][0-9]{1,3}$ ]] || \
+         (( v < 32 || v > 2048 || v % 16 != 0 )); then
+      die "$name must be a multiple of 16 from 32 to 2048 (4096 with PF_4K=1, 8064 with PF_8K=1)"
+    fi
+  done
 }
 
 # 4M Turbo shared engine env vars passed to both ranks AND to tf-dsv41-assets aot-needs.

@@ -72,7 +72,7 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 
 ---
 
-## 4b. BeastLlama `k2=16`, Mia `v1.6.0`/`v1.6.1` Backports & Tier-1 Linux Pinned Memory (`0180..0190`)
+## 4b. BeastLlama `k2=16`, Mia `v1.6.0`/`v1.6.1` Backports & Tier-1 Linux Pinned Memory (`0180..0191`)
 
 | Patch | Author(s) | Upstream Origin | Summary & Role |
 |---|---|---|---|
@@ -87,6 +87,7 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0188-mia-0133-anthropic-system-reminder-attach.patch` | **MiaAI-Lab** | Mia `0133` | Attach trailing `<system-reminder>` blocks to `tool_result` on Anthropic `/v1/messages`. |
 | `0189-mia-0135-prompt-window-joins-its-prefetches.patch` | **hackenschere** | Mia `0135` (PR `#314`) | Join forked L2 prefetch side streams at end of `longpf.window` (and `dropForks()` on error), fixing `CUDA_ERROR_STREAM_CAPTURE_ISOLATION (905)` on wide captures. |
 | `0190-cuda-host-mmap-populate-dontfork.patch` | **wojo** | Tier-1 Lossless | Linux `mmap(MAP_PRIVATE\|MAP_ANONYMOUS\|MAP_POPULATE)` + `madvise(MADV_DONTFORK)` + `cuMemHostRegister_v2` in `zig/src/cuda/memory.zig` (`HostBuffer`) & `download_stage.zig` to eliminate `kcompactd` compaction stalls and protect RDMA buffers from fork CoW. |
+| `0191-dsv41-dense3-k2-16-lanes.patch` | **wojo** | BeastLlama `v1.0` | Promote BeastLlama `v1.0`'s 325 8-bit (`K2=16`) multi-strip dense projections (`attn.*`, `head`, `engram.wkv`, `shared`, `comp`) from `0181`'s `.strips`/`x3seg` fallback up to full fast `.lanes` across `dense3`, `dense3_m8`, `dense3_rot`, `lin2`/`lanesc`, `pfdense_k16` FP16 `.lanes`, and `pfdense_fp8` E4M3 `.lanes` (keeping `0181` intact as fallback for `n=128` / non-`dense3` widths). |
 
 ---
 

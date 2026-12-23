@@ -141,6 +141,18 @@ class ChampionshipProfilesTest(unittest.TestCase):
         )
         self.assertNotEqual(no_peer.returncode, 0)
 
+    def test_prefill_chunk_and_share_overrides(self):
+        # Setting PREFILL_CHUNK<=2048 with PF_8K unset auto-disables PF_8K and syncs PREFILL_ROWS.
+        env = _engine_env({"PREFILL_CHUNK": "2048", "PREFILL_SHARE": "0.75"})
+        self.assertNotIn("TF_DSV41_PF_8K", env)
+        self.assertEqual(env["TF_DSV41_PREFILL_CHUNK"], "2048")
+        self.assertEqual(env["TF_DSV41_PREFILL_ROWS"], "2048")
+        self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.75")
+        # Explicit PF_8K=1 with PREFILL_CHUNK=2048 must still fail preflight validation.
+        bad = _run_bash("source ./scripts/config.sh; check_prefill_rows", {"PF_8K": "1", "PREFILL_CHUNK": "2048"})
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("PF_8K=1 requires PREFILL_CHUNK", bad.stderr)
+
     def test_vision_on_worker_auto_and_sampling_flags_validation(self):
         # Invalid sampling flags must be refused cleanly by start.sh preflight.
         p = _run_bash("bash start.sh --help")

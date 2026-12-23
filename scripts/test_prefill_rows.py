@@ -71,7 +71,7 @@ class PrefillRows(unittest.TestCase):
         _, values = self.settings(PF_8K="0", PF_4K="1")
         self.assertIn("TF_DSV41_PF_4K=1", values)
         self.assertIn("TF_DSV41_PF_4K_MEMORY_OK=1", values)
-        self.assertIn("TF_DSV41_PREFILL_ROWS=4032", values)
+        self.assertIn("TF_DSV41_PREFILL_ROWS=4096", values)
 
     def test_reject_before_preparation_or_restart(self):
         for arg in ("16", "0016", "-32", "1025", "2064", "4096", "1024+0", "bad"):
