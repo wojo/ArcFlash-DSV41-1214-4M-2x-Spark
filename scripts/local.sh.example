@@ -31,24 +31,31 @@ FABRIC_PEER=10.0.0.2
 # SESSIONS_DIR stay per-checkpoint), so switching profiles or checkpoints avoids re-running aot-needs.
 # PROFILE=quality
 
+# Optional: serve BeastLlama v1.0 (3.00 bpw MIT, 8-bit head/shared/dense, k2=16 patches 0180+0181)
+# MODEL_REPO=randomllama/DeepSeek-V4.1-Flash-1214-BeastLlama
+# MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-BeastLlama
+# SERVED_NAME=DeepSeek-V4.1-Flash-1214-BeastLlama
+
 # Optional: switch to DERISKED 2.92 bpw checkpoint (default is DERISKED=0 stock 1214)
 # DERISKED=1
 
-# Security: start.sh binds 0.0.0.0:8888 with auth disabled by default. On any untrusted LAN, enable:
-# API_KEY=1
+# Optional: boot from verified prepared images + manifest.json without raw checkpoint shards (0184)
+# PREPARED_ONLY=1
 
-# Require spark-attic (~2.0 GiB display carveout per Spark); leave 'auto' (default) if not installed.
-# SPARK_ATTIC=1
+# Optional: RAM-only sessions (no NVMe /sessions writes) or NVMe delta/skip-covered write reduction
+# SESSION_DISK=0
+# SESSION_SKIP_COVERED=1
+# SESSION_DELTA=1
 
-# Optional: interactive-agent thinking headroom above max_tokens (default 0 for strict max_tokens compliance)
-# THINKING_RESERVE=4096
+# Optional: automatic vision sidecar placement by free RAM (0=head, 1=worker default, auto=freer node)
+# VISION_ON_WORKER=auto
+# VISION_ADAPTIVE_TOKENS=1
 
-# Optional: raise workspace floor to 3.0 GiB if running heavy simultaneous vision + cold 256K prefills
-# PF_WS_FLOOR_GIB=3.0
+# Optional: disable unencrypted direct 10.0.0.x CX7 fabric sync (fall back to SSH rsync/docker load)
+# UNENCRYPTED_FABRIC_SYNC=0
 
-# Optional: retain the 3.12 GiB 8K prefill workspace between prompts (saves ~140 ms on cold >=8K prompts,
-# but reduces idle RAM — not recommended with heavy concurrent vision).
-# PF_KEEP_WS=1
+# Optional: decode mHC proj_coef / TP AllReduce overlap (e.g., 13=wob/exchange, 14=exchange/exchange, backbone-only)
+# MHC_PROJ_DEFER=14
 
 # Optional: disable vision sidecar
 # VISION=0

@@ -189,6 +189,7 @@ def main():
     class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
         daemon_threads = True
+        request_queue_size = 64
 
     srv = Server((args.host, args.port), Handler)
     def _sig(_signum, _frame):

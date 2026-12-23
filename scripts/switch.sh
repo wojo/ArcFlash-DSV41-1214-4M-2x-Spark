@@ -13,10 +13,10 @@ usage() {
 Usage: ./scripts/switch.sh <turbo|quality|balanced|strict> [--derisked 0|1] [--no-restart]
 
 Options:
-  turbo              Speed-max preset (EXPERT_TOPP=0.85, PF_DENSE_FP8=1, ADAPT_BYPASS=0; #1/7 SparkIndex 75.39)
-  quality            Unpruned 6/6 experts (EXPERT_TOPP="", PF_DENSE_FP8=1, ADAPT_BYPASS=4; #1/7 SparkIndex 73.94)
-  balanced           Middle ground (EXPERT_TOPP=0.90, PF_DENSE_FP8=1, ADAPT_BYPASS=0)
-  strict             Unpruned 6/6 experts + BF16 dense prefill (EXPERT_TOPP="", PF_DENSE_FP8=0, ADAPT_BYPASS=4)
+  turbo              Speed-max preset (EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0; #1/7 SparkIndex 75.39)
+  quality            Unpruned 6/6 experts (EXPERT_TOPP="", PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=4; #1/7 SparkIndex 73.94)
+  balanced           Middle ground (EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0)
+  strict             Unpruned 6/6 experts + pure BF16/FP16 prefill (EXPERT_TOPP="", PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4)
   --derisked 0|1     Optionally set DERISKED=0 (stock 1214, default) or DERISKED=1 (DERISKED)
   --no-restart       Update scripts/local.sh without restarting the cluster
   -h, --help         Show this help
@@ -88,7 +88,7 @@ with open(path, "r", encoding="utf-8") as f:
 
 re_profile = re.compile(r'^([ \t]*(?:export[ \t]+)?)PROFILE=.*$')
 re_derisked = re.compile(r'^([ \t]*(?:export[ \t]+)?)DERISKED=.*$')
-re_stale = re.compile(r'^[ \t]*(?:export[ \t]+)?(EXPERT_TOPP|PF_DENSE_FP8|ADAPT_BYPASS)=.*$')
+re_stale = re.compile(r'^[ \t]*(?:export[ \t]+)?(EXPERT_TOPP|PF_DENSE_FP8|GM_FP8|GM_FP8_V2|ADAPT_BYPASS)=.*$')
 
 out = []
 saw_profile = False

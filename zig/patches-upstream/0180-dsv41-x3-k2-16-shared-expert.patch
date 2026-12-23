@@ -1,0 +1,112 @@
+From ef01066325be2b4ec0819b35abe9bdbffd0a7b47 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Wed, 23 Dec 2026 06:47:32 -0500
+Subject: [PATCH] dsv41: instantiate x3ld/x3pf/x3ld_epi K2 range (2, 16) for
+ 8-bit shared experts
+
+---
+ zig/kernels/cuda/exl3_block/x3ld.cu     | 5 +++++
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu | 2 ++
+ zig/kernels/cuda/exl3_block/x3pf.cu     | 2 ++
+ zig/src/cuda/exl3_block_exl3.zig        | 6 ++++--
+ zig/src/families/deepseek_v41/block.zig | 2 +-
+ 5 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index a7c9bd8be..78ca4a05a 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -322,15 +322,20 @@ __global__ void __launch_bounds__(W * 32, 3) ld_kernel<2, 8, 1, 8, 8, 0>(
+     const int* __restrict__, float* __restrict__, int, int, int, int, int, int);
+ DSV41_X3LD_INST(8, 1, 2, 10, 0)
+ DSV41_X3LD_INST(8, 1, 2, 12, 0)
++DSV41_X3LD_INST(8, 1, 2, 16, 0)
+ DSV41_X3LD_INST(8, 2, 8, 8, 0)
+ DSV41_X3LD_INST(8, 2, 2, 10, 0)
+ DSV41_X3LD_INST(8, 2, 2, 12, 0)
++DSV41_X3LD_INST(8, 2, 2, 16, 0)
+ DSV41_X3LD_INST(4, 2, 8, 8, 0)
+ DSV41_X3LD_INST(4, 2, 2, 10, 0)
+ DSV41_X3LD_INST(4, 2, 2, 12, 0)
++DSV41_X3LD_INST(4, 2, 2, 16, 0)
+ DSV41_X3LD_INST(8, 1, 8, 8, 3)
+ DSV41_X3LD_INST(8, 1, 2, 10, 3)
+ DSV41_X3LD_INST(8, 1, 2, 12, 3)
++DSV41_X3LD_INST(8, 1, 2, 16, 3)
+ DSV41_X3LD_INST(8, 2, 8, 8, 3)
+ DSV41_X3LD_INST(8, 2, 2, 10, 3)
+ DSV41_X3LD_INST(8, 2, 2, 12, 3)
++DSV41_X3LD_INST(8, 2, 2, 16, 3)
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index ef8d87011..a5f962c2b 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -282,6 +282,8 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+ DSV41_X3LD_EPI_INST(1, 8, 8)
+ DSV41_X3LD_EPI_INST(1, 2, 10)
+ DSV41_X3LD_EPI_INST(1, 2, 12)
++DSV41_X3LD_EPI_INST(1, 2, 16)
+ DSV41_X3LD_EPI_INST(2, 8, 8)
+ DSV41_X3LD_EPI_INST(2, 2, 10)
+ DSV41_X3LD_EPI_INST(2, 2, 12)
++DSV41_X3LD_EPI_INST(2, 2, 16)
+diff --git a/zig/kernels/cuda/exl3_block/x3pf.cu b/zig/kernels/cuda/exl3_block/x3pf.cu
+index 2f8f011c4..e09498ef7 100644
+--- a/zig/kernels/cuda/exl3_block/x3pf.cu
++++ b/zig/kernels/cuda/exl3_block/x3pf.cu
+@@ -193,6 +193,8 @@ __global__ void __launch_bounds__(W * 32) pf_kernel(
+ DSV41_X3PF_INST(4, 4, 8, 8)
+ DSV41_X3PF_INST(4, 4, 2, 10)
+ DSV41_X3PF_INST(4, 4, 2, 12)
++DSV41_X3PF_INST(4, 4, 2, 16)
+ DSV41_X3PF_INST(8, 2, 8, 8)
+ DSV41_X3PF_INST(8, 2, 2, 10)
+ DSV41_X3PF_INST(8, 2, 2, 12)
++DSV41_X3PF_INST(8, 2, 2, 16)
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 319fa8d97..13522e665 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -7,7 +7,7 @@ const gmk = @import("exl3_block_x3gm.zig");
+ // -- Instances (the copies' footers hold the matching explicit instantiations) ----------------------------------
+ 
+ /// The (lo, hi) K2 ranges x3ld / x3pf are built for, tried in order (expert_loads.RANGES / expert_prefill.RANGES).
+-pub const ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 12 } };
++pub const ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 12 }, .{ 2, 16 } };
+ /// Upstream's TF_RANGES: (8, 8), (2, 10), else (2, 16).
+ pub const upstream_ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 16 } };
+ 
+@@ -16,6 +16,7 @@ pub fn rangeIndex(lo: u32, hi: u32) ?usize {
+     if (lo == 8 and hi == 8) return 0;
+     if (lo >= 2 and hi <= 10) return 1;
+     if (lo >= 2 and hi <= 12) return 2;
++    if (lo >= 2 and hi <= 16) return 3;
+     return null;
+ }
+ 
+@@ -494,7 +495,8 @@ test "ranges as dispatch_ranges and TF_RANGES pick them" {
+     try std.testing.expectEqual(@as(?usize, 1), rangeIndex(4, 10));
+     try std.testing.expectEqual(@as(?usize, 1), rangeIndex(8, 10));
+     try std.testing.expectEqual(@as(?usize, 2), rangeIndex(4, 12));
+-    try std.testing.expectEqual(@as(?usize, null), rangeIndex(4, 16));
++    try std.testing.expectEqual(@as(?usize, 3), rangeIndex(4, 16));
++    try std.testing.expectEqual(@as(?usize, null), rangeIndex(4, 18));
+     try std.testing.expectEqual(@as(?usize, null), rangeIndex(1, 4));
+     try std.testing.expectEqual(@as(usize, 2), upstreamRangeIndex(4, 16));
+ }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 79e793049..e4c49345a 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -592,7 +592,7 @@ pub fn initWindow(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o:
+ /// exl3 expert_loads.k2_range: the instance covering a layer's half-bit widths [lo, hi].
+ pub fn k2Range(lo: u32, hi: u32) ![2]i64 {
+     if (lo < 2 or lo > hi) return error.NoInstance;
+-    const ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 12 } };
++    const ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 12 }, .{ 2, 16 } };
+     for (ranges) |r| if (r[0] <= lo and hi <= r[1]) return .{ r[0], r[1] };
+     return error.NoInstance;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

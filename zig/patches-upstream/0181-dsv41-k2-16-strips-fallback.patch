@@ -1,0 +1,170 @@
+From a780ef6d2b2ffe2e1f539330738c2675a0f64616 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Wed, 23 Dec 2026 07:16:44 -0500
+Subject: [PATCH] dsv41: fall back to strips/x3seg for 8-bit (k2=16) dense
+ projections
+
+---
+ zig/src/families/deepseek_v41/block_attn.zig  |  6 +++++-
+ zig/src/families/deepseek_v41/block_fused.zig | 16 +++++++++-----
+ .../families/deepseek_v41/block_prefill.zig   | 21 ++++++++++++-------
+ .../deepseek_v41/block_prefill_attn.zig       |  9 +++++---
+ 4 files changed, 36 insertions(+), 16 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 3a009ccc9..d4b86812e 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -421,6 +421,10 @@ pub fn woaRows(e: *Emitter, L: u32, g: usize, gk: i64) ![3]Arg {
+ /// TF_DSV41_ROT_FOLD bit 0 (3a): wo_a's groups on whole 128-column blocks, so the epilogue rotates as rot_in does
+ pub fn woFold(e: *const Emitter, po: []const Proj) bool {
+     if (e.o.rot_fold & 1 == 0 or e.o.format == .release_fp8) return false;
+-    for (po) |p| if (p.col % 128 != 0 or p.n % 128 != 0) return false;
++    for (po) |p| {
++        if (p.col % 128 != 0 or p.n % 128 != 0) return false;
++        const k2 = e.w.k2(p.w) catch return false;
++        if (@import("std").mem.indexOfScalar(u32, &@import("dsv41_kernels").dense.dense3_k2s, k2) == null) return false;
++    }
+     return true;
+ }
+diff --git a/zig/src/families/deepseek_v41/block_fused.zig b/zig/src/families/deepseek_v41/block_fused.zig
+index a19262b1c..bad82da07 100644
+--- a/zig/src/families/deepseek_v41/block_fused.zig
++++ b/zig/src/families/deepseek_v41/block_fused.zig
+@@ -78,11 +78,12 @@ pub fn fusedRot(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot
+         const T = try e.a.alloc(Arg, l.count);
+         const svh = try e.a.alloc(Arg, l.count);
+         const ys = try e.a.alloc(Arg, l.count);
++        const use_lanes = std.mem.indexOfScalar(u32, &dense.dense3_k2s, l.k2) != null;
+         var meta: std.ArrayList(i64) = .empty;
+         for (l.segs[0..l.count], 0..) |si, j| {
+             const s = segs[si];
+             const p = ps[si];
+-            T[j] = try e.words(p.w, @intCast(p.k), @intCast(p.n), "lanes");
++            T[j] = if (use_lanes) try e.words(p.w, @intCast(p.k), @intCast(p.n), "lanes") else try e.strips(p.w, @intCast(p.k), @intCast(p.n));
+             svh[j] = try e.weight("{s}.svh", .{p.w}, .f16, &.{@intCast(p.n)});
+             ys[j] = p.y;
+             const st = dense.strides(s.k, s.k2);
+@@ -93,9 +94,14 @@ pub fn fusedRot(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot
+             z,              counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
+             .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = false },
+         };
+-        if (rot.out) |r|
+-            try e.ext("tf_dsv41_dense3_v1.linear", &(args ++ [_]Arg{ r.xh, r.suh, .{ .i = r.ld } }))
+-        else
+-            try e.ext("tf_dsv41_dense3_v1.linear", &args);
++        if (use_lanes) {
++            if (rot.out) |r|
++                try e.ext("tf_dsv41_dense3_v1.linear", &(args ++ [_]Arg{ r.xh, r.suh, .{ .i = r.ld } }))
++            else
++                try e.ext("tf_dsv41_dense3_v1.linear", &args);
++        } else {
++            if (rot.out != null) return error.Unsupported;
++            try e.ext("tf_dsv41_x3seg_v3.linear", &args);
++        }
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 7b6c1cf39..291cd14c8 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -132,14 +132,19 @@ pub const Seg = struct {
+ 
+     // -- dense EXL3 projections ----------------------------------------------------------------------------------
+ 
++    fn effForm(form: Form, k2: u32) Form {
++        return if (form == .lanes and std.mem.indexOfScalar(u32, &dense.dense3_k2s, k2) == null) .strips else form;
++    }
++
+     /// y = x [m, K] @ W [K, N] (`w`'s prefix): per column block, upstream's rot_in, the W_q unpack, `_gemm`.
+-    pub fn matmul(s: *Seg, w: []const u8, form: Form, x: Arg, k: i64, n: i64, y: Out) !void {
++    pub fn matmul(s: *Seg, w: []const u8, form_in: Form, x: Arg, k: i64, n: i64, y: Out) !void {
+         const e = s.e;
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").matmul(e, w, x, k, n, y.role, y.dt, y.stride, y.offset);
+         const m = e.n;
+         // a float projection: one `_plain` launch over the segment's rows, into the same columns of `y`
+         if (e.w.plain(w)) return e.plain(.{ .w = w, .x = x, .k = @intCast(k), .n = @intCast(n), .y = try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset) });
+         const k2: i64 = try e.w.k2(w);
++        const form = effForm(form_in, @intCast(k2));
+         const tw = 4 * k2;
+         const nb = @divExact(n, 128);
+         if (e.o.pfd) |p| if (PfDense.eligible(k, n, @intCast(k2), form == .lanes)) return s.fused(p, w, form, x, k, n, y);
+@@ -277,8 +282,9 @@ pub const Seg = struct {
+             if (e.o.pfd) |p| if (!e.w.plain(w0) and !e.w.plain(w1)) {
+                 const k2_0: u32 = try e.w.k2(w0);
+                 const k2_1: u32 = try e.w.k2(w1);
+-                const lanes = form == .lanes;
+-                if (PfDense.eligible(k, n0, k2_0, lanes) and PfDense.eligible(k, n1, k2_1, lanes) and
++                const f0 = effForm(form, k2_0);
++                const f1 = effForm(form, k2_1);
++                if (PfDense.eligible(k, n0, k2_0, f0 == .lanes) and PfDense.eligible(k, n1, k2_1, f1 == .lanes) and
+                     pfd.fp8Fits(m, k, n0, k2_0) and pfd.fp8Fits(m, k, n1, k2_1))
+                 {
+                     const x8_0 = try e.buf("s.pf.xh8", .{}, .u8, &.{ m, k });
+@@ -288,8 +294,8 @@ pub const Seg = struct {
+                     try e.ext("tf_dsv41_pfdense_v1.rot_quant2", &.{
+                         x, try e.weight("{s}.suh", .{w0}, .f16, &.{k}), try e.weight("{s}.suh", .{w1}, .f16, &.{k}), x8_0, xsc_0, x8_1, xsc_1,
+                     });
+-                    try s.fp8Pre(p, w0, form, k, n0, k2_0, x8_0, xsc_0, y0);
+-                    return s.fp8Pre(p, w1, form, k, n1, k2_1, x8_1, xsc_1, y1);
++                    try s.fp8Pre(p, w0, f0, k, n0, k2_0, x8_0, xsc_0, y0);
++                    return s.fp8Pre(p, w1, f1, k, n1, k2_1, x8_1, xsc_1, y1);
+                 }
+             };
+         }
+@@ -302,7 +308,8 @@ pub const Seg = struct {
+         const e = s.e;
+         if (!e.o.pf_dense_fp8 or e.o.format == .release_fp8 or e.o.pfd == null or e.w.plain(w)) return null;
+         const k2: u32 = try e.w.k2(w);
+-        return if (PfDense.eligible(k, n, k2, form == .lanes) and dk.ops.pfd.fp8Fits(m, k, n, k2)) k2 else null;
++        const f = effForm(form, k2);
++        return if (PfDense.eligible(k, n, k2, f == .lanes) and dk.ops.pfd.fp8Fits(m, k, n, k2)) k2 else null;
+     }
+ 
+     /// Fuses fp32/bf16 swiglu(g, u, lim) into rot_quant before `w` when TF_DSV41_PF_DENSE_FP8 applies, else L.sh.act.
+@@ -321,7 +328,7 @@ pub const Seg = struct {
+                 try e.ext("tf_dsv41_pfdense_v1.swiglu_rot_quant", &.{
+                     g, u, try e.weight("{s}.suh", .{w}, .f16, &.{k}), x8, xsc, .{ .f = lim },
+                 });
+-                return s.fp8Pre(e.o.pfd.?, w, form, k, n, k2, x8, xsc, y);
++                return s.fp8Pre(e.o.pfd.?, w, effForm(form, k2), k, n, k2, x8, xsc, y);
+             }
+         }
+         if (g.t.dt != .f32 or u.t.dt != .f32) return error.Unsupported;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 0f72609ea..621ee3419 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -268,7 +268,8 @@ pub fn attention(s: *Seg, L: u32) !void {
+                 break;
+             }
+             const k2: u32 = try e.w.k2(nm);
+-            if (!PfDense.eligible(gk, ol, k2, true) or !dk.ops.pfd.fp8Fits(n, gk, ol, k2)) {
++            const use_lanes = @import("std").mem.indexOfScalar(u32, &dk.dense.dense3_k2s, k2) != null;
++            if (!PfDense.eligible(gk, ol, k2, use_lanes) or !dk.ops.pfd.fp8Fits(n, gk, ol, k2)) {
+                 ok = false;
+                 break;
+             }
+@@ -311,7 +312,9 @@ pub fn attention(s: *Seg, L: u32) !void {
+                 const tw: i64 = 4 * @as(i64, k2);
+                 const blk_words = @divExact(gk, 16) * 8 * tw;
+                 const st = dk.dense.strides(@intCast(gk), k2);
+-                const words = try e.view(.{ .buf = try e.fmt("s.{s}.lanes", .{woa_names[g]}) }, .i32, &.{ nb, @divExact(gk, 16), 8, tw }, &.{ blk_words, 8 * tw, tw, 1 }, 0);
++                const use_lanes = @import("std").mem.indexOfScalar(u32, &dk.dense.dense3_k2s, k2) != null;
++                const role = if (use_lanes) try e.fmt("s.{s}.lanes", .{woa_names[g]}) else try e.fmt("s.{s}.T", .{woa_names[g]});
++                const words = try e.view(.{ .buf = role }, .i32, &.{ nb, @divExact(gk, 16), 8, tw }, &.{ blk_words, 8 * tw, tw, 1 }, 0);
+                 try e.ext("tf_dsv41_pfdense_v1.gemm_fp8_pre", &.{
+                     try e.view(wf.x8.t.role, .u8, &.{ n, gk }, &.{ gk, 1 }, gi * n * gk),
+                     try e.view(wf.xsc.t.role, .f32, &.{n}, &.{1}, gi * n * 4),
+@@ -322,7 +325,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+                     .none,
+                     try e.view(z.role, z.dt, &.{ n, ol }, &.{ z.stride, 1 }, gi * ol * 2),
+                     .{ .i = k2 },
+-                    .{ .b = true },
++                    .{ .b = use_lanes },
+                     .{ .i = grp },
+                 });
+             }
+-- 
+2.54.0 (Apple Git-157)
+

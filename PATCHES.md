@@ -1,6 +1,6 @@
-# Patch Inventory (`zig/patches-upstream/0001..0179`)
+# Patch Inventory (`zig/patches-upstream/0001..0190`)
 
-All **179 patches** apply cleanly in order (`git apply --check`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Total diff across all 179 patches is **75,850 lines** (`64,575` upstream `jayleaton` + `5,459` ported MiaAI-Lab overlay + `3,068` custom 4M Turbo patches + **`2,748` lines** of 6 verified non-lossy upstream & community patches).
+All **190 patches** apply cleanly in order (`git apply --check`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Includes `0001..0147` (`jayleaton` Wave 14.2), `0148..0165` (Mia `v1.5.2` overlay), `0166..0173` (custom 4M Turbo), `0174..0179` (verified upstream/community), `0180..0181` (BeastLlama 8-bit `k2=16`), `0182..0189` (Mia `v1.6.0`/`v1.6.1` non-superseded engine wins), and `0190` (Linux `mmap(MAP_POPULATE)` + `MADV_DONTFORK` + `cuMemHostRegister_v2`).
 
 ---
 
@@ -69,6 +69,24 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0177-server-tool-choice-none-dsml-strip.patch` | 275 | **lxman** | Mia PR `#308` | Strips suppressed DSML/tool-call envelopes on whole and streamed replies under `tool_choice="none"` while keeping tools in the rendered prompt for prefix cache hits. |
 | `0178-cuda-graph-cache-retry.patch` | 305 | **hackenschere** | TensorFold upstream | One failed CUDA graph capture no longer disables graphs for the lifetime of the server: held graphs stay active, new keys retry after 64 steps with exponential backoff (disabling only after 8 consecutive failures). |
 | `0179-dsv41-index-tp-shard-embed-mmap.patch` | 822 | **ashhart** | TensorFold upstream | **2× faster** O(N²) TP-sharded long-context indexer selection (`TF_DSV41_INDEX_TP_SHARD`, default `1` on `TP>1`, bit-exact `[h, topk]` all-gather with zero new Triton cubins) + zero-copy reclaimable ATS file-mmap of BF16 `embed.weight` (`TF_DSV41_EMBED_MMAP`, auto on Linux ATS GPUs, reclaiming **`~644 MiB/rank`** / `~1.26 GiB` across 2× GB10). |
+
+---
+
+## 4b. BeastLlama `k2=16`, Mia `v1.6.0`/`v1.6.1` Backports & Tier-1 Linux Pinned Memory (`0180..0190`)
+
+| Patch | Author(s) | Upstream Origin | Summary & Role |
+|---|---|---|---|
+| `0180-dsv41-x3-k2-16-shared-expert.patch` | **wojo** | BeastLlama `v1.0` | Instantiate `x3ld`/`x3pf`/`x3ld_epi` `K2` range `(2, 16)` for 8-bit (`k2=16`) shared experts. |
+| `0181-dsv41-k2-16-strips-fallback.patch` | **wojo** | BeastLlama `v1.0` | Fall back to `.strips`/`x3seg` for 8-bit (`k2=16`) dense projections (`block_attn`, `block_fused`, `block_prefill`, `block_prefill_attn`). |
+| `0182-mia-0121-cancel-whole-replay-prefill.patch` | **olivierzach** *(ported by wojo)* | Mia `0121` (PR `#285`) | Cancel whole-prompt replay prefill promptly on client disconnect between complete Forward segments (adapted to `pf.segmentRows` for 2K/4K/8K). |
+| `0183-mia-0122-body-read-deadline-slow-uploads.patch` | **alessio-ds** | Mia `0122` (PR `#294`) | Bounded `600 s` HTTP body read deadline (`4 KiB/s` budget) for slow uploads. |
+| `0184-mia-0126-prepared-only-boot.patch` | **lxman** *(ported by wojo)* | Mia `0126` (PR `#274`) | Opt-in `PREPARED_ONLY=1` checkpoint-free boot with manifest publication & verification (adapted to `1ce28b96` 5-arg `prepared.keyFor`). |
+| `0185-mia-0128-vision-sidecar-single-copy.patch` | **NguyenPhan2810** *(ported by wojo)* | Mia `0128` (PR `#278`) | Single-copy f32-aligned vision sidecar BF16 image rows. |
+| `0186-mia-0131-dsml-orphan-param-recovery.patch` | **npushkarev** | Mia `0131` (PR `#262`) | Recover self-aborted orphan DSML parameter openers in both whole and streaming parsers. |
+| `0187-mia-0132-cuda-fusedec-and-x3seg-rotin.patch` | **npushkarev** *(ported by wojo)* | Mia `0132` (PR `#263`) | Bit-exact native sm_121 CUDA Engram `_fuse_dec` (`TF_DSV41_CUDA_FUSE_DEC=1` default) + `x3seg.cu` branchless exact `bf16_sq_f64` RMSNorm & L2 `evict_last`/`evict_first` hints (verified 100% compatible with BeastLlama `k2=16`; leaves 8-bit/BF16 `engram.wkv` untouched). |
+| `0188-mia-0133-anthropic-system-reminder-attach.patch` | **MiaAI-Lab** | Mia `0133` | Attach trailing `<system-reminder>` blocks to `tool_result` on Anthropic `/v1/messages`. |
+| `0189-mia-0135-prompt-window-joins-its-prefetches.patch` | **hackenschere** | Mia `0135` (PR `#314`) | Join forked L2 prefetch side streams at end of `longpf.window` (and `dropForks()` on error), fixing `CUDA_ERROR_STREAM_CAPTURE_ISOLATION (905)` on wide captures. |
+| `0190-cuda-host-mmap-populate-dontfork.patch` | **wojo** | Tier-1 Lossless | Linux `mmap(MAP_PRIVATE\|MAP_ANONYMOUS\|MAP_POPULATE)` + `madvise(MADV_DONTFORK)` + `cuMemHostRegister_v2` in `zig/src/cuda/memory.zig` (`HostBuffer`) & `download_stage.zig` to eliminate `kcompactd` compaction stalls and protect RDMA buffers from fork CoW. |
 
 ---
 

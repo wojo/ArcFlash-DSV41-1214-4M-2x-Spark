@@ -1,0 +1,157 @@
+"""Regression tests for the v1.6.1+ 4M Championship profiles, knobs, and unencrypted fabric sync."""
+
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _run_bash(script: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    # Strip any ambient overrides that could leak into config.sh defaults.
+    for k in list(env):
+        if k.startswith(("PROFILE", "EXPERT_TOPP", "PF_DENSE_FP8", "GM_FP8", "ADAPT_BYPASS",
+                         "CUDA_FUSE_DEC", "PREPARED_", "SESSION_", "VISION_", "UNENCRYPTED_",
+                         "FABRIC_SYNC_", "MHC_PROJ_", "TOOL_GRAMMAR", "TEMPERATURE", "TOP_", "MIN_P",
+                         "TF_DSV41_", "POOL_TOKENS", "KV_SPLIT", "KV_MIRROR", "PREFILL_")):
+            env.pop(k, None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=REPO,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+
+def _engine_env(env_extra: dict[str, str] | None = None) -> dict[str, str]:
+    p = _run_bash(
+        "source ./scripts/config.sh; E=(); dsv41_engine_env E; printf '%s\\n' \"${E[@]}\"",
+        env_extra,
+    )
+    assert p.returncode == 0, f"config.sh failed: {p.stderr}"
+    out = {}
+    for line in p.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v
+    return out
+
+
+class ChampionshipProfilesTest(unittest.TestCase):
+    def test_four_profiles_matrix(self):
+        cases = {
+            "turbo":    {"topp": "0.85", "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "0"},
+            "balanced": {"topp": "0.90", "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "0"},
+            "quality":  {"topp": None,   "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "4"},
+            "strict":   {"topp": None,   "pf_dense": "0", "gm_fp8": "0", "gm_v2": "0", "bypass": "4"},
+        }
+        for profile, want in cases.items():
+            with self.subTest(profile=profile):
+                env = _engine_env({"PROFILE": profile})
+                self.assertEqual(env.get("TF_DSV41_EXPERT_TOPP"), want["topp"])
+                self.assertEqual(env["TF_DSV41_PF_DENSE_FP8"], want["pf_dense"])
+                self.assertEqual(env["TF_DSV41_GM_FP8"], want["gm_fp8"])
+                self.assertEqual(env["TF_DSV41_GM_FP8_V2"], want["gm_v2"])
+                self.assertEqual(env["TF_DSV41_CUDA_FUSE_DEC"], "1")
+                self.assertEqual(env["TF_DSV41_POOL_TOKENS"], "4194304")
+                self.assertEqual(env["TF_DSV41_KV_SPLIT"], "1")
+                self.assertEqual(env["TF_DSV41_KV_MIRROR"], "16384")
+                self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.92")
+                self.assertEqual(env["TF_DSV41_PREFILL_CONCURRENT"], "6")
+                self.assertEqual(env["TF_DSV41_PF_8K"], "1")
+                self.assertEqual(env["TF_DSV41_RG_TC"], "1")
+                self.assertNotIn("TF_DSV41_ENGRAM_WKV_FP8", env)
+                p = _run_bash("source ./scripts/config.sh; echo \"$ADAPT_BYPASS\"", {"PROFILE": profile})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(p.stdout.strip(), want["bypass"])
+
+    def test_prepared_only_and_session_and_audit_b_knobs(self):
+        key = "a" * 64
+        env = _engine_env({
+            "PREPARED_ONLY": "1",
+            "PREPARED_KEY": key,
+            "SESSION_DISK": "0",
+            "SESSION_SKIP_COVERED": "1",
+            "SESSION_DELTA": "1",
+            "MHC_PROJ_DEFER": "14",
+            "MHC_PROJ_MIN_ROWS": "6",
+            "TOOL_GRAMMAR": "1",
+            "CUDA_FUSE_DEC": "0",
+        })
+        self.assertEqual(env["TF_DSV41_PREPARED_ONLY"], "1")
+        self.assertNotIn("TF_DSV41_PREPARED_WRITE", env)
+        self.assertEqual(env["TF_DSV41_PREPARED_KEY"], key)
+        self.assertNotIn("TF_DSV41_SESSION_DISK", env)
+        self.assertEqual(env["TF_DSV41_SESSION_SKIP_COVERED"], "1")
+        self.assertEqual(env["TF_DSV41_SESSION_DELTA"], "1")
+        self.assertEqual(env["TF_DSV41_MHC_PROJ_DEFER"], "14")
+        self.assertEqual(env["TF_DSV41_MHC_PROJ_MIN_ROWS"], "6")
+        self.assertEqual(env["TENSORFOLD_TOOL_GRAMMAR"], "1")
+        self.assertEqual(env["TF_DSV41_CUDA_FUSE_DEC"], "0")
+
+    def test_prepared_knobs_validation(self):
+        bad_only = _run_bash("source ./scripts/config.sh; check_prepared_knobs", {"PREPARED_ONLY": "2"})
+        self.assertNotEqual(bad_only.returncode, 0)
+        bad_key = _run_bash("source ./scripts/config.sh; check_prepared_knobs", {"PREPARED_KEY": "not-hex"})
+        self.assertNotEqual(bad_key.returncode, 0)
+
+    def test_unencrypted_fabric_sync_toggle_and_helpers(self):
+        prep_text = (REPO / "scripts/prepare.sh").read_text()
+        self.assertIn("fabric_sync_dir", prep_text)
+        self.assertIn("fabric_sync_image", prep_text)
+        self.assertIn("use_unencrypted_fabric_sync", prep_text)
+        self.assertIn("DOCKER_BUILDKIT=1", prep_text)
+
+        # Default ON with valid port; toggleable to 0 cleanly.
+        p = _run_bash(
+            "source ./scripts/config.sh; echo \"$UNENCRYPTED_FABRIC_SYNC $FABRIC_SYNC_PORT\"",
+            {},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "1 18730")
+
+        # Verify use_unencrypted_fabric_sync logic under 1 + peers vs 0 vs missing peer.
+        helper_src = re.search(
+            r"(fabric_peer_ip\(\).*?^\})",
+            prep_text,
+            re.S | re.M,
+        )
+        self.assertIsNotNone(helper_src)
+        code = helper_src.group(1)
+        ok = _run_bash(
+            f"source ./scripts/config.sh; {code}; HEAD_ADDR=10.0.0.1; WORKER_ADDR=10.0.0.2; use_unencrypted_fabric_sync",
+            {"UNENCRYPTED_FABRIC_SYNC": "1"},
+        )
+        self.assertEqual(ok.returncode, 0)
+        off = _run_bash(
+            f"source ./scripts/config.sh; {code}; HEAD_ADDR=10.0.0.1; WORKER_ADDR=10.0.0.2; use_unencrypted_fabric_sync",
+            {"UNENCRYPTED_FABRIC_SYNC": "0"},
+        )
+        self.assertNotEqual(off.returncode, 0)
+        no_peer = _run_bash(
+            f"source ./scripts/config.sh; {code}; HEAD_ADDR=10.0.0.1; WORKER_ADDR=''; FABRIC_PEER=''; use_unencrypted_fabric_sync",
+            {"UNENCRYPTED_FABRIC_SYNC": "1"},
+        )
+        self.assertNotEqual(no_peer.returncode, 0)
+
+    def test_vision_on_worker_auto_and_sampling_flags_validation(self):
+        # Invalid sampling flags must be refused cleanly by start.sh preflight.
+        p = _run_bash("bash start.sh --help")
+        self.assertEqual(p.returncode, 0)
+        bad_temp = _run_bash("DRY_RUN=1 WORKER=test-peer bash start.sh", {"TEMPERATURE": "-1"})
+        self.assertNotEqual(bad_temp.returncode, 0)
+        self.assertIn("TEMPERATURE must be", bad_temp.stderr)
+        bad_topp = _run_bash("DRY_RUN=1 WORKER=test-peer bash start.sh", {"TOP_P": "1.5"})
+        self.assertNotEqual(bad_topp.returncode, 0)
+        self.assertIn("TOP_P must be", bad_topp.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

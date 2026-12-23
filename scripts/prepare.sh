@@ -26,9 +26,119 @@ done
 
 # ---------------------------------------------------------------- 1. preflight
 check_prefill_rows
-mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+check_prepared_knobs
+[[ "$UNENCRYPTED_FABRIC_SYNC" =~ ^[01]$ ]] || die "UNENCRYPTED_FABRIC_SYNC must be 0 or 1, not $UNENCRYPTED_FABRIC_SYNC"
+[[ "$FABRIC_SYNC_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( FABRIC_SYNC_PORT >= 1024 && FABRIC_SYNC_PORT <= 65535 )) || \
+  die "FABRIC_SYNC_PORT must be an integer from 1024 to 65535, not $FABRIC_SYNC_PORT"
+mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR" "$RUNTIME_CACHE_DIR/file-digests"
 exec 9>"$STATE_DIR/prepare.lock"
 flock -n 9 || die "another prepare.sh is already running; wait for it or stop it"
+
+# Unencrypted direct fabric sync helpers over the point-to-point CX7 DAC link (10.0.0.x).
+# Binds strictly to the fabric peer IP and allows only HEAD_ADDR, avoiding SSH crypto overhead on 100-200 GB transfers.
+fabric_peer_ip() { echo "${WORKER_ADDR:-$FABRIC_PEER}"; }
+use_unencrypted_fabric_sync() {
+  local peer head
+  peer=$(fabric_peer_ip)
+  head="${HEAD_ADDR:-}"
+  [[ "$UNENCRYPTED_FABRIC_SYNC" == 1 && -n "$peer" && -n "$head" ]]
+}
+
+fabric_sync_image() {
+  local img=$1
+  if ! use_unencrypted_fabric_sync; then
+    docker save "$img" | worker 1 docker load >/dev/null
+    return
+  fi
+  local peer head port rpid=""
+  peer=$(fabric_peer_ip)
+  head="$HEAD_ADDR"
+  port="$FABRIC_SYNC_PORT"
+  log "Streaming $img unencrypted over direct fabric $head -> $peer:$port"
+  worker 1 "python3 -u -c '
+import socket, subprocess, sys
+bind_ip, allow_ip, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.settimeout(60.0)
+srv.bind((bind_ip, port))
+srv.listen(1)
+print(\"READY\", flush=True)
+conn, addr = srv.accept()
+srv.close()
+if addr[0] != allow_ip:
+    conn.close()
+    sys.exit(f\"refused unexpected peer {addr[0]}\")
+p = subprocess.Popen([\"docker\", \"load\"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+try:
+    while True:
+        chunk = conn.recv(4 * 1024 * 1024)
+        if not chunk:
+            break
+        p.stdin.write(chunk)
+finally:
+    conn.close()
+    p.stdin.close()
+sys.exit(p.wait())
+' $(printf '%q' "$peer") $(printf '%q' "$head") $(printf '%q' "$port")" &
+  rpid=$!
+  # Brief retry connect loop while the worker socket binds
+  docker save "$img" | python3 -c '
+import socket, sys, time
+peer, port = sys.argv[1], int(sys.argv[2])
+s = None
+for _ in range(100):
+    try:
+        s = socket.create_connection((peer, port), timeout=10.0)
+        break
+    except OSError:
+        time.sleep(0.1)
+if s is None:
+    sys.exit(f"failed to connect to {peer}:{port}")
+s.settimeout(None)
+stdin = sys.stdin.buffer
+while True:
+    buf = stdin.read(4 * 1024 * 1024)
+    if not buf:
+        break
+    s.sendall(buf)
+s.shutdown(socket.SHUT_WR)
+s.close()
+' "$peer" "$port"
+  wait "$rpid"
+}
+
+fabric_sync_dir() {
+  local src=$1 dest=$2 del=${3:-}
+  local extra=()
+  [[ "$del" == "--delete" ]] && extra=(--delete)
+  if ! use_unencrypted_fabric_sync; then
+    rsync -a "${extra[@]}" --info=progress2 "$src/" "$(worker_host 1):$dest/"
+    return
+  fi
+  local peer head port rtmp=""
+  peer=$(fabric_peer_ip)
+  head="$HEAD_ADDR"
+  port="$FABRIC_SYNC_PORT"
+  log "Syncing $src -> $peer:$dest unencrypted over direct fabric (port $port)"
+  rtmp=$(worker 1 "d=\$(mktemp -d /tmp/dsv41-rsyncd.XXXXXX)
+cat > \"\$d/rsyncd.conf\" <<EOF
+pid file = \$d/rsyncd.pid
+use chroot = no
+max connections = 4
+[sync]
+    path = $dest
+    read only = no
+    hosts allow = $head/32
+    hosts deny = *
+EOF
+rsync --daemon --address=$(printf '%q' "$peer") --port=$(printf '%q' "$port") --config=\"\$d/rsyncd.conf\"
+echo \"\$d\"")
+  local rc=0
+  rsync -a --whole-file "${extra[@]}" --info=progress2 "$src/" "rsync://$peer:$port/sync/" || rc=$?
+  worker 1 "if [[ -f $(printf '%q' "$rtmp/rsyncd.pid") ]]; then kill \$(cat $(printf '%q' "$rtmp/rsyncd.pid")) 2>/dev/null || true; fi; rm -rf $(printf '%q' "$rtmp")" >/dev/null 2>&1 || true
+  return "$rc"
+}
 
 log "Preflight checks on both Sparks"
 command -v docker >/dev/null || die "docker is not installed"
@@ -54,7 +164,7 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   mkdir -p "$ctx/patches-upstream"
   cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
-  docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
+  DOCKER_BUILDKIT=1 docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
     --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" \
     --build-arg TF_REF="$TF_REF" \
@@ -71,7 +181,7 @@ fi
 ident=$(image_ident "$IMAGE")
 if [[ "$(worker_image_ident 1 "$IMAGE")" != "$ident" ]]; then
   log "Copying $IMAGE to $(worker_host 1) (docker save | docker load)"
-  docker save "$IMAGE" | worker 1 docker load >/dev/null
+  fabric_sync_image "$IMAGE"
   [[ "$(worker_image_ident 1 "$IMAGE")" == "$ident" ]] || die "$(worker_host 1)'s $IMAGE differs from this Spark's"
 fi
 log "Image $IMAGE identical on both Sparks"
@@ -81,9 +191,15 @@ log "Image $IMAGE identical on both Sparks"
   Download the EXL3 checkpoint first, e.g.:
     hf download \"$MODEL_REPO\" --local-dir \"$MODEL_DIR\"
   Or set MODEL_DIR in scripts/local.sh to your existing checkpoint path."
-for f in config.json tokenizer.json model.safetensors.index.json; do
-  [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"
-done
+if [[ "$PREPARED_ONLY" == 1 ]]; then
+  for f in config.json tokenizer.json; do
+    [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f (needed by the HTTP frontend even with PREPARED_ONLY=1)"
+  done
+else
+  for f in config.json tokenizer.json model.safetensors.index.json; do
+    [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"
+  done
+fi
 python3 -c '
 import json, sys
 c = json.load(open(sys.argv[1]))
@@ -95,9 +211,14 @@ ver, ab = q.get("version"), q.get("avg_bits")
 print(f"Verified EXL3 mul1 checkpoint (version={ver}, avg_bits={ab})")
 ' "$MODEL_DIR/config.json"
 
-log "Syncing $MODEL_DIR to $(worker_host 1):$WORKER_MODEL_DIR"
-worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
-rsync -a --delete --info=progress2 "$MODEL_DIR/" "$(worker_host 1):$WORKER_MODEL_DIR/"
+if [[ "$PREPARED_ONLY" == 1 ]]; then
+  log "PREPARED_ONLY=1: skipping raw checkpoint sync to $(worker_host 1):$WORKER_MODEL_DIR"
+  worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
+else
+  log "Syncing $MODEL_DIR to $(worker_host 1):$WORKER_MODEL_DIR"
+  W_MODEL_RESOLVED=$(worker 1 "mkdir -p $WORKER_MODEL_DIR && eval echo $WORKER_MODEL_DIR")
+  fabric_sync_dir "$MODEL_DIR" "$W_MODEL_RESOLVED" --delete
+fi
 
 # ---------------------------------------------------------------- 4. external Engram shards (packed per rank)
 have_r0=0
@@ -146,7 +267,7 @@ if [[ $have_r0 -eq 0 || $have_r1 -eq 0 ]]; then
       -v "$HF_CACHE:/hf:ro" -v "$R1_STAGE:/out" \
       "$IMAGE" tf-dsv41-engram-pack pack "/hf/$ESNAP_REL" /out --rank 1 --world 2
     W_ENGRAM_RESOLVED=$(worker 1 "mkdir -p $WORKER_ENGRAM_DIR && eval echo $WORKER_ENGRAM_DIR")
-    rsync -a --info=progress2 "$R1_STAGE/" "$(worker_host 1):$W_ENGRAM_RESOLVED/"
+    fabric_sync_dir "$R1_STAGE" "$W_ENGRAM_RESOLVED"
     rm -rf "$R1_STAGE"
   fi
 else
@@ -155,9 +276,9 @@ fi
 
 # ---------------------------------------------------------------- 5. runtime assets (token map, rope.bin, Triton AOT)
 ./scripts/generate_assets.sh
-W_ASSETS_RESOLVED=$(worker 1 "mkdir -p $WORKER_ASSETS_DIR $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && eval echo $WORKER_ASSETS_DIR")
+W_ASSETS_RESOLVED=$(worker 1 "mkdir -p $WORKER_ASSETS_DIR $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR $WORKER_RUNTIME_CACHE_DIR/file-digests && eval echo $WORKER_ASSETS_DIR")
 log "Syncing runtime assets to $(worker_host 1):$W_ASSETS_RESOLVED"
-rsync -a --delete "$ASSETS_DIR/" "$(worker_host 1):$W_ASSETS_RESOLVED/"
+fabric_sync_dir "$ASSETS_DIR" "$W_ASSETS_RESOLVED" --delete
 
 # ---------------------------------------------------------------- 6. prepared marker
 write_prepared_marker

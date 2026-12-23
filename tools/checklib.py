@@ -1,7 +1,7 @@
 """What the port's end-to-end checks share (spill_check.py, kv_shard_check_e2e.py, prefix_fanout.py): a server client
 that returns strong token hashes, streaming with cancellation and inter-token gaps, the engine's counters from /health
 and /metrics as one flat dict, deterministic prose, file operations on a rank's spill directory (here, over a shell
-prefix such as `ssh worker`, optionally under sudo), and a receipt of per-check PASS / FAIL / SKIP results.
+prefix such as `ssh gx10-b`, optionally under sudo), and a receipt of per-check PASS / FAIL / SKIP results.
 
 Stdlib only. API key (start.sh's API_KEY=1): the API_KEY environment variable, else the file named by a tool's
 --api-key-file flag (add_api_key_arg / use_api_key_args). Nothing else is read: no default path, no API_KEY_FILE variable,

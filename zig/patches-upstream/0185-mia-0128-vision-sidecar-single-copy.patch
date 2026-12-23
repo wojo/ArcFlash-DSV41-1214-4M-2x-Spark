@@ -1,0 +1,69 @@
+From 47c71dbabe09858528c2cbf67781808a6c0db2cf Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Wed, 23 Dec 2026 08:50:50 -0500
+Subject: [PATCH] dsv41: single-copy f32-aligned vision sidecar image rows (Mia
+ PR #278 / 0128)
+
+---
+ .../families/deepseek_v41/vision_sidecar.zig    | 17 +++++++++--------
+ 1 file changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+index 22abf3932..326a2f093 100644
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -159,7 +159,7 @@ pub const Sidecar = struct {
+     }
+ 
+     /// Send one framed RPC request; caller `a` must be an arena (`hdr_bytes` is borrowed by `json.parseText`).
+-    pub fn rpc(self: *const Sidecar, a: Allocator, req_json: []const u8) !struct { hdr: json.Value, blob: []u8 } {
++    pub fn rpc(self: *const Sidecar, a: Allocator, req_json: []const u8) !struct { hdr: json.Value, blob: []u8, words: []f32 } {
+         if (req_json.len > (256 << 20)) return error.VisionProtocol;
+         const fd = try self.connect();
+         defer _ = std.c.close(fd);
+@@ -179,8 +179,10 @@ pub const Sidecar = struct {
+         try readExact(fd, &blob_len_buf);
+         const blob_len = std.mem.readInt(u64, &blob_len_buf, .little);
+         if (blob_len > (512 << 20)) return error.VisionProtocol;
+-        const blob = try a.alloc(u8, @intCast(blob_len));
+-        errdefer a.free(blob);
++        // Allocate BF16 row payload as f32 words so `prepare` hands out the buffer directly without a second copy.
++        const words = try a.alloc(f32, @intCast((blob_len + 3) / 4));
++        errdefer a.free(words);
++        const blob = std.mem.sliceAsBytes(words)[0..@intCast(blob_len)];
+         if (blob_len > 0) try readExact(fd, blob);
+ 
+         const parsed = switch (try json.parseText(a, hdr_bytes)) {
+@@ -195,7 +197,7 @@ pub const Sidecar = struct {
+             }
+             return error.VisionFailed;
+         }
+-        return .{ .hdr = parsed, .blob = blob };
++        return .{ .hdr = parsed, .blob = blob, .words = words };
+     }
+ 
+     /// Encode one image through the sidecar; returns BF16 [rows, dim] rows packed into `PreparedImage.pixels`.
+@@ -213,7 +215,7 @@ pub const Sidecar = struct {
+         defer a.free(req);
+ 
+         const res = try self.rpc(a, req);
+-        defer a.free(res.blob);
++        errdefer a.free(res.words);
+         const imgs = res.hdr.get("images") orelse return error.VisionProtocol;
+         if (imgs != .array or imgs.array.len != 1 or imgs.array[0] != .object) return error.VisionProtocol;
+         const info = imgs.array[0];
+@@ -225,9 +227,8 @@ pub const Sidecar = struct {
+         const hash: u64 = if (hash_v == .int) (std.fmt.parseInt(u64, hash_v.int, 10) catch return error.VisionProtocol) else return error.VisionProtocol;
+ 
+         const expected_bytes: usize = std.math.mul(usize, rows, @as(usize, self.dim) * 2) catch return error.VisionProtocol;
+-        if (res.blob.len != expected_bytes) return error.VisionProtocol;
+-        const pixels = try a.alloc(f32, expected_bytes / 4);
+-        @memcpy(std.mem.sliceAsBytes(pixels), res.blob);
++        if (res.blob.len != expected_bytes or expected_bytes % 4 != 0) return error.VisionProtocol;
++        const pixels = res.words[0 .. expected_bytes / 4];
+         return .{ .pixels = pixels, .gh = rows, .gw = self.dim, .tokens = rows, .hash = hash };
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

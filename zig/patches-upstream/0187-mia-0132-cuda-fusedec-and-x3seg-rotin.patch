@@ -1,0 +1,855 @@
+From 4449ac79e4fff7eaf5f5b0a4fc0f34ac0e7c2f32 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Wed, 23 Dec 2026 08:53:43 -0500
+Subject: [PATCH] dsv41: bit-exact CUDA Engram fuse_dec
+ (TF_DSV41_CUDA_FUSE_DEC) and x3seg rot_in L2/bf16_sq_f64 (Mia PR #263 / 0132)
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 291 ++++++++++++++++++
+ zig/kernels/cuda/exl3_block/x3seg.cu          | 193 ++++++++++--
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ zig/src/families/deepseek_v41/block_moe.zig   |  31 +-
+ .../deepseek_v41/block_prefill_moe.zig        |  30 +-
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/kernels_glue_ops.zig         |  24 ++
+ zig/src/families/deepseek_v41/kernels_ops.zig |   4 +
+ .../families/deepseek_v41/kernels_replay.zig  |   2 +
+ .../deepseek_v41/kernels_replay_ops.zig       |  30 ++
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   2 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 14 files changed, 572 insertions(+), 46 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index ad589080e..b9d7f893c 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -400,4 +400,295 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
+     out[r] = (long long)(0xFFFFFFFFull - (keys[best] & 0xFFFFFFFFull));
+ }
+ 
++
++// -- Native sm_121 Engram _fuse_dec epilogue (0114b: TF_DSV41_CUDA_FUSE_DEC) -----------------------------------------
++__device__ __forceinline__ uint4 ef_ld_evict_last128(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    uint4 r;
++    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
++                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
++                 : "l"(p), "l"(pol) : "memory");
++    return r;
++#else
++    return *reinterpret_cast<const uint4*>(p);
++#endif
++}
++
++__device__ __forceinline__ uint4 ef_ld_evict_first128(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++    uint4 r;
++    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
++                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
++                 : "l"(p), "l"(pol) : "memory");
++    return r;
++#else
++    return *reinterpret_cast<const uint4*>(p);
++#endif
++}
++
++__device__ __forceinline__ uint4 ef_ld_nc_evict_first128(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++    uint4 r;
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
++                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
++                 : "l"(p), "l"(pol));
++    return r;
++#else
++    return __ldg(reinterpret_cast<const uint4*>(p));
++#endif
++}
++
++__device__ __forceinline__ uint4 ef_ld128(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint4 r;
++    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];\n"
++                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
++                 : "l"(p) : "memory");
++    return r;
++#else
++    return *reinterpret_cast<const uint4*>(p);
++#endif
++}
++
++__device__ __forceinline__ void ef_st_evict_last128(void* p, uint4 v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;\n"
++                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
++#else
++    *reinterpret_cast<uint4*>(p) = v;
++#endif
++}
++
++__device__ __forceinline__ void ef_widen8(uint4 v, float (&f)[8]) {
++    f[0] = __uint_as_float(v.x << 16); f[1] = __uint_as_float(v.x & 0xffff0000u);
++    f[2] = __uint_as_float(v.y << 16); f[3] = __uint_as_float(v.y & 0xffff0000u);
++    f[4] = __uint_as_float(v.z << 16); f[5] = __uint_as_float(v.z & 0xffff0000u);
++    f[6] = __uint_as_float(v.w << 16); f[7] = __uint_as_float(v.w & 0xffff0000u);
++}
++
++__device__ __forceinline__ uint32_t ef_bfbits(float x) {
++    unsigned short h;
++    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(x));
++    return h;
++}
++
++__device__ __forceinline__ uint4 ef_pack8(const float (&f)[8]) {
++    return make_uint4(ef_bfbits(f[0]) | (ef_bfbits(f[1]) << 16),
++                      ef_bfbits(f[2]) | (ef_bfbits(f[3]) << 16),
++                      ef_bfbits(f[4]) | (ef_bfbits(f[5]) << 16),
++                      ef_bfbits(f[6]) | (ef_bfbits(f[7]) << 16));
++}
++
++__device__ __forceinline__ float ef_max_noftz(float a, float b) {
++    float y;
++    asm("max.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
++    return y;
++}
++
++__device__ __forceinline__ float ef_ex2_approx(float x) {
++    float y;
++    asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
++    return y;
++}
++
++__device__ __forceinline__ float ef_div_full(float a, float b) {
++    float y;
++    asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
++    return y;
++}
++
++// grid = (4, R, 1), block = (128, 1, 1): 1 CTA per (stream h = 0..3, row r = 0..R-1).
++// Bit-for-bit identical to Triton engram_dec._fuse_dec on sm_121:
++// - Warps 0, 1, 2 concurrently sum the sequential d = 0..D-1 IEEE FADD chains for sp, sx, sk;
++// - Next tile global loads issue ahead of current tile 1024-step FADD chain (hiding DRAM/L2 latency);
++// - For D <= 5120, X[r, h, :] is staged in x_sh[5120] so Pass 2 avoids reloading X from global memory.
++extern "C" __global__ void __launch_bounds__(128)
++dsv41_engram_fuse_dec(uint16_t* __restrict__ X, long long x_stride,
++                      const uint16_t* __restrict__ KV, long long kv_stride,
++                      const float* __restrict__ QK,
++                      const float* __restrict__ KEEP,
++                      float* __restrict__ GATE,
++                      int R, int D,
++                      float eps, float clamp, float sqrt_d,
++                      int has_keep, int has_gate) {
++    const int h = (int)blockIdx.x;
++    const int r = (int)blockIdx.y;
++    if (h >= 4 || r >= R || D <= 0) return;
++
++    __shared__ __align__(16) uint16_t x_sh[5120];
++    __shared__ __align__(16) float c_sh[3][1024];
++    __shared__ float red_sh[4];
++
++    const int tid = (int)threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    uint16_t* x_rh = X + (size_t)r * (size_t)x_stride + (size_t)h * (size_t)D;
++    const uint16_t* k_rh = KV + (size_t)r * (size_t)kv_stride + (size_t)h * (size_t)D;
++    const uint16_t* v_r = KV + (size_t)r * (size_t)kv_stride + 4ull * (size_t)D;
++    const float* q_h = QK + (size_t)h * (size_t)D;
++
++    float acc = 0.0f;
++
++    if (D == 5120) {
++        uint4 xv = ef_ld_evict_last128(x_rh + tid * 8);
++        uint4 kv = ef_ld_evict_first128(k_rh + tid * 8);
++        uint4 q0 = ef_ld_nc_evict_first128(q_h + tid * 8);
++        uint4 q1 = ef_ld_nc_evict_first128(q_h + tid * 8 + 4);
++
++        for (int t = 0; t < 5; ++t) {
++            *reinterpret_cast<uint4*>(x_sh + t * 1024 + tid * 8) = xv;
++            float xf[8], kf[8], qf[8];
++            ef_widen8(xv, xf);
++            ef_widen8(kv, kf);
++            qf[0] = __uint_as_float(q0.x); qf[1] = __uint_as_float(q0.y);
++            qf[2] = __uint_as_float(q0.z); qf[3] = __uint_as_float(q0.w);
++            qf[4] = __uint_as_float(q1.x); qf[5] = __uint_as_float(q1.y);
++            qf[6] = __uint_as_float(q1.z); qf[7] = __uint_as_float(q1.w);
++
++            float p0[8], p1[8], p2[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                p0[i] = __fmul_rn(__fmul_rn(xf[i], qf[i]), kf[i]);
++                p1[i] = __fmul_rn(xf[i], xf[i]);
++                p2[i] = __fmul_rn(kf[i], kf[i]);
++            }
++            *reinterpret_cast<float4*>(&c_sh[0][tid * 8])     = make_float4(p0[0], p0[1], p0[2], p0[3]);
++            *reinterpret_cast<float4*>(&c_sh[0][tid * 8 + 4]) = make_float4(p0[4], p0[5], p0[6], p0[7]);
++            *reinterpret_cast<float4*>(&c_sh[1][tid * 8])     = make_float4(p1[0], p1[1], p1[2], p1[3]);
++            *reinterpret_cast<float4*>(&c_sh[1][tid * 8 + 4]) = make_float4(p1[4], p1[5], p1[6], p1[7]);
++            *reinterpret_cast<float4*>(&c_sh[2][tid * 8])     = make_float4(p2[0], p2[1], p2[2], p2[3]);
++            *reinterpret_cast<float4*>(&c_sh[2][tid * 8 + 4]) = make_float4(p2[4], p2[5], p2[6], p2[7]);
++            __syncthreads();
++
++            if (t + 1 < 5) {
++                const int coln = (t + 1) * 1024 + tid * 8;
++                xv = ef_ld_evict_last128(x_rh + coln);
++                kv = ef_ld_evict_first128(k_rh + coln);
++                q0 = ef_ld_nc_evict_first128(q_h + coln);
++                q1 = ef_ld_nc_evict_first128(q_h + coln + 4);
++            }
++
++            if (warp < 3 && lane == 0) {
++                const float4* rc = reinterpret_cast<const float4*>(c_sh[warp]);
++#pragma unroll 16
++                for (int j = 0; j < 256; ++j) {
++                    const float4 v4 = rc[j];
++                    acc = __fadd_rn(acc, v4.x);
++                    acc = __fadd_rn(acc, v4.y);
++                    acc = __fadd_rn(acc, v4.z);
++                    acc = __fadd_rn(acc, v4.w);
++                }
++            }
++            if (t + 1 < 5) __syncthreads();
++        }
++    } else {
++        const int NT = (D + 1023) >> 10;
++        for (int t = 0; t < NT; ++t) {
++            const int col = t * 1024 + tid * 8;
++            float p0[8], p1[8], p2[8];
++            if (col < D) {
++                const uint4 xv = ef_ld_evict_last128(x_rh + col);
++                const uint4 kv = ef_ld_evict_first128(k_rh + col);
++                const uint4 q0 = ef_ld_nc_evict_first128(q_h + col);
++                const uint4 q1 = ef_ld_nc_evict_first128(q_h + col + 4);
++                if (D <= 5120) *reinterpret_cast<uint4*>(x_sh + col) = xv;
++                float xf[8], kf[8], qf[8];
++                ef_widen8(xv, xf);
++                ef_widen8(kv, kf);
++                qf[0] = __uint_as_float(q0.x); qf[1] = __uint_as_float(q0.y);
++                qf[2] = __uint_as_float(q0.z); qf[3] = __uint_as_float(q0.w);
++                qf[4] = __uint_as_float(q1.x); qf[5] = __uint_as_float(q1.y);
++                qf[6] = __uint_as_float(q1.z); qf[7] = __uint_as_float(q1.w);
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    p0[i] = __fmul_rn(__fmul_rn(xf[i], qf[i]), kf[i]);
++                    p1[i] = __fmul_rn(xf[i], xf[i]);
++                    p2[i] = __fmul_rn(kf[i], kf[i]);
++                }
++            } else {
++#pragma unroll
++                for (int i = 0; i < 8; ++i) { p0[i] = 0.0f; p1[i] = 0.0f; p2[i] = 0.0f; }
++            }
++            *reinterpret_cast<float4*>(&c_sh[0][tid * 8])     = make_float4(p0[0], p0[1], p0[2], p0[3]);
++            *reinterpret_cast<float4*>(&c_sh[0][tid * 8 + 4]) = make_float4(p0[4], p0[5], p0[6], p0[7]);
++            *reinterpret_cast<float4*>(&c_sh[1][tid * 8])     = make_float4(p1[0], p1[1], p1[2], p1[3]);
++            *reinterpret_cast<float4*>(&c_sh[1][tid * 8 + 4]) = make_float4(p1[4], p1[5], p1[6], p1[7]);
++            *reinterpret_cast<float4*>(&c_sh[2][tid * 8])     = make_float4(p2[0], p2[1], p2[2], p2[3]);
++            *reinterpret_cast<float4*>(&c_sh[2][tid * 8 + 4]) = make_float4(p2[4], p2[5], p2[6], p2[7]);
++            __syncthreads();
++
++            const int valid_q = (min(1024, D - t * 1024)) >> 2;
++            if (warp < 3 && lane == 0) {
++                const float4* rc = reinterpret_cast<const float4*>(c_sh[warp]);
++                for (int j = 0; j < valid_q; ++j) {
++                    const float4 v4 = rc[j];
++                    acc = __fadd_rn(acc, v4.x);
++                    acc = __fadd_rn(acc, v4.y);
++                    acc = __fadd_rn(acc, v4.z);
++                    acc = __fadd_rn(acc, v4.w);
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    if (warp < 3 && lane == 0) red_sh[warp] = __fadd_rn(acc, 0.0f);
++    __syncthreads();
++
++    if (tid == 0) {
++        const float dp = red_sh[0];
++        const float sx = red_sh[1];
++        const float sk = red_sh[2];
++        const float fd = static_cast<float>(D);
++        const float rxn = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sx, fd), eps)));
++        const float rkn = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sk, fd), eps)));
++        const float dot = __fdiv_rn(__fmul_rn(__fmul_rn(dp, rxn), rkn), sqrt_d);
++        const float g = __fsqrt_rn(ef_max_noftz(fabsf(dot), clamp));
++        const float sg = (dot < 0.0f) ? (-g) : g;
++        const float LOG2E = __int_as_float(0x3FB8AA3B);
++        float gate = ef_div_full(1.0f, __fadd_rn(ef_ex2_approx(__fmul_rn(-sg, LOG2E)), 1.0f));
++        if (has_keep) gate = __fmul_rn(gate, KEEP[r]);
++        if (has_gate) GATE[(size_t)r * 4 + h] = gate;
++        red_sh[3] = __fadd_rn(gate, 0.0f);
++    }
++    __syncthreads();
++
++    const float gate = red_sh[3];
++    if (D == 5120) {
++#pragma unroll
++        for (int t = 0; t < 5; ++t) {
++            const int col = t * 1024 + tid * 8;
++            const uint4 xv = *reinterpret_cast<const uint4*>(x_sh + col);
++            const uint4 vv = ef_ld128(v_r + col);
++            float xf[8], vf[8], yf[8];
++            ef_widen8(xv, xf);
++            ef_widen8(vv, vf);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) yf[i] = __fadd_rn(xf[i], __fmul_rn(gate, vf[i]));
++            ef_st_evict_last128(x_rh + col, ef_pack8(yf));
++        }
++    } else {
++        const int n8 = D >> 3;
++        for (int j = tid; j < n8; j += 128) {
++            const int col = j * 8;
++            const uint4 xv = (D <= 5120) ? *reinterpret_cast<const uint4*>(x_sh + col) : ef_ld_evict_last128(x_rh + col);
++            const uint4 vv = ef_ld128(v_r + col);
++            float xf[8], vf[8], yf[8];
++            ef_widen8(xv, xf);
++            ef_widen8(vv, vf);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) yf[i] = __fadd_rn(xf[i], __fmul_rn(gate, vf[i]));
++            ef_st_evict_last128(x_rh + col, ef_pack8(yf));
++        }
++    }
++}
+ }  // namespace dsv41_glue
+diff --git a/zig/kernels/cuda/exl3_block/x3seg.cu b/zig/kernels/cuda/exl3_block/x3seg.cu
+index e3e11b5b8..f8ab113de 100644
+--- a/zig/kernels/cuda/exl3_block/x3seg.cu
++++ b/zig/kernels/cuda/exl3_block/x3seg.cu
+@@ -70,6 +70,100 @@ __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh,
+     }
+ }
+ 
++__device__ __forceinline__ uint2 ld_u2_evict_last(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    uint2 r;
++    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
++                 : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol) : "memory");
++    return r;
++#else
++    return *reinterpret_cast<const uint2*>(p);
++#endif
++}
++
++__device__ __forceinline__ float4 ld_f4_evict_last(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    float4 r;
++    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0, %1, %2, %3}, [%4], %5;\n"
++                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p), "l"(pol) : "memory");
++    return r;
++#else
++    return *reinterpret_cast<const float4*>(p);
++#endif
++}
++
++__device__ __forceinline__ uint2 ld_u2_nc_evict_first(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++    uint2 r;
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
++                 : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(pol));
++    return r;
++#else
++    return __ldg(reinterpret_cast<const uint2*>(p));
++#endif
++}
++
++__device__ __forceinline__ void st_u2_evict_last(void* p, uint2 v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1, %2}, %3;\n"
++                 :: "l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
++#else
++    *reinterpret_cast<uint2*>(p) = v;
++#endif
++}
++
++__device__ __forceinline__ void load4_act(const void* p, int dtype, size_t i, float (&v)[4]) {
++    if (dtype == BF16) {
++        const uint2 u = ld_u2_evict_last(static_cast<const __nv_bfloat16*>(p) + i);
++        v[0] = __uint_as_float(u.x << 16);
++        v[1] = __uint_as_float(u.x & 0xffff0000u);
++        v[2] = __uint_as_float(u.y << 16);
++        v[3] = __uint_as_float(u.y & 0xffff0000u);
++    } else if (dtype == F16) {
++        const uint2 u = ld_u2_evict_last(static_cast<const half*>(p) + i);
++        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
++        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
++        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++    } else {
++        const float4 u = ld_f4_evict_last(static_cast<const float*>(p) + i);
++        v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++    }
++}
++
++__device__ __forceinline__ void load4_ro(const void* p, int dtype, size_t i, float (&v)[4]) {
++    if (dtype == F32) {
++        const float4 u = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(p) + i));
++        v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++    } else if (dtype == BF16) {
++        const uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(p) + i));
++        v[0] = __uint_as_float(u.x << 16);
++        v[1] = __uint_as_float(u.x & 0xffff0000u);
++        v[2] = __uint_as_float(u.y << 16);
++        v[3] = __uint_as_float(u.y & 0xffff0000u);
++    } else {
++        const uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const half*>(p) + i));
++        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
++        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
++        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++    }
++}
++
++__device__ __forceinline__ void store4_xh(half* p, size_t i, const float (&v)[4]) {
++    half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
++    uint2 u;
++    u.x = *reinterpret_cast<uint32_t*>(&a);
++    u.y = *reinterpret_cast<uint32_t*>(&b);
++    st_u2_evict_last(p + i, u);
++}
++
+ template <int K2>
+ __host__ __device__ constexpr bool step_shuffled() {
+     return K2 == 2 || K2 == 4;
+@@ -150,17 +244,56 @@ struct LinTable {
+     int n;
+ };
+ 
++// Branchless exact IEEE-754 double(bf16)^2 for all 65,536 BF16 bit patterns using INT32 + FP32
++// (avoids sm_121 1:64 FP64 F2F/DMUL and divergent branches). A BF16 square has <= 15 mantissa bits -> lo == 0.
++__device__ __forceinline__ double bf16_sq_f64(uint16_t b) {
++    const uint32_t m = b & 0x7fffu;
++    const bool sub = (m < 0x0080u);
++    const uint32_t u_sub = __float_as_uint(__fsub_rn(__uint_as_float(0x3f800000u | (m << 16)), 1.0f));
++    const uint32_t u = sub ? u_sub : (m << 16);
++    const float fn = __uint_as_float(0x3f800000u | (u & 0x007f0000u));
++    const uint32_t su = __float_as_uint(__fmul_rn(fn, fn));
++    const uint32_t base = sub ? 390u : 642u;
++    uint32_t hi = (su >> 3) + ((base + 2u * (u >> 23)) << 20);
++    if (m == 0u) hi = 0u;
++    if (m >= 0x7f80u) hi = (m == 0x7f80u) ? 0x7ff00000u : 0x7ff80000u;
++    return __hiloint2double(static_cast<int>(hi), 0);
++}
++
++__device__ __forceinline__ double f32_to_f64_exact(float f) {
++    const uint32_t u = __float_as_uint(f);
++    const uint32_t mag = u & 0x7fffffffu;
++    if (__builtin_expect(mag - 0x00800000u < 0x7f000000u, 1)) {
++        const uint32_t hi = (u & 0x80000000u) | ((mag >> 3) + 0x38000000u);
++        const uint32_t lo = u << 29;
++        return __hiloint2double(static_cast<int>(hi), static_cast<int>(lo));
++    }
++    if (mag == 0u) return __hiloint2double(static_cast<int>(u & 0x80000000u), 0);
++    return static_cast<double>(f);
++}
++
+ // Triton's rmsnorm rn for row `xr` (bf16, K) by 128 threads, in its sm_120 / sm_121 PTX's float64 order
+ __device__ __forceinline__ double row_rn(const __nv_bfloat16* xr, int K, float inv_k, float eps) {
+     __shared__ double ws[4];
+     const int t = threadIdx.x;
++    const uint16_t* xru = reinterpret_cast<const uint16_t*>(xr);
+     double A[4] = {0.0, 0.0, 0.0, 0.0};
+-    for (int c = 0; c < K; c += 512) {
++    const int K_full = K & ~511;
++    for (int c = 0; c < K_full; c += 512) {
++        const uint16_t b0 = xru[c + t];
++        const uint16_t b1 = xru[c + t + 128];
++        const uint16_t b2 = xru[c + t + 256];
++        const uint16_t b3 = xru[c + t + 384];
++        A[0] = __dadd_rn(A[0], bf16_sq_f64(b0));
++        A[1] = __dadd_rn(A[1], bf16_sq_f64(b1));
++        A[2] = __dadd_rn(A[2], bf16_sq_f64(b2));
++        A[3] = __dadd_rn(A[3], bf16_sq_f64(b3));
++    }
++    if (K_full < K) {
+ #pragma unroll
+         for (int i = 0; i < 4; ++i) {
+-            const int e = c + t + 128 * i;
+-            const double v = e < K ? static_cast<double>(__bfloat162float(xr[e])) : 0.0;
+-            A[i] = __dadd_rn(A[i], __dmul_rn(v, v));
++            const int e = K_full + t + 128 * i;
++            if (e < K) A[i] = __dadd_rn(A[i], bf16_sq_f64(xru[e]));
+         }
+     }
+     double s = __dadd_rn(__dadd_rn(__dadd_rn(A[0], A[1]), A[2]), A[3]);
+@@ -168,45 +301,55 @@ __device__ __forceinline__ double row_rn(const __nv_bfloat16* xr, int K, float i
+     for (int o = 16; o > 0; o >>= 1) s = __dadd_rn(s, __shfl_xor_sync(0xffffffffu, s, o));
+     if ((t & 31) == 0) ws[t >> 5] = s;
+     __syncthreads();
+-    const double w0 = __dadd_rn(ws[0], ws[2]), w1 = __dadd_rn(ws[1], ws[3]);
+-    const double ss = __dadd_rn(w0, w1);
+-    const double a = __dadd_rn(__dmul_rn(ss, static_cast<double>(inv_k)), static_cast<double>(eps));
+-    double rn;
+-    asm("rsqrt.approx.f64 %0, %1;" : "=d"(rn) : "d"(a));
+-    return rn;
++    if (t == 0) {
++        const double w0 = __dadd_rn(ws[0], ws[2]), w1 = __dadd_rn(ws[1], ws[3]);
++        const double ss = __dadd_rn(w0, w1);
++        const double a = __dadd_rn(__dmul_rn(ss, f32_to_f64_exact(inv_k)), f32_to_f64_exact(eps));
++        double rn;
++        asm("rsqrt.approx.f64 %0, %1;" : "=d"(rn) : "d"(a));
++        ws[0] = rn;
++    }
++    __syncthreads();
++    return ws[0];
+ }
+ 
+ __global__ void __launch_bounds__(128) seg_rot_in_kernel(const RotTable tab) {  // upstream rot_in, z = segment
+     pdl_wait();                                               // x belongs to the kernels before (every CTA waits)
+     pdl_trigger();
+-    RotSeg s = tab.s[0];
+-#pragma unroll
+-    for (int i = 1; i < MAXSEG; ++i)
+-        if (i == (int)blockIdx.z) s = tab.s[i];
++    const RotSeg s = tab.s[blockIdx.z];
+     const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), row = blockIdx.y, lane = threadIdx.x & 31;
++    const bool active = (blk * 128 < s.K);
++    const int k = blk * 128 + 4 * lane;
++
++    // Issue x (coherent L2::evict_last), suh (nc L2::evict_first), and nw (__ldg) upfront in parallel.
++    float v[4] = {0.f, 0.f, 0.f, 0.f};
++    float w[4] = {0.f, 0.f, 0.f, 0.f};
++    uint2 suh_u2 = make_uint2(0u, 0u);
++    if (active) {
++        load4_act(s.x, s.x_dtype, (size_t)row * s.ld + k, v);
++        suh_u2 = ld_u2_nc_evict_first(s.suh + k);
++        if (s.nw != nullptr) load4_ro(s.nw, s.nw_dtype, k, w);
++    }
++
+     double rn = 0.0;
+     if (s.nw != nullptr)                                      // the whole CTA (uniform: its segment and row)
+         rn = row_rn(static_cast<const __nv_bfloat16*>(s.x) + (size_t)row * s.ld, s.K, s.inv_k, s.eps);
+-    if (blk * 128 >= s.K) return;
+-    const int k = blk * 128 + 4 * lane;
+-    float v[4], sc[4];
+-    load4(s.x, s.x_dtype, (size_t)row * s.ld + k, v);
++    if (!active) return;
++
+     if (s.nw != nullptr) {                                    // _rms_row's y = (x * rn) * w -> fp32 -> bf16
+-        float w[4];
+-        load4(s.nw, s.nw_dtype, k, w);
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+-            const double y = __dmul_rn(__dmul_rn(rn, static_cast<double>(v[j])), static_cast<double>(w[j]));
++            const double y = __dmul_rn(__dmul_rn(rn, f32_to_f64_exact(v[j])), f32_to_f64_exact(w[j]));
+             v[j] = __bfloat162float(__float2bfloat16_rn(__double2float_rn(y)));
+         }
+     }
+-    load4(s.suh, F16, k, sc);
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) v[j] *= sc[j];
++    const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&suh_u2.x));
++    const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&suh_u2.y));
++    v[0] *= s0.x; v[1] *= s0.y; v[2] *= s1.x; v[3] *= s1.y;
+     fwht128(v, lane);
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+-    store4(s.xh, F16, (size_t)row * s.K + k, v);
++    store4_xh(s.xh, (size_t)row * s.K + k, v);
+ }
+ 
+ // upstream's linear_kernel<K2, CB, WK> at its segment's (nb, split, NB); MINB bounds registers only, never values
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index e4c49345a..5f16c9fec 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -135,6 +135,8 @@ pub const Options = struct {
+     dense_plan: dense.PlanOpts = .{},
+     /// KV-only RMS feeding SWA store; separately gated, default off.
+     kv_norm_store: bool = false,
++    /// TF_DSV41_CUDA_FUSE_DEC (Mia 0132): native sm_121 CUDA dsv41_engram_fuse_dec in place of Triton _fuse_dec
++    cuda_fuse_dec: bool = false,
+     /// `r1` off but a twin's bindings that always take its trailing arguments, at their off values (same launches)
+     r1_sig: bool = false,
+     /// MHC_TAIL_SPIN (SM cycles a CTA waits for the last arrival)
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index f3e5a0d37..8fedc0f39 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -362,16 +362,27 @@ pub fn engram(e: *E, L: u32) !void {
+     else
+         try e.upstream(wkv, rows, K, N, kv);
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+-    try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+-        .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+-        .{ .name = "KV", .arg = kv },                                          .{ .name = "kv_stride", .arg = .{ .i = N } },
+-        .{ .name = "QK", .arg = qk },                                          .{ .name = "KEEP", .arg = qk },
+-        .{ .name = "GATE", .arg = qk },                                        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
+-        .{ .name = "clamp", .arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) } }, .{ .name = "sqrt_d", .arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) } },
+-        .{ .name = "D", .arg = .{ .i = D } },                                  .{ .name = "BK", .arg = .{ .i = 64 } },
+-        .{ .name = "UB", .arg = .{ .i = 1024 } },                              .{ .name = "HAS_KEEP", .arg = .{ .b = false } },
+-        .{ .name = "HAS_GATE", .arg = .{ .b = false } },
+-    });
++    const x = try e.streams();
++    const eps: Arg = .{ .f = E.dec(e.cfg.eps) };
++    const clamp: Arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) };
++    const sqrt_d: Arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) };
++    if (e.o.cuda_fuse_dec and e.cfg.hc_mult == 4 and N >= 5 * D and @rem(D, 8) == 0) {
++        try e.ext("tf_dsv41_glue_v1.engram_fuse_dec", &.{
++            x, .{ .i = 4 * D }, kv, .{ .i = N }, qk, .none, .none,
++            eps, clamp, sqrt_d, .{ .i = D }, .{ .b = false }, .{ .b = false },
++        });
++    } else {
++        try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
++            .{ .name = "X", .arg = x },          .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
++            .{ .name = "KV", .arg = kv },        .{ .name = "kv_stride", .arg = .{ .i = N } },
++            .{ .name = "QK", .arg = qk },        .{ .name = "KEEP", .arg = qk },
++            .{ .name = "GATE", .arg = qk },      .{ .name = "eps", .arg = eps },
++            .{ .name = "clamp", .arg = clamp },  .{ .name = "sqrt_d", .arg = sqrt_d },
++            .{ .name = "D", .arg = .{ .i = D } }, .{ .name = "BK", .arg = .{ .i = 64 } },
++            .{ .name = "UB", .arg = .{ .i = 1024 } }, .{ .name = "HAS_KEEP", .arg = .{ .b = false } },
++            .{ .name = "HAS_GATE", .arg = .{ .b = false } },
++        });
++    }
+ }
+ 
+ /// The final norm (mHC final) and this rank's head columns (fp32 logits).
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 7a499c320..932d6ae4d 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -307,14 +307,24 @@ pub fn engram(s: *Seg, L: u32) !void {
+     const x_in = if (m == n) x_all else try rowsOf(e, x_all, .bf16, lo, m, 4 * D);
+     const kv_in = if (m == n) kv else try rowsOf(e, kv, .bf16, lo, m, N);
+     const keep_in = if (keep) |k| (if (m == n) k else try e.view(k.t.role, .f32, &.{m}, &.{1}, k.t.offset + lo * 4)) else qk;
+-    try e.triton("_fuse_dec", .{ m, 1, 1 }, &.{
+-        .{ .name = "X", .arg = x_in },                                         .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+-        .{ .name = "KV", .arg = kv_in },                                       .{ .name = "kv_stride", .arg = .{ .i = N } },
+-        .{ .name = "QK", .arg = qk },                                          .{ .name = "KEEP", .arg = keep_in },
+-        .{ .name = "GATE", .arg = qk },                                        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
+-        .{ .name = "clamp", .arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) } }, .{ .name = "sqrt_d", .arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) } },
+-        .{ .name = "D", .arg = .{ .i = D } },                                  .{ .name = "BK", .arg = .{ .i = 64 } },
+-        .{ .name = "UB", .arg = .{ .i = 1024 } },                              .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
+-        .{ .name = "HAS_GATE", .arg = .{ .b = false } },
+-    });
++    const eps: Arg = .{ .f = E.dec(e.cfg.eps) };
++    const clamp: Arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) };
++    const sqrt_d: Arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) };
++    if (e.o.cuda_fuse_dec and e.cfg.hc_mult == 4 and N >= 5 * D and @rem(D, 8) == 0) {
++        try e.ext("tf_dsv41_glue_v1.engram_fuse_dec", &.{
++            x_in, .{ .i = 4 * D }, kv_in, .{ .i = N }, qk, if (keep != null) keep_in else .none, .none,
++            eps, clamp, sqrt_d, .{ .i = D }, .{ .b = keep != null }, .{ .b = false },
++        });
++    } else {
++        try e.triton("_fuse_dec", .{ m, 1, 1 }, &.{
++            .{ .name = "X", .arg = x_in },          .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
++            .{ .name = "KV", .arg = kv_in },        .{ .name = "kv_stride", .arg = .{ .i = N } },
++            .{ .name = "QK", .arg = qk },           .{ .name = "KEEP", .arg = keep_in },
++            .{ .name = "GATE", .arg = qk },         .{ .name = "eps", .arg = eps },
++            .{ .name = "clamp", .arg = clamp },     .{ .name = "sqrt_d", .arg = sqrt_d },
++            .{ .name = "D", .arg = .{ .i = D } },   .{ .name = "BK", .arg = .{ .i = 64 } },
++            .{ .name = "UB", .arg = .{ .i = 1024 } }, .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
++            .{ .name = "HAS_GATE", .arg = .{ .b = false } },
++        });
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 05ca69a49..8fe154938 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -65,6 +65,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     };
+     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
+     if (f.ds_accept_rows) |fun| note(fun, 32, 0, 1);
++    if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
+ }
+ fn gm(f: dk.exl3.Gm) void {
+     note(f.f, f.threads, f.smem, 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 5fa64020f..71ec39e4d 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 122, 63, 35, 56 }, counts);
++    try t.expectEqual([4]usize{ 123, 63, 35, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 76d1a1f6a..3a7f90c1e 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -330,3 +330,27 @@ pub fn carry(o: Ops, src: u64, ld: usize, accepted: u64, row: usize, cols: usize
+     a.add(out);
+     try o.glueGo(.carry, cols, &a);
+ }
++
++/// Native sm_121 Engram _fuse_dec epilogue (Mia 0132: TF_DSV41_CUDA_FUSE_DEC).
++pub fn engramFuseDec(o: Ops, x: u64, x_stride: i64, kv: u64, kv_stride: i64, qk: u64, keep: u64, gate: u64, rows: usize, D: usize, eps: f32, clamp: f32, sqrt_d: f32, has_keep: bool, has_gate: bool) !void {
++    const f = o.f.engram_fuse_dec orelse return error.Unsupported;
++    if (rows == 0) return;
++    if (D == 0 or (D & 7) != 0 or x_stride < @as(i64, @intCast(4 * D)) or kv_stride < @as(i64, @intCast(5 * D))) return error.Shape;
++    if ((has_keep and keep == 0) or (has_gate and gate == 0)) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(x);
++    a.add(x_stride);
++    a.add(kv);
++    a.add(kv_stride);
++    a.add(qk);
++    a.add(keep);
++    a.add(gate);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(D)));
++    a.add(eps);
++    a.add(clamp);
++    a.add(sqrt_d);
++    a.add(@as(c_int, @intFromBool(has_keep)));
++    a.add(@as(c_int, @intFromBool(has_gate)));
++    try o.go(f, .{ 4, rows, 1 }, 128, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index e2f41453b..9d3c99acb 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -75,6 +75,8 @@ pub const Functions = struct {
+     ds_stage_rows: ?cuda.Function = null,
+     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
+     vs_choose: ?cuda.Function = null,
++    /// glue.cu's native sm_121 Engram _fuse_dec epilogue (Mia 0132: TF_DSV41_CUDA_FUSE_DEC); optional
++    engram_fuse_dec: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+ 
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+@@ -148,6 +150,7 @@ pub const Functions = struct {
+         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
++        f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         return f;
+     }
+@@ -590,6 +593,7 @@ pub const Ops = struct {
+     pub const pickPack = glue_ops.pickPack;
+     pub const pickMerge = glue_ops.pickMerge;
+     pub const carry = glue_ops.carry;
++    pub const engramFuseDec = glue_ops.engramFuseDec;
+ 
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+     pub fn l2Segments(o: Ops, table: u64, n: usize, grid: usize, threads: usize, chunk: u32, bulk: bool) !void {
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 5ae84612c..d61dbe40e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -213,6 +213,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), k.sms, func, args, kwargs);
+     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_glue_v1") and is(func, "engram_fuse_dec")) return engramFuseDec(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_plain_bf16") and (is(func, "gemm") or is(func, "gemm_f32"))) {
+         const pb = k.plain_blas orelse return error.Unsupported;
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "out", "m", "n", "k", "x_rs", "y_rs" } };
+@@ -239,6 +240,7 @@ const mhcCoef = replay_ops.mhcCoef;
+ const mhcPfRun = replay_ops.mhcPfRun;
+ const route = replay_ops.route;
+ const pfdenseExt = replay_ops.pfdenseExt;
++const engramFuseDec = replay_ops.engramFuseDec;
+ 
+ fn pfdenseSwigluRotQuant(o: @import("kernels_ops.zig").Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "g", "u", "suh", "x8", "xsc", "limit" } };
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 094a26b50..1394c3a81 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -597,3 +597,33 @@ fn pfdenseFp8(o: ops.Ops, sms: usize, args: []const Arg, kwargs: []const Kw) !bo
+     try @import("kernels_pfd_fp8.zig").gemm(o, a, x.ptr, @backingInt(try replay.ioType(x.dtype)), try c.ptr(1), xsc.ptr, try c.u(10), try c.boolean(11, false), @intCast(numel(T)), sms);
+     return true;
+ }
++
++// tf_dsv41_glue_v1.engram_fuse_dec (Mia 0132: native sm_121 Engram _fuse_dec epilogue)
++pub fn engramFuseDec(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "kv", "kv_stride", "qk", "keep", "gate", "eps", "clamp", "sqrt_d", "D", "has_keep", "has_gate" } };
++    const x = try c.tensor(0);
++    const kv = try c.tensor(2);
++    const qk = try c.tensor(4);
++    if (x.dtype != .bf16 or kv.dtype != .bf16 or qk.dtype != .f32) return error.WrongArgument;
++    const has_keep = try c.boolean(11, false);
++    const has_gate = try c.boolean(12, false);
++    if (has_keep and (try c.tensor(5)).dtype != .f32) return error.WrongArgument;
++    if (has_gate and (try c.tensor(6)).dtype != .f32) return error.WrongArgument;
++    try o.engramFuseDec(
++        x.ptr,
++        try c.int(1),
++        kv.ptr,
++        try c.int(3),
++        qk.ptr,
++        if (has_keep) try c.ptr(5) else 0,
++        if (has_gate) try c.ptr(6) else 0,
++        try dim(x, 0),
++        try c.usz(10),
++        @floatCast(try c.float(7)),
++        @floatCast(try c.float(8)),
++        @floatCast(try c.float(9)),
++        has_keep,
++        has_gate,
++    );
++    return true;
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index d255201e3..6a4ece495 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -290,6 +290,11 @@ pub fn promptSplit(n: usize, tail: PromptTail) struct { prefill: usize, window:
+     };
+ }
+ 
++/// TF_DSV41_CUDA_FUSE_DEC (0 off, unset / 1 on): native sm_121 CUDA Engram _fuse_dec epilogue.
++pub fn cudaFuseDec(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_CUDA_FUSE_DEC", get("TF_DSV41_CUDA_FUSE_DEC"), true);
++}
++
+ pub fn env(name: []const u8) ?[]const u8 {
+     var buf: [64]u8 = undefined;
+     if (name.len >= buf.len) return null;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index d6e6262eb..b0fe1f5c7 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -34,6 +34,7 @@ const idx_split = @import("idx_split.zig");
+ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     try @import("layer_hash_forward.zig").attach(f, io, env("TF_DSV41_LAYER_HASH"), rank);
+     f.opts.kv_norm_store = try kvNormStore(&env);
++    f.opts.cuda_fuse_dec = try pk.cudaFuseDec(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
+     f.opts.x3ld_down_sk = try @import("block_moe.zig").downSkEnv();
+@@ -125,6 +126,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (rank != 0) return;
+     const log = std.log.scoped(.dsv41);
+     log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
++    log.info("Engram CUDA fuse_dec: {s}", .{if (f.opts.cuda_fuse_dec) "on" else "off"});
+     log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
+     if (f.opts.rot_fold & 1 != 0) log.info("rot fold: wo_a's epilogue writes wo_b's rotated rows (no wo_b rot_in launch)", .{});
+     if (f.opts.rot_fold & 2 != 0) log.info("rot fold: {s}", .{if (f.opts.r1) "R1's attention merge writes wo_a's rotated rows (no wo_a rot_in launch)" else "bit 1 folds R1's split attention only; without R1 wo_a keeps its rot_in launch"});
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index c741f7329..8ad3809bc 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -5,6 +5,7 @@ const Rule = @import("environment.zig").Rule;
+ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREPARED_ONLY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0; 1 requires verified prepared images without a checkpoint)" },
+     .{ .name = "TF_DSV41_PREPARED_KEY", .scope = .dsv41, .kind = .path, .blank_default = false, .forms = "a 64-digit hexadecimal prepared folder key" },
++    .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },
+-- 
+2.54.0 (Apple Git-157)
+

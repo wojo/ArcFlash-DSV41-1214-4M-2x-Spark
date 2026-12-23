@@ -91,7 +91,7 @@ class CredentialTest(unittest.TestCase):
 
     def test_every_checklib_tool_takes_the_flag(self):
         tools = Path(__file__).resolve().parent
-        for name in ("resume_bench.py", "pair_check.py", "prefix_fanout.py"):
+        for name in ("spill_check.py", "kv_shard_check_e2e.py", "resume_bench.py", "pair_check.py", "prefix_fanout.py"):
             with self.subTest(tool=name):
                 src = (tools / name).read_text()
                 self.assertIn("C.use_api_key_args(C.add_api_key_arg(ap).parse_args())", src)

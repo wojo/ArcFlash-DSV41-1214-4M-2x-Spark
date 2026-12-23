@@ -1,0 +1,180 @@
+From 3979b64d1f8acd82e415922d5dd4af6ea9ff225e Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Wed, 23 Dec 2026 08:54:22 -0500
+Subject: [PATCH] cuda: mmap(MAP_POPULATE) + MADV_DONTFORK +
+ cuMemHostRegister_v2 for Linux pinned host buffers
+
+---
+ zig/src/cuda/download_stage.zig | 23 +++++++--
+ zig/src/cuda/memory.zig         | 86 +++++++++++++++++++++++++++++++++
+ 2 files changed, 104 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/cuda/download_stage.zig b/zig/src/cuda/download_stage.zig
+index 8c9eb5fd5..355bde287 100644
+--- a/zig/src/cuda/download_stage.zig
++++ b/zig/src/cuda/download_stage.zig
+@@ -8,7 +8,7 @@ const memory = @import("memory.zig");
+ /// The largest piece one copy takes; larger downloads go through in pieces.
+ pub const most: usize = 4 << 20;
+ 
+-const Held = struct { d: *const Driver, bytes: []align(16) u8 };
++const Held = struct { d: *const Driver, bytes: []align(16) u8, mapped_len: usize = 0 };
+ const Device = struct { d: *const Driver, integrated: bool };
+ threadlocal var held: ?Held = null;
+ threadlocal var device: ?Device = null;
+@@ -31,10 +31,15 @@ pub fn take(d: *const Driver, len: usize) Error![]align(16) u8 {
+         drop();
+     }
+     const size = @min(most, std.math.ceilPowerOfTwoAssert(usize, @max(len, 64 << 10)));
+-    var p: ?*anyopaque = null;
+-    try d.check(d.api.cuMemHostAlloc(&p, size, abi.host_alloc_portable), "cuMemHostAlloc");
+-    const base: [*]align(16) u8 = @ptrCast(@alignCast(p.?));
+-    held = .{ .d = d, .bytes = base[0..size] };
++    if (comptime @import("builtin").os.tag == .linux and !@import("builtin").is_test) {
++        const pinned = try memory.allocLinuxPinned(d, size, abi.host_register_portable);
++        held = .{ .d = d, .bytes = pinned.ptr[0..size], .mapped_len = pinned.map_len };
++    } else {
++        var p: ?*anyopaque = null;
++        try d.check(d.api.cuMemHostAlloc(&p, size, abi.host_alloc_portable), "cuMemHostAlloc");
++        const base: [*]align(16) u8 = @ptrCast(@alignCast(p.?));
++        held = .{ .d = d, .bytes = base[0..size] };
++    }
+     memory.retainHost(size);
+     return held.?.bytes[0..len];
+ }
+@@ -42,6 +47,14 @@ pub fn take(d: *const Driver, len: usize) Error![]align(16) u8 {
+ /// Frees this thread's buffer, if one is held.
+ pub fn drop() void {
+     if (held) |h| {
++        if (comptime @import("builtin").os.tag == .linux) {
++            if (h.mapped_len > 0) {
++                memory.freeLinuxPinned(h.d, .{ .ptr = @ptrCast(@alignCast(h.bytes.ptr)), .map_len = h.mapped_len });
++                memory.releaseRetainedHost(h.bytes.len);
++                held = null;
++                return;
++            }
++        }
+         _ = h.d.api.cuMemFreeHost(h.bytes.ptr);
+         memory.releaseRetainedHost(h.bytes.len);
+         held = null;
+diff --git a/zig/src/cuda/memory.zig b/zig/src/cuda/memory.zig
+index 3685228a9..18239e5fa 100644
+--- a/zig/src/cuda/memory.zig
++++ b/zig/src/cuda/memory.zig
+@@ -265,9 +265,48 @@ pub const DeviceBuffer = struct {
+ };
+ 
+ /// Page-locked host memory: the only host memory an asynchronous copy can read or write without staging.
++pub const LinuxPinned = struct {
++    ptr: [*]align(std.heap.page_size_min) u8,
++    map_len: usize,
++};
++
++/// Linux pinned host allocation via mmap(MAP_PRIVATE|MAP_ANONYMOUS|MAP_POPULATE) + MADV_DONTFORK + cuMemHostRegister_v2.
++/// Eliminates cuMemHostAlloc kernel compaction stalls (kcompactd) and guards RDMA-registered buffers against fork CoW.
++pub fn allocLinuxPinned(d: *const Driver, len: usize, flags: c_uint) Error!LinuxPinned {
++    comptime {
++        std.debug.assert(abi.host_alloc_portable == abi.host_register_portable);
++        std.debug.assert(abi.host_alloc_devicemap == abi.host_register_devicemap);
++    }
++    const linux = std.os.linux;
++    const page = std.heap.pageSize();
++    if (len > std.math.maxInt(usize) - page) return error.OutOfDeviceMemory;
++    const map_len = std.mem.alignForward(usize, len, page);
++    const addr = linux.mmap(
++        null,
++        map_len,
++        .{ .READ = true, .WRITE = true },
++        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .POPULATE = true },
++        -1,
++        0,
++    );
++    if (linux.errno(addr) != .SUCCESS) return error.OutOfDeviceMemory;
++    const base: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(addr);
++    errdefer _ = linux.munmap(base, map_len);
++    _ = linux.madvise(base, map_len, linux.MADV.DONTFORK);
++    try d.check(d.api.cuMemHostRegister_v2(base, map_len, flags), "cuMemHostRegister");
++    return .{ .ptr = base, .map_len = map_len };
++}
++
++/// Releases a region allocated by `allocLinuxPinned`.
++pub fn freeLinuxPinned(d: *const Driver, p: LinuxPinned) void {
++    _ = d.api.cuMemHostUnregister(p.ptr);
++    _ = std.os.linux.munmap(p.ptr, p.map_len);
++}
++
+ pub const HostBuffer = struct {
+     d: *const Driver,
+     bytes: []align(16) u8,
++    mapped_len: usize = 0,
+ 
+     pub fn alloc(d: *const Driver, len: usize) Error!HostBuffer {
+         return allocFlags(d, len, abi.host_alloc_portable);
+@@ -289,6 +328,11 @@ pub const HostBuffer = struct {
+         if (len == 0) return error.Invalid;
+         try reserveAllocation(len);
+         errdefer finishAllocation(null, len);
++        if (comptime @import("builtin").os.tag == .linux and !@import("builtin").is_test) {
++            const pinned = try allocLinuxPinned(d, len, flags);
++            finishAllocation(&host_bytes, len);
++            return .{ .d = d, .bytes = pinned.ptr[0..len], .mapped_len = pinned.map_len };
++        }
+         var p: ?*anyopaque = null;
+         try d.check(d.api.cuMemHostAlloc(&p, len, flags), "cuMemHostAlloc");
+         finishAllocation(&host_bytes, len);
+@@ -297,6 +341,14 @@ pub const HostBuffer = struct {
+     }
+ 
+     pub fn free(self: *HostBuffer) void {
++        if (comptime @import("builtin").os.tag == .linux) {
++            if (self.mapped_len > 0) {
++                freeLinuxPinned(self.d, .{ .ptr = @ptrCast(@alignCast(self.bytes.ptr)), .map_len = self.mapped_len });
++                freed(&host_bytes, self.bytes.len);
++                self.* = undefined;
++                return;
++            }
++        }
+         _ = self.d.api.cuMemFreeHost(self.bytes.ptr);
+         freed(&host_bytes, self.bytes.len);
+         self.* = undefined;
+@@ -598,3 +650,37 @@ test "Failure boundaries: a buffer keeps its allocation hook when the installed
+     try std.testing.expectEqual(@as(usize, 1), first.freed);
+     try std.testing.expectEqual(@as(usize, 0), second.freed);
+ }
++
++test "Linux pinned host allocation uses mmap + MADV_DONTFORK + cuMemHostRegister and unmaps cleanly" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const Fake = struct {
++        var regs: usize = 0;
++        var unregs: usize = 0;
++        var fail: bool = false;
++        fn reg(_: ?*anyopaque, _: usize, _: c_uint) callconv(.c) abi.Result {
++            regs += 1;
++            return if (fail) abi.error_not_ready else abi.success;
++        }
++        fn unreg(_: ?*anyopaque) callconv(.c) abi.Result {
++            unregs += 1;
++            return abi.success;
++        }
++    };
++    var d: Driver = .{ .lib = undefined, .api = undefined };
++    d.api.cuMemHostRegister_v2 = Fake.reg;
++    d.api.cuMemHostUnregister = Fake.unreg;
++
++    Fake.fail = false;
++    const pinned = try allocLinuxPinned(&d, 4097, abi.host_register_portable | abi.host_register_devicemap);
++    try std.testing.expect(pinned.map_len >= 4097);
++    try std.testing.expectEqual(@as(usize, 1), Fake.regs);
++    pinned.ptr[0] = 0x5a;
++    pinned.ptr[4096] = 0xa5;
++    freeLinuxPinned(&d, pinned);
++    try std.testing.expectEqual(@as(usize, 1), Fake.unregs);
++
++    Fake.fail = true;
++    try std.testing.expectError(error.NotReady, allocLinuxPinned(&d, 4096, abi.host_register_portable));
++    try std.testing.expectEqual(@as(usize, 2), Fake.regs);
++    try std.testing.expectEqual(@as(usize, 1), Fake.unregs);
++}
+-- 
+2.54.0 (Apple Git-157)
+

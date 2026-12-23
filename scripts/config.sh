@@ -9,6 +9,11 @@ if [[ -f "$_cfg_root/scripts/local.sh" ]]; then
   source "$_cfg_root/scripts/local.sh"
   for _n in "${!_cfg_env[@]}"; do [[ "${!_n-}" == "${_cfg_env[$_n]}" ]] || export "$_n=${_cfg_env[$_n]}"; done
   unset _cfg_env
+  # Plain local.sh assignments suppress the trim defaults. Export them so
+  # nccl_extra_collect validates and forwards the overrides to both ranks.
+  for _n in NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_PROTO; do
+    [[ -z "${!_n:-}" ]] || export "$_n"
+  done
 fi
 if [[ -f "$_cfg_root/.env" ]]; then
   while IFS= read -r _line || [[ -n "$_line" ]]; do
@@ -89,30 +94,38 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
-#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, ADAPT_BYPASS=0  (#1/7 SparkIndex 2.3 = 75.39)
-#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, ADAPT_BYPASS=4  (#1/7 SparkIndex 2.3 = 73.94, unpruned 6/6 experts)
-#   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 28.29s C4, 157.2 C8)
-#   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + BF16 dense prefill)
+#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (#1/7 SparkIndex 2.3 = 75.39)
+#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=4  (#1/7 SparkIndex 2.3 = 73.94, unpruned 6/6 experts)
+#   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 28.29s C4, 157.2 C8)
+#   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
 PROFILE="${PROFILE:-turbo}"
 case "$PROFILE" in
   turbo)
     EXPERT_TOPP="${EXPERT_TOPP-0.85}"
     PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+    GM_FP8="${GM_FP8:-1}"
+    GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-0}"
     ;;
   quality)
     EXPERT_TOPP="${EXPERT_TOPP-}"
     PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+    GM_FP8="${GM_FP8:-1}"
+    GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
     ;;
   balanced)
     EXPERT_TOPP="${EXPERT_TOPP-0.90}"
     PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+    GM_FP8="${GM_FP8:-1}"
+    GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-0}"
     ;;
   strict)
     EXPERT_TOPP="${EXPERT_TOPP-}"
     PF_DENSE_FP8="${PF_DENSE_FP8:-0}"
+    GM_FP8="${GM_FP8:-0}"
+    GM_FP8_V2="${GM_FP8_V2:-0}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
     ;;
   *)
@@ -138,6 +151,13 @@ THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-4096}"
 THINKING_RESERVE="${THINKING_RESERVE:-0}"
 LOOP_GUARD="${LOOP_GUARD:-1}"            # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
 TOOL_THINK_CLOSE="${TOOL_THINK_CLOSE:-1}" # 1: tensorfold --tool-think-close closes thinking in time for required/named tool calls
+# Optional default sampling flags forwarded to `tensorfold-dsv41 serve` (unset: engine defaults)
+TEMPERATURE="${TEMPERATURE:-}"
+TOP_P="${TOP_P:-}"
+TOP_K="${TOP_K:-}"
+MIN_P="${MIN_P:-}"
+# 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
+TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
@@ -197,7 +217,17 @@ SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-1}"
+# NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
+SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# Optional NVMe session write-amp reducers (unset: engine default 0; set to 1 to skip covered turns / write deltas)
+SESSION_SKIP_COVERED="${SESSION_SKIP_COVERED:-${TF_DSV41_SESSION_SKIP_COVERED:-}}"
+SESSION_DELTA="${SESSION_DELTA:-${TF_DSV41_SESSION_DELTA:-}}"
+# Bit-exact native sm_121 CUDA Engram _fuse_dec epilogue (Mia 0132 / 0187; default 1)
+CUDA_FUSE_DEC="${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-1}}"
+# Opt-in decode mHC proj_coef/AllReduce overlap (Wave 14.2 0066: e.g. 13/14 = backbone-only wob/exchange overlap; unset = off)
+MHC_PROJ_DEFER="${MHC_PROJ_DEFER:-${TF_DSV41_MHC_PROJ_DEFER:-}}"
+MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off, default)
@@ -293,8 +323,11 @@ LOOKUP_MAX_ROWS="${LOOKUP_MAX_ROWS:-${TF_DSV41_MAX_ROWS:-}}"
 PREDICTION="${PREDICTION:-1}"
 PREDICTION_MAX="${PREDICTION_MAX:-65536}"
 VISION="${VISION:-1}"
+# 0: run dsv41-vision on head; 1: always on worker over CX7 (default); auto: place on worker when >= VISION_AUTO_MARGIN_GIB freer
 VISION_ON_WORKER="${VISION_ON_WORKER:-1}"
+VISION_AUTO_MARGIN_GIB="${VISION_AUTO_MARGIN_GIB:-1.0}"
 VISION_WARMUP="${VISION_WARMUP:-0}"
+VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
 VISION_ADDR="${VISION_ADDR:-}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
@@ -313,6 +346,8 @@ ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+_VISION_IDLE_UNLOAD_EXPLICIT=0
+[[ -n "${VISION_IDLE_UNLOAD_S:-}" ]] && _VISION_IDLE_UNLOAD_EXPLICIT=1
 VISION_IDLE_UNLOAD_S="${VISION_IDLE_UNLOAD_S:-$([[ "$VISION_ON_WORKER" == 1 ]] && echo 60 || echo 0)}"
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
@@ -358,6 +393,11 @@ WORKER_ASSETS_DIR="${WORKER_ASSETS_DIR:-\$HOME/.cache/dsv41-tensorfold/assets-${
 # Per-checkpoint (weights-dependent prepared tensors & KV session snapshots stay strictly isolated per MODEL_NAME)
 PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
+PREPARED_ONLY="${PREPARED_ONLY:-0}" # 1: boot from verified prepared images + manifest.json without raw checkpoint shards
+PREPARED_KEY="${PREPARED_KEY:-}"    # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
+# Unencrypted direct fabric sync over the point-to-point CX7 DAC link (1 = fast direct rsync/TCP on FABRIC_PEER; 0 = SSH)
+UNENCRYPTED_FABRIC_SYNC="${UNENCRYPTED_FABRIC_SYNC:-1}"
+FABRIC_SYNC_PORT="${FABRIC_SYNC_PORT:-18730}"
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
 WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
 RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${ASSETS_FAMILY}}"
@@ -480,7 +520,7 @@ dsv41_engine_env() {
     "TF_DSV41_ASSETS=/assets"
     "TF_DSV41_ENGRAM_DIR=/engram"
     "TF_DSV41_PREPARED=/prepared"
-    "TF_DSV41_PREPARED_WRITE=1"
+    $( [[ "$PREPARED_ONLY" == 1 ]] && echo "TF_DSV41_PREPARED_ONLY=1" || echo "TF_DSV41_PREPARED_WRITE=1" )
     "TF_DSV41_CONTEXT=$CONTEXT"
     "TF_DSV41_POOL_TOKENS=$POOL_TOKENS"
     "TF_DSV41_SLOTS=$PARALLEL"
@@ -507,14 +547,13 @@ dsv41_engine_env() {
     "TF_DSV41_FLOAT_LINEAR=1"
     "TF_DSV41_IMAGES=$IMAGES_MODE"
     "TF_DSV41_BIAS_VL=1"
-    "TENSORFOLD_TOOL_GRAMMAR=0"
+    "TF_DSV41_GRAMMAR=$GRAMMAR"
+    "TENSORFOLD_TOOL_GRAMMAR=$TOOL_GRAMMAR"
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
-    "TF_DSV41_SESSION_DISK=/sessions"
-    "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
-    "TF_DSV41_SESSION_DISK_MIN=1024"
+    "TF_DSV41_CUDA_FUSE_DEC=$CUDA_FUSE_DEC"
     "TF_DSV41_PREFILL_PIECES=${PREFILL_PIECES:-1}"
     "TF_DSV41_PIECE_RUNS=${PIECE_RUNS:-1}"
     "TF_DSV41_REPLAY_RUNS=${REPLAY_RUNS:-1}"
@@ -603,6 +642,18 @@ dsv41_engine_env() {
     "HF_HUB_OFFLINE=$HF_HUB_OFFLINE"
   )
   # 4M Turbo PF_8K prefill acceleration knobs
+  [[ -z "$PREPARED_KEY" ]] || _out+=("TF_DSV41_PREPARED_KEY=$PREPARED_KEY")
+  if [[ "$SESSION_DISK" == 1 ]]; then
+    _out+=(
+      "TF_DSV41_SESSION_DISK=/sessions"
+      "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
+      "TF_DSV41_SESSION_DISK_MIN=1024"
+    )
+  fi
+  [[ -z "$SESSION_SKIP_COVERED" ]] || _out+=("TF_DSV41_SESSION_SKIP_COVERED=$SESSION_SKIP_COVERED")
+  [[ -z "$SESSION_DELTA" ]] || _out+=("TF_DSV41_SESSION_DELTA=$SESSION_DELTA")
+  [[ -z "$MHC_PROJ_DEFER" ]] || _out+=("TF_DSV41_MHC_PROJ_DEFER=$MHC_PROJ_DEFER")
+  [[ -z "$MHC_PROJ_MIN_ROWS" ]] || _out+=("TF_DSV41_MHC_PROJ_MIN_ROWS=$MHC_PROJ_MIN_ROWS")
   [[ "${PF_8K:-0}" != "1" ]] || _out+=("TF_DSV41_PF_8K=1" "TF_DSV41_PF_8K_MEMORY_OK=1")
   [[ "${PF_4K:-0}" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ -z "${PREFILL_CHUNK:-}" ]] || _out+=("TF_DSV41_PREFILL_CHUNK=$PREFILL_CHUNK")
@@ -679,9 +730,17 @@ hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
 engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
 
+check_prepared_knobs() {
+  [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
+  [[ -z "$PREPARED_KEY" || "$PREPARED_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || \
+    die "PREPARED_KEY must be a 64-character hex digest, not $PREPARED_KEY"
+}
+
 model_fingerprint() {
   if [[ -f "$MODEL_DIR/config.json" && -f "$MODEL_DIR/model.safetensors.index.json" ]]; then
     sha256sum "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" | sha256sum | cut -c1-16
+  elif [[ "$PREPARED_ONLY" == 1 && -f "$MODEL_DIR/config.json" ]]; then
+    sha256sum "$MODEL_DIR/config.json" | cut -c1-16
   else
     echo "missing"
   fi
