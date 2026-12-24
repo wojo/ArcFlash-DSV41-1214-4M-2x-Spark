@@ -1,5 +1,9 @@
 # `ArcFlash-DSV41-1214-4M-2x-Spark` — `v1.1.0`
 
+[![Follow @rwojo on X](https://img.shields.io/badge/Follow_%40rwojo_on_X-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/rwojo) [![GitHub @wojo](https://img.shields.io/badge/GitHub-%40wojo-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/wojo)
+
+**Follow [@rwojo on X](https://x.com/rwojo)** for live 2× DGX Spark benchmark drops, TensorFold CUDA kernel experiments, and new release updates — or reach out on [GitHub (`@wojo`)](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark)!
+
 **ArcFlash · `#1` Overall ReceiptBench `v0.8` · `#1` SparkModelBench v2 Serving Subtotal & `#1` TensorFold · DeepSeek-V4.1-Flash-1214 EXL3 on 2× DGX Spark / GB10 · Pure `4.0M` FP8 MLA KV + Simultaneous Vision · `202` Clean Patches**
 
 > ### Our Goal & Engineering Ethos
