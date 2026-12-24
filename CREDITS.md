@@ -1,6 +1,6 @@
 # Credits & Attribution
 
-This repository (**`wojo/dsv41-1214-2x-spark-4m-turbo`**) is a fork of [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.2`), combining `jayleaton`'s `PF_8K` CUDA/FP8 kernels on `ashhart/TensorFold`, Mia's multi-agent & `2.92 bpw` EXL3 overlay, our `4.0M` `KV_SPLIT=1` + `cache_salt` + `prompt_logprobs` stack (`0166..0173`), and 6 verified non-lossy upstream & community patches (`0174..0179`). Everything here stands on the shoulders of the open-source engineers below:
+**`wojo/dsv41-1214-2x-spark-4m-turbo`** (`v1.0.0`, Apache-2.0) builds on [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark), and [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.2`–`v1.6.1`), layering our `4.0M` pure FP8 `KV_SPLIT=1` stack, BeastLlama `8-bit` `k2=16` `.lanes`, and `v1.0.0` patches (`0001..0196`). Everything here stands on the shoulders of the open-source engineers below:
 
 ## Core Engine & Kernel Stacks
 
@@ -10,26 +10,31 @@ This repository (**`wojo/dsv41-1214-2x-spark-4m-turbo`**) is a fork of [`MiaAI-L
   - **`unpopulist/TensorPop`**, **`kindlingai`**, and all upstream patch contributors listed in `licenses/NOTICE.jayleaton`
   - **`b12x` / RoCEnante** ([`lapp0/b12x`](https://github.com/lapp0/b12x)) — CUDA/RoCE kernel techniques referenced by upstream
 
-## Upstream Fork Base, Weights & Multi-Agent Overlay
+## Recipe Base, Checkpoints & Community Contributors
 
-- **[`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** (`v1.5.2`, `f8a3630`, Apache-2.0) — recipe orchestration (`start.sh`, `stop.sh`, `scripts/`, `tools/`), vision sidecar (`tools/vision/vision_encoder.py`), `2.92 bpw` EXL3 checkpoints (`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` stock & DERISKED), and community PR authors:
-  - **`hackenschere`** — Mia PR `#287` (`0157`, fixes `#286`: count piece GPU time as prefill so decoders keep `PREFILL_SHARE`; tested & ported by `wojo`) and **`0178`** (CUDA graph-cache retry backoff so one failed capture no longer disables graphs for good)
-  - **`lxman`** — Mia PRs `#273`, `#277`, `#281`, `#292`, `#307`, `#308` (`0156` deliver decode before finals, `0158` `forgetDamaged` session recovery, `0159` nested DSML markup, `0162` keep tools on `tool_choice="none"`, **`0176`** forced tool grammar `$defs`/pattern/property order, **`0177`** strip suppressed DSML/tool envelopes under `tool_choice="none"`)
-  - **`m4rcde`** — Mia PR `#243` (`0151` / Mia `0094`: open Engram table before checking `f.engram_rows == null`)
+- **[`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** (`v1.5.2`–`v1.6.1`, `f8a3630`–`1035d447`, Apache-2.0) — recipe orchestration (`start.sh`, `stop.sh`, `scripts/`, `tools/`), vision sidecar (`tools/vision/`), `2.92 bpw` EXL3 checkpoints (`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` stock & DERISKED), and community PR authors ported across `0148..0165`, `0176..0178`, and `0182..0189`:
+  - **`hackenschere`** — Mia PR `#287` (`0157`: count piece GPU time as prefill so decoders keep `PREFILL_SHARE`), **`0178`** (CUDA graph-cache retry backoff), and Mia PR `#314` (**`0189`**: join forked L2 prefetch side streams in `longpf.window`)
+  - **`lxman`** — Mia PRs `#273`, `#274`, `#277`, `#281`, `#292`, `#307`, `#308` (`0156` deliver decode before finals, `0158` `forgetDamaged` session recovery, `0159` nested DSML markup, `0162` keep tools on `tool_choice="none"`, **`0176`** forced tool grammar `$defs`/pattern/property order, **`0177`** strip suppressed DSML/tool envelopes under `tool_choice="none"`, **`0184`** `PREPARED_ONLY=1` checkpoint-free boot)
+  - **`npushkarev`** — Mia PR `#262` (**`0186`**: recover self-aborted orphan DSML parameter openers) and Mia PR `#263` (**`0187`**: native `sm_121` CUDA Engram `_fuse_dec` + branchless `bf16_sq_f64` RMSNorm & L2 eviction hints)
+  - **`olivierzach`** — Mia PR `#285` (**`0182`**: cancel whole-prompt replay prefill promptly on client disconnect)
+  - **`alessio-ds`** — Mia PR `#294` (**`0183`**: bounded `600 s` HTTP body read deadline for slow uploads)
+  - **`NguyenPhan2810`** — Mia PR `#278` (**`0185`**: single-copy f32-aligned vision sidecar BF16 image rows)
+  - **`m4rcde`** — Mia PR `#243` (`0151`: open Engram table before checking `f.engram_rows == null`)
   - **`krunkosaurus`** — Mia PRs `#239`, `#245`, `#246`, `#247` (`0153` idle-chat LRU recency, `0155` hide bare DSML opener at token limit, `0160` short-prefix `0107` fallback, `0161` `PREFILL_OLDEST_PCT`)
-  - **`NiloLemos`** — Mia PR `#220` (`0154` / Mia `0106`: `--thinking-budget-low` / `--thinking-budget-medium`) and `0160` (`SESSION_MARKS` `0090`/`0092`)
-  - **`MiaAI-Lab`** — `0148`–`0150`, `0152`, `0163`–`0165`
+  - **`NiloLemos`** — Mia PR `#220` (`0154`: `--thinking-budget-low` / `--thinking-budget-medium`) and `0160` (`SESSION_MARKS`)
+  - **`MiaAI-Lab`** — `0148`–`0150`, `0152`, `0163`–`0165`, `0188` (Anthropic `<system-reminder>` attach), `VISION_ON_WORKER=auto` (`#313`), and `fleet-doctor.py`
   - **`blaesus/dsgx10`** — credited by upstream Mia for early DGX Spark packaging & tooling
+- **Random Llama Software (`randomllama/DeepSeek-V4.1-Flash-1214-BeastLlama`, MIT)** — `BeastLlama v1.0` (`3.00 bpw` EXL3 checkpoint with 8-bit `lm_head`, shared experts, and dense layers)
 
 ## Benchmarks, Ecosystem & Libraries
 
 - **[SparkModelBench](https://sparkmodelbench.com)** (Enntity) & **Alex Ellis / OpenFaaS Ltd** ([`alexellis/rigmark`](https://github.com/alexellis/rigmark), [`alexellis/rigmark-quality`](https://github.com/alexellis/rigmark-quality)) — standardized 7-lane serving, fidelity, staggered C4, 2-hop needle, and quality benchmark suite (`SparkIndex 2.3`)
-- **[`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic)** — optional GB10 display carveout lending (`~1.91 GiB` per node into the KV pool)
+- **[`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic)** — optional GB10 display carveout lending (`~2 GiB` per node into the KV pool)
 - **DeepSeek (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)** — base model weights, Engram tables, and reference vision encoder (MIT)
 - **turboderp / ExLlamaV3 (`turboderp-org/exllamav3`)** — EXL3 quantization format & kernels (MIT)
 - **`mlc-ai/xgrammar`** (`v0.2.8`) — structured output & tool-call grammar engine (Apache-2.0)
 - **`libjpeg-turbo`** (BSD-3-Clause / IJG / zlib) & **`libwebp`** (BSD-3-Clause) — image decoding libraries in the vision container
 
-## 4M Turbo Fork Additions (`wojo`)
+## `4M Turbo` Engineering (`wojo`)
 
-- **Robert Wojciechowski (`@wojo`)** — patches `0166`–`0173`, `0180`–`0181`, `0190`–`0196` (`KV_SPLIT=1` + `ATTN_PF_CUDA`/`longpf`, `L20` history reuse, `KV_MIRROR` prefill + batched `emitMulti`, `Mirror.fill()` skip, `k4Acquire` memset skip, adaptive `DRAFT_PLAIN_STREAMS`, native `cache_salt` isolation, native `prompt_logprobs` + `/v1/completions` `echo=true` across `TP=1..4`, BeastLlama 8-bit `k2=16` `.lanes`, `mmap(MAP_POPULATE)` + `cuMemHostRegister_v2`, column-parallel TP=2 `engram.wkv`, 16-tok `marks` cut, `PREFILL_DECODE_ROWS`, `DRAFT_ATTN_SPLIT_ROWS`, unified 1024-row FP8/TC floor), `PROFILE=turbo`/`quality`/`balanced`/`strict` presets, `scripts/switch.sh`, `aot-needs.stamp` + shared family cache dirs, `tools/vision/vision_proxy.py`, `HOME=/cache` digest persistence, `PlainBlas` PR `#217` (`0165`), testing & porting PR `#287` (`0157`) and `0174`–`0179`, `0182`–`0189`, and SparkModelBench v2 verification.
+- **Robert Wojciechowski (`@wojo`)** — patches `0166`–`0173`, `0180`–`0181`, `0190`–`0196` (`KV_SPLIT=1` + `ATTN_PF_CUDA`/`longpf`, `L20` history reuse, `KV_MIRROR` prefill + batched `emitMulti`, `Mirror.fill()` skip, `k4Acquire` memset skip, adaptive `DRAFT_PLAIN_STREAMS`, native `cache_salt` isolation, native `prompt_logprobs` + `/v1/completions` `echo=true` across `TP=1..4`, BeastLlama 8-bit `k2=16` `.lanes`, `mmap(MAP_POPULATE)` + `cuMemHostRegister_v2`, column-parallel TP=2 `engram.wkv`, 16-tok `marks` cut, `PREFILL_DECODE_ROWS`, `DRAFT_ATTN_SPLIT_ROWS`, unified `1024`-row FP8/TC floor), `PROFILE=turbo`/`quality`/`balanced`/`strict` presets, `scripts/switch.sh`, unencrypted direct CX7 fabric sync + BuildKit Dockerfile, `aot-needs.stamp` + shared family cache dirs, `tools/vision/vision_proxy.py`, `HOME=/cache` digest persistence, `PlainBlas` PR `#217` (`0165`), porting & integration of `0148`–`0165`, `0174`–`0179`, `0182`–`0189`, and SparkModelBench v2 verification.
