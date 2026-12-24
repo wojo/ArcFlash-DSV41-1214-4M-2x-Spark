@@ -1,6 +1,6 @@
-# Patch Inventory (`zig/patches-upstream/0001..0190`)
+# Patch Inventory (`zig/patches-upstream/0001..0196`)
 
-All **190 patches** apply cleanly in order (`git apply --check`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Includes `0001..0147` (`jayleaton` Wave 14.2), `0148..0165` (Mia `v1.5.2` overlay), `0166..0173` (custom 4M Turbo), `0174..0179` (verified upstream/community), `0180..0181` (BeastLlama 8-bit `k2=16`), `0182..0189` (Mia `v1.6.0`/`v1.6.1` non-superseded engine wins), and `0190` (Linux `mmap(MAP_POPULATE)` + `MADV_DONTFORK` + `cuMemHostRegister_v2`).
+All **196 patches** apply cleanly in order (`git apply --check`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Includes `0001..0147` (`jayleaton` Wave 14.2), `0148..0165` (Mia `v1.5.2` overlay), `0166..0173` (custom 4M Turbo), `0174..0179` (verified upstream/community), `0180..0181` + `0191` (BeastLlama 8-bit `k2=16` full `.lanes`), `0182..0189` (Mia `v1.6.0`/`v1.6.1` non-superseded engine wins), `0190` (Linux `mmap(MAP_POPULATE)` + `MADV_DONTFORK` + `cuMemHostRegister_v2`), and `0192..0196` (`v1.0.0` 4M Turbo performance, prefix reuse, and batch-parity wins).
 
 ---
 
@@ -72,7 +72,7 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 
 ---
 
-## 4b. BeastLlama `k2=16`, Mia `v1.6.0`/`v1.6.1` Backports & Tier-1 Linux Pinned Memory (`0180..0191`)
+## 4b. BeastLlama `k2=16`, Mia `v1.6.0`/`v1.6.1` Backports & `v1.0.0` 4M Turbo Wins (`0180..0196`)
 
 | Patch | Author(s) | Upstream Origin | Summary & Role |
 |---|---|---|---|
@@ -88,6 +88,11 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0189-mia-0135-prompt-window-joins-its-prefetches.patch` | **hackenschere** | Mia `0135` (PR `#314`) | Join forked L2 prefetch side streams at end of `longpf.window` (and `dropForks()` on error), fixing `CUDA_ERROR_STREAM_CAPTURE_ISOLATION (905)` on wide captures. |
 | `0190-cuda-host-mmap-populate-dontfork.patch` | **wojo** | Tier-1 Lossless | Linux `mmap(MAP_PRIVATE\|MAP_ANONYMOUS\|MAP_POPULATE)` + `madvise(MADV_DONTFORK)` + `cuMemHostRegister_v2` in `zig/src/cuda/memory.zig` (`HostBuffer`) & `download_stage.zig` to eliminate `kcompactd` compaction stalls and protect RDMA buffers from fork CoW. |
 | `0191-dsv41-dense3-k2-16-lanes.patch` | **wojo** | BeastLlama `v1.0` | Promote BeastLlama `v1.0`'s 325 8-bit (`K2=16`) multi-strip dense projections (`attn.*`, `head`, `engram.wkv`, `shared`, `comp`) from `0181`'s `.strips`/`x3seg` fallback up to full fast `.lanes` across `dense3`, `dense3_m8`, `dense3_rot`, `lin2`/`lanesc`, `pfdense_k16` FP16 `.lanes`, and `pfdense_fp8` E4M3 `.lanes` (keeping `0181` intact as fallback for `n=128` / non-`dense3` widths). |
+| `0192-dsv41-engram-wkv-tp-col.patch` | **wojo** | `v1.0.0` 4M Turbo | Column-parallel TP=2 sharding of BF16 `engram.wkv` across ranks (`-315 MiB` cluster UMA saved, halves per-rank Engram DRAM bandwidth, bit-exact). |
+| `0193-dsv41-marks-close-end-gap.patch` | **wojo** | `v1.0.0` 4M Turbo | 16-token end-gap cut in `kv/marks.zig` for near-100% (`99.91%`) prefix cache reuse on warm replays. |
+| `0194-dsv41-prefill-decode-rows.patch` | **wojo** | `v1.0.0` 4M Turbo | Wire `TF_DSV41_PREFILL_DECODE_ROWS` (default `2048`) so solo prompts run full `8064`-row `PF_8K` chunks while concurrent prefill-during-decode caps chunks to `2048` rows (sub-second stream gap + full FP8 prefill speed). |
+| `0195-dsv41-draft-attn-split-rows.patch` | **wojo** | `v1.0.0` 4M Turbo | Add `TF_DSV41_DRAFT_ATTN_SPLIT_ROWS` (default `5`, occupying 40/48 SMs on GB10) for lossless DSpark draft attention speedup. |
+| `0196-dsv41-prefill-fp8-tc-min-rows-1024.patch` | **wojo** | `v1.0.0` 4M Turbo | Unify all 4 prefill reduced-precision thresholds (`RG_TC`, `PF_DENSE_FP8`, `GM_FP8`, `mhc_split`) at `>= 1024` rows (zero extra VRAM under `PF_WS_SHARE=1`), keeping short batches in pure FP16/BF16 while running long `PF_8K` prefills at full FP8/TC throughput. |
 
 ---
 
@@ -96,4 +101,4 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 - **Four built-in presets (`PROFILE=turbo` / `quality` / `balanced` / `strict`) + `./scripts/switch.sh`:** Safe single-command preset & checkpoint switcher (`./scripts/switch.sh <turbo|quality|balanced|strict> [--derisked 0|1] [--no-restart]`) that cleans stale `EXPERT_TOPP=` / `PF_DENSE_FP8=` / `ADAPT_BYPASS=` overrides in `scripts/local.sh`.
 - **Shared family `ASSETS_DIR` & `RUNTIME_CACHE_DIR` + `aot-needs.stamp` (`scripts/generate_assets.sh`):** Shares `assets-dsv41-1214-ctx${CONTEXT}` and `cache-dsv41-1214` across `DERISKED=0` and `DERISKED=1` (keeping `PREPARED_DIR` and `SESSIONS_DIR` strictly per-checkpoint) and hashes `(IMAGE, sigs.json, CONTEXT, POOL_TOKENS, PARALLEL, DRAFTS, sorted AOT_ENV)` into `aot-needs.stamp` to skip redundant 22-minute AOT re-enumeration (`FORCE_AOT=1` bypasses).
 - **`tools/vision/vision_proxy.py` & `HOME=/cache`:** Pure-stdlib worker TCP proxy (`~9.5–12 MiB` idle RSS, reaps PyTorch after `60s` idle) and persistent `/cache` digest/NV cache for `~3.2×` faster warm restarts.
-- **Championship `scripts/config.sh` defaults:** `DERISKED=0` (stock `1214`, rev `8aa45ea4118e`), `PROFILE=turbo`, `POOL_TOKENS=4194304` (`4.0M`), `CONTEXT=1048576`, `PARALLEL=8`, `KV_SPLIT=1`, `KV_SPLIT_COMPACT=1`, `KV_MIRROR=16384`, `PF_KEEP_WS=0`, `PF_WS_FLOOR_GIB=2.5`, `PF_8K=1` (`8064`), `PF_DENSE_FP8=1`, `PREFILL_CONCURRENT=6`, `PREFILL_SHARE=0.92`, `PF_OVERLAP=0`, `ROUTER_SK=1`, `LIN2_CLUSTER=1`, `DENSE3_MINB4=1`, `ROUND_GRAPH=split,gate`, `BRANCHES=1`, `GRAPHS_MAX=48`, `CODE_ACCEPT=1`, `ATTN_SWA_DIRECT=1`, `ENGRAM_POLL=1`, `BATCH_SHORT=512`, `PREFILL_OLDEST_PCT=0`, `DRAFT_PLAIN_STREAMS=0`, `SPEC_NUCLEUS=1`, `STREAM_LAZY=1`, `VISION_ON_WORKER=1`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1`, `THINKING_RESERVE=0`, `THINKING_BUDGET_LOW=2048`, `THINKING_BUDGET_MEDIUM=4096`.
+- **`v1.0.0` `scripts/config.sh` defaults:** `POOL_TOKENS=4194304` (`4.0M`), `CONTEXT=1048576`, `PARALLEL=8`, `KV_SPLIT=1`, `KV_SPLIT_COMPACT=1`, `KV_MIRROR=16384`, `PF_KEEP_WS=0`, `PF_WS_FLOOR_GIB=2.5`, `PF_8K=1` (`8064`), `PREFILL_DECODE_ROWS=2048` (`0194`), `PF_DENSE_FP8=1` & `GM_FP8=1` & `RG_TC=1` (`>= 1024` rows via `0196`), `PREFILL_CONCURRENT=6`, `PREFILL_SHARE=0.85`, `PF_OVERLAP=0`, `MHC_PF_FP8_COMM=0`, `ROUTER_SK=0`, `CUDA_FUSE_DEC=0`, `X3LD_EPI=0`, `LIN2_CLUSTER=1`, `DENSE3_MINB4=1`, `ROUND_GRAPH=split,gate`, `BRANCHES=1`, `GRAPHS_MAX=48`, `DRAFT_ATTN_SPLIT_ROWS=5` (`0195`), `DRAFT_TEMP_SCALE=0.7`, `CODE_ACCEPT=1`, `ATTN_SWA_DIRECT=1`, `ENGRAM_POLL=1`, `BATCH_SHORT=512`, `PREFILL_OLDEST_PCT=0`, `DRAFT_PLAIN_STREAMS=0`, `SPEC_NUCLEUS=1`, `STREAM_LAZY=1`, `SESSION_SKIP_COVERED=1`, `SESSION_DELTA=1`, `VISION_ON_WORKER=1`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1`, `THINKING_RESERVE=0`, `THINKING_BUDGET_LOW=2048`, `THINKING_BUDGET_MEDIUM=4096`.

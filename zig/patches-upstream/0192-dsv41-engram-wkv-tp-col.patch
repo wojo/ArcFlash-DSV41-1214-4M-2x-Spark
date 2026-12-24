@@ -1,0 +1,191 @@
+From 4de8b293a83d75a155e1cf23164cf35ec3ee9194 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Wed, 23 Dec 2026 12:23:34 -0500
+Subject: [PATCH] dsv41: column-parallel TP sharding for EXL3 engram.wkv
+ (bit-exact)
+
+Column-split L1/L14 engram.wkv ([6144, 25600]) across TP ranks whenever
+N = (engram_max_ngram + 1) * D divides cleanly into 128-column EXL3 blocks
+(world 2/4/8 -> 12800/6400/3200 cols per rank), preserving whole weights for
+world=1, release_fp8, float-linear plain checkpoints, and tiny test configs:
+- names.zig: add engramWkvSplit(), set engram.wkv split to engramWkvSplit(),
+  keep plainOf() admitting engram_wkv for BF16 float-linear packs
+- block_moe.zig & block_prefill_moe.zig: emit N/world partial projection into
+  offset 0 of L.engram.kv + glue.engram_gather (dedicated glue name so
+  MHC_DEFER_AT=exchange / COEF_LATE never confuse it with attn/MoE exchanges)
+- forward_glue.zig: handle engram_gather above f.slot.pending.? via
+  f.comm.allGather + k.gatherCols (CUDA-graph-safe, covers single-stream
+  decode, batch_graph.zig, and full/replay prefill via RoCE fast/bulk/NCCL)
+- block_test.zig & names.zig: unit tests for world=1/2/3/4/8 and plain
+---
+ zig/src/families/deepseek_v41/block_moe.zig   |  8 +++-
+ .../deepseek_v41/block_prefill_moe.zig        |  8 +++-
+ zig/src/families/deepseek_v41/block_test.zig  | 44 +++++++++++++++++++
+ .../families/deepseek_v41/forward_glue.zig    |  9 ++++
+ zig/src/families/deepseek_v41/names.zig       | 19 ++++++--
+ 5 files changed, 83 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 8fedc0f39..aa02dd9cc 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -359,7 +359,13 @@ pub fn engram(e: *E, L: u32) !void {
+     const rows = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
+     if (e.w.plain(wkv))
+         try e.plain(.{ .w = wkv, .x = rows, .y = kv, .k = @intCast(K), .n = @intCast(N) })
+-    else
++    else if (e.o.format != .release_fp8 and @import("names.zig").engramWkvSplit(e.cfg, e.o.world) == .col) {
++        const n_part = @divExact(N, @as(i64, e.o.world));
++        const kv_part = try e.view(.{ .buf = "L.engram.kv" }, .bf16, &.{ n, n_part }, &.{ n_part, 1 }, 0);
++        try e.upstream(wkv, rows, K, n_part, kv_part);
++        const recv = try e.buf("L.engram.recv", .{}, .bf16, &.{ e.o.world, n, n_part });
++        try e.glue("engram_gather", &.{ kv_part, recv, kv });
++    } else
+         try e.upstream(wkv, rows, K, N, kv);
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     const x = try e.streams();
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 932d6ae4d..48313f95b 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -293,7 +293,13 @@ pub fn engram(s: *Seg, L: u32) !void {
+     const ew = try e.fmt("L{d}.engram.wkv", .{L});
+     if (e.w.plain(ew))
+         try e.plain(.{ .w = ew, .x = rws, .y = kv, .k = @intCast(K), .n = @intCast(N) })
+-    else
++    else if (e.o.format != .release_fp8 and @import("names.zig").engramWkvSplit(e.cfg, e.o.world) == .col) {
++        const n_part = @divExact(N, @as(i64, e.o.world));
++        const kv_part = try e.view(.{ .buf = "L.engram.kv" }, .bf16, &.{ n, n_part }, &.{ n_part, 1 }, 0);
++        try s.proj(ew, if (e.o.r1 and E.dense3EligibleWith(K, n_part, try e.w.k2(ew), e.sms(), e.o.dense_plan)) .lanes else .strips, rws, K, n_part, kv_part);
++        const recv = try e.buf("L.engram.recv", .{}, .bf16, &.{ e.o.world, n, n_part });
++        try e.glue("engram_gather", &.{ kv_part, recv, kv });
++    } else
+         try s.proj(ew, if (e.o.r1 and E.dense3EligibleWith(K, N, try e.w.k2(ew), e.sms(), e.o.dense_plan)) .lanes else .strips, rws, K, N, kv);
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index eebd4e288..9e8aec669 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -597,3 +597,47 @@ test "TF_DSV41_GM_FP8: off emits fp16 x3gm unchanged; on with gm_v2 emits fp8 ro
+     try t.expectEqual(v1_off.len, v1_on.len);
+     for (v1_off, v1_on) |x, y| try t.expectEqualStrings(x.name, y.name);
+ }
++
++test "engram.wkv TP=2 col split: decode and prefill emit N/world + glue.engram_gather, world=1 and plain stay whole" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    const c: Config = .{};
++    const pf = @import("block_prefill.zig");
++    const layers = [_]u32{1};
++    const N: i64 = (@as(i64, c.engram_max_ngram) + 1) * c.hidden;
++
++    const dec2 = try block.emit(a, &c, &w, .{ .r1 = true, .world = 2 }, &layers, 4, 0, false);
++    var dec_g: usize = 0;
++    for (dec2) |call| if (std.mem.eql(u8, call.name, "glue.engram_gather")) {
++        dec_g += 1;
++        try t.expectEqualSlices(i64, &.{ 4, @divExact(N, 2) }, call.args[0].arg.t.shape);
++        try t.expectEqualSlices(i64, &.{ 2, 4, @divExact(N, 2) }, call.args[1].arg.t.shape);
++        try t.expectEqualSlices(i64, &.{ 4, N }, call.args[2].arg.t.shape);
++    };
++    try t.expectEqual(@as(usize, 1), dec_g);
++
++    const pf2 = try pf.emitPrefill(a, &c, &w, .{ .r1 = true, .world = 2 }, &layers, 64, 0, false);
++    var pf_g: usize = 0;
++    for (pf2) |call| if (std.mem.eql(u8, call.name, "glue.engram_gather")) {
++        pf_g += 1;
++        try t.expectEqualSlices(i64, &.{ 64, @divExact(N, 2) }, call.args[0].arg.t.shape);
++        try t.expectEqualSlices(i64, &.{ 2, 64, @divExact(N, 2) }, call.args[1].arg.t.shape);
++        try t.expectEqualSlices(i64, &.{ 64, N }, call.args[2].arg.t.shape);
++    };
++    try t.expectEqual(@as(usize, 1), pf_g);
++
++    // world=1 stays whole (no engram_gather)
++    const dec1 = try block.emit(a, &c, &w, .{ .r1 = true, .world = 1 }, &layers, 4, 0, false);
++    for (dec1) |call| try t.expect(!std.mem.eql(u8, call.name, "glue.engram_gather"));
++    const pf1 = try pf.emitPrefill(a, &c, &w, .{ .r1 = true, .world = 1 }, &layers, 64, 0, false);
++    for (pf1) |call| try t.expect(!std.mem.eql(u8, call.name, "glue.engram_gather"));
++
++    // float-linear (plain) engram.wkv stays whole even at world=2
++    try w.dense.put(a, "L1.engram.wkv", 0);
++    const dec_p = try block.emit(a, &c, &w, .{ .r1 = true, .world = 2 }, &layers, 4, 0, false);
++    for (dec_p) |call| try t.expect(!std.mem.eql(u8, call.name, "glue.engram_gather"));
++    const pf_p = try pf.emitPrefill(a, &c, &w, .{ .r1 = true, .world = 2 }, &layers, 64, 0, false);
++    for (pf_p) |call| try t.expect(!std.mem.eql(u8, call.name, "glue.engram_gather"));
++}
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index af195b1d1..a05e2156a 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -67,6 +67,15 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     const s = r.stream.handle;
+     const k = r.kernels.others(r.stream);
+     if (try selectionGlue(k, r, c, step)) return;
++    if (std.mem.eql(u8, step, "engram_gather")) {
++        const send = c.args[0].arg.t;
++        const recv = c.args[1].arg.t;
++        const out = c.args[2].arg.t;
++        const n_rows: usize = @intCast(send.shape[0]);
++        const cols: usize = @intCast(send.shape[1]);
++        try f.comm.allGather(try r.tensorAddr(send), try r.tensorAddr(recv), n_rows * cols, .bf16, s);
++        return k.gatherCols(try r.tensorAddr(recv), f.comm.world(), n_rows, cols, try r.tensorAddr(out));
++    }
+     const p = f.slot.pending.?;
+     const D: usize = f.cfg.hidden;
+     const W: usize = f.comm.world();
+diff --git a/zig/src/families/deepseek_v41/names.zig b/zig/src/families/deepseek_v41/names.zig
+index ed0fadd2d..001d3a9aa 100644
+--- a/zig/src/families/deepseek_v41/names.zig
++++ b/zig/src/families/deepseek_v41/names.zig
+@@ -40,6 +40,12 @@ pub const GroupSpec = struct {
+ 
+ pub const Groups = List(GroupSpec, 32);
+ 
++/// Column-split engram.wkv across TP ranks whenever its output width splits on 128-column EXL3 blocks.
++pub fn engramWkvSplit(c: *const Config, world: u32) Split {
++    const n = (c.engram_max_ngram + 1) * c.hidden;
++    return if (world > 1 and n % (world * 128) == 0) .col else .whole;
++}
++
+ /// The block's EXL3 groups this rank loads, in the loader's order (wo_a: only this rank's groups).
+ pub fn blockGroups(c: *const Config, layer: u32, rank: u32, world: u32, has_shared: bool) !Groups {
+     var g: Groups = .{};
+@@ -63,7 +69,7 @@ pub fn blockGroups(c: *const Config, layer: u32, rank: u32, world: u32, has_shar
+         try g.push(.{ .proj = .shared_w2, .suffix = "ffn.shared_experts.w2", .split = .row, .k = c.expert_width, .n = c.hidden });
+         try g.push(.{ .proj = .shared_w3, .suffix = "ffn.shared_experts.w3", .split = .col, .k = c.hidden, .n = c.expert_width });
+     }
+-    if (c.isEngram(layer)) try g.push(.{ .proj = .engram_wkv, .suffix = "engram.wkv", .split = .whole, .k = c.hashCols() * c.engram_head_dim, .n = (c.engram_max_ngram + 1) * c.hidden });
++    if (c.isEngram(layer)) try g.push(.{ .proj = .engram_wkv, .suffix = "engram.wkv", .split = engramWkvSplit(c, world), .k = c.hashCols() * c.engram_head_dim, .n = (c.engram_max_ngram + 1) * c.hidden });
+     return g;
+ }
+ 
+@@ -74,7 +80,7 @@ pub fn groupName(spec: GroupSpec, block: []const u8, buf: []u8) ![]const u8 {
+ 
+ /// TF_DSV41_FLOAT_LINEAR: the float matrix a pack may keep for a whole projection in place of its EXL3 group.
+ pub fn plainOf(spec: GroupSpec) ?NativeSpec {
+-    if (spec.split != .whole) return null;
++    if (spec.split != .whole and spec.proj != .engram_wkv) return null;
+     const suffix = switch (spec.proj) {
+         .wq_a => "attn.wq_a.weight",
+         .comp_wkv => "attn.compressor.wkv.weight",
+@@ -290,7 +296,14 @@ test "the release's block 2: a ratio-2 KV and index source with its compressor g
+     try testing.expectEqual(@as(usize, 3 + 4 + 1 + 1), (try blockGroups(&c, 24, 0, 2, false)).len);
+     try testing.expectEqual(@as(usize, 3 + 4 + 1), (try blockGroups(&c, 30, 0, 2, false)).len);
+     try testing.expectEqual(@as(usize, 3 + 4 + 1 + 3), (try blockGroups(&c, 41, 0, 2, true)).len);
+-    try testing.expect((try blockGroups(&c, 14, 0, 2, true)).items()[15].proj == .engram_wkv);
++    const g14 = (try blockGroups(&c, 14, 0, 2, true)).items()[15];
++    try testing.expect(g14.proj == .engram_wkv and g14.split == .col);
++    try testing.expectEqual(Split.whole, engramWkvSplit(&c, 1));
++    try testing.expectEqual(Split.col, engramWkvSplit(&c, 2));
++    try testing.expectEqual(Split.whole, engramWkvSplit(&c, 3));
++    try testing.expectEqual(Split.col, engramWkvSplit(&c, 4));
++    try testing.expectEqual(Split.col, engramWkvSplit(&c, 8));
++    try testing.expect(plainOf(g14) != null);
+     try testing.expectEqualStrings("layers.3.ffn.experts.17.w2", try expertName("layers.3", 17, .w2, &buf));
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

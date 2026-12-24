@@ -173,7 +173,7 @@ KV_SPLIT_HISTORY="${KV_SPLIT_HISTORY:-1}"
 KV_MIRROR="${KV_MIRROR:-16384}"
 KV_SPLIT_UNION_MIB="${KV_SPLIT_UNION_MIB:-256}"
 # 4M Turbo defaults (override any knob to 0 in scripts/local.sh).
-# To A/B smaller prefill chunks for low decode-gap workloads (e.g. ReceiptBench staggered C4),
+# To A/B smaller prefill chunks for low decode-gap staggered multi-agent workloads,
 # set PREFILL_CHUNK=2048 (and e.g. PREFILL_SHARE=0.75) in scripts/local.sh; when PF_8K is unset
 # and PREFILL_CHUNK/PREFILL_ROWS <= 2048 is requested, PF_8K auto-defaults to 0 so serve_knobs
 # and kv/sched stay in sync.
@@ -203,7 +203,7 @@ ATTN_PF_CUDA="${ATTN_PF_CUDA:-1}"
 STREAM_RB="${STREAM_RB:-4}"
 MHC_PF_FUSED="${MHC_PF_FUSED:-1}"
 MHC_PF_SPLIT="${MHC_PF_SPLIT:-1}"
-MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-1}"
+MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-0}"
 DENSE3_MINB4="${DENSE3_MINB4:-1}"
 CODE_ACCEPT="${CODE_ACCEPT:-${TF_DSV41_CODE_ACCEPT:-1}}"
 ATTN_SWA_DIRECT="${ATTN_SWA_DIRECT:-${TF_DSV41_ATTN_SWA_DIRECT:-1}}"
@@ -211,9 +211,9 @@ ENGRAM_POLL="${ENGRAM_POLL:-${TF_DSV41_ENGRAM_POLL:-1}}"
 ENGRAM_DEDUP="${ENGRAM_DEDUP:-1}"
 TOKEN_CACHE="${TOKEN_CACHE:-1}"
 BATCH_SHORT="${BATCH_SHORT:-${TF_DSV41_BATCH_SHORT:-512}}"
-PREFILL_SHARE="${PREFILL_SHARE:-0.92}"
+PREFILL_SHARE="${PREFILL_SHARE:-0.85}"
 PREFILL_CONCURRENT="${PREFILL_CONCURRENT:-${TF_DSV41_PREFILL_CONCURRENT:-6}}"
-ROUTER_SK="${ROUTER_SK:-1}"
+ROUTER_SK="${ROUTER_SK:-0}"
 BRANCHES="${BRANCHES:-1}"
 ROCE_BULK="${ROCE_BULK:-1}"
 ROCE_CPU="${ROCE_CPU:-auto}"
@@ -231,16 +231,18 @@ SESSION_MARKS="${SESSION_MARKS:-1}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
-# Optional NVMe session write-amp reducers (unset: engine default 0; set to 1 to skip covered turns / write deltas)
-SESSION_SKIP_COVERED="${SESSION_SKIP_COVERED:-${TF_DSV41_SESSION_SKIP_COVERED:-}}"
-SESSION_DELTA="${SESSION_DELTA:-${TF_DSV41_SESSION_DELTA:-}}"
-# Bit-exact native sm_121 CUDA Engram _fuse_dec epilogue (Mia 0132 / 0187; default 1)
-CUDA_FUSE_DEC="${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-1}}"
+# NVMe session write-amp reducers (default 1: skip covered turns & write deltas)
+SESSION_SKIP_COVERED="${SESSION_SKIP_COVERED:-${TF_DSV41_SESSION_SKIP_COVERED:-1}}"
+SESSION_DELTA="${SESSION_DELTA:-${TF_DSV41_SESSION_DELTA:-1}}"
+# Native sm_121 CUDA Engram _fuse_dec epilogue (Mia 0132 / 0187; default 0 for batch-invariant C8-vs-C1 parity)
+CUDA_FUSE_DEC="${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-0}}"
 # Opt-in decode mHC proj_coef/AllReduce overlap (Wave 14.2 0066: e.g. 13/14 = backbone-only wob/exchange overlap; unset = off)
+MHC_DEFER_AT="${MHC_DEFER_AT:-${TF_DSV41_MHC_DEFER_AT:-exchange}}"
 MHC_PROJ_DEFER="${MHC_PROJ_DEFER:-${TF_DSV41_MHC_PROJ_DEFER:-}}"
 MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-}}"
+BRANCHES_PRIO="${BRANCHES_PRIO:-${TF_DSV41_BRANCHES_PRIO:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
-PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
+PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-2048}}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off, default)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT-${TF_DSV41_PREFILL_OLDEST_PCT-0}}"
 SSE_PACE="${SSE_PACE:-1}"
@@ -290,7 +292,7 @@ ROUTER_GROUP_ROT="${ROUTER_GROUP_ROT:-1}"
 X3LD_EPI="${X3LD_EPI:-0}"
 ATTN_SPLIT_ROWS="${ATTN_SPLIT_ROWS:-}"
 ATTN_SPLIT_SWA_ROWS="${ATTN_SPLIT_SWA_ROWS:-}"
-DRAFT_ATTN_SPLIT_ROWS="${DRAFT_ATTN_SPLIT_ROWS:-}"
+DRAFT_ATTN_SPLIT_ROWS="${DRAFT_ATTN_SPLIT_ROWS:-5}"
 MHC_PFDEC="${MHC_PFDEC:-17}"
 COEF_LATE="${COEF_LATE:-0}"
 LIN2="${LIN2:-1}"
@@ -322,7 +324,7 @@ PF_KEEP_WS="${PF_KEEP_WS:-0}"
 if [[ -z "${ADAPT_BYPASS+x}" ]]; then
   if [[ -z "$EXPERT_TOPP" ]]; then ADAPT_BYPASS=4; else ADAPT_BYPASS=0; fi
 fi
-DRAFT_TEMP_SCALE="${DRAFT_TEMP_SCALE:-}"
+DRAFT_TEMP_SCALE="${DRAFT_TEMP_SCALE:-0.7}"
 DRAFT_TEMP_ADAPT="${DRAFT_TEMP_ADAPT:-1}"
 HYBRID_SPARK="${HYBRID_SPARK:-1}"
 MARKOV_FP8="${MARKOV_FP8:-1}"
@@ -593,7 +595,7 @@ dsv41_engine_env() {
     "TF_DSV41_PF_TBO=${PF_TBO:-0}"
     "TF_DSV41_BRANCHES=${BRANCHES:-1}"
     "TF_DSV41_X3LD_EPI=${X3LD_EPI:-0}"
-    "TF_DSV41_ROUTER_SK=${ROUTER_SK:-1}"
+    "TF_DSV41_ROUTER_SK=${ROUTER_SK:-0}"
     "TF_DSV41_X3LD_GU_SK=${X3LD_GU_SK:-0}"
     "TF_DSV41_INDEX_BUDGET_MIB=${INDEX_BUDGET_MIB:-64}"
     "TF_DSV41_INDEX_BOUND=${INDEX_BOUND:-1}"
@@ -608,7 +610,7 @@ dsv41_engine_env() {
     "TF_DSV41_KV_SKIP_CLEAN_SYNC=${KV_SKIP_CLEAN_SYNC:-1}"
     "TF_DSV41_ROUTER_GROUP_ROT=${ROUTER_GROUP_ROT:-1}"
     "TF_DSV41_MHC_DEFER=1"
-    "TF_DSV41_MHC_DEFER_AT=exchange"
+    "TF_DSV41_MHC_DEFER_AT=${MHC_DEFER_AT:-exchange}"
     "TF_DSV41_MHC_PFDEC=${MHC_PFDEC:-17}"
     "TF_DSV41_LIN2=${LIN2:-1}"
     "TF_DSV41_LIN2_CLUSTER=${LIN2_CLUSTER:-1}"
@@ -673,6 +675,7 @@ dsv41_engine_env() {
   [[ "${PF_4K:-0}" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ -z "${PREFILL_CHUNK:-}" ]] || _out+=("TF_DSV41_PREFILL_CHUNK=$PREFILL_CHUNK")
   [[ -z "${PREFILL_ROWS:-}" ]] || _out+=("TF_DSV41_PREFILL_ROWS=$PREFILL_ROWS")
+  [[ -z "${PREFILL_DECODE_ROWS:-}" ]] || _out+=("TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS")
   [[ -z "${RG_TC:-}" ]] || _out+=("TF_DSV41_RG_TC=$RG_TC")
   [[ -z "${GM_FP8:-}" ]] || _out+=("TF_DSV41_GM_FP8=$GM_FP8")
   [[ -z "${GM_FP8_V2:-}" ]] || _out+=("TF_DSV41_GM_FP8_V2=$GM_FP8_V2")
@@ -682,6 +685,14 @@ dsv41_engine_env() {
   [[ -z "${MHC_PF_FP8_COMM:-}" ]] || _out+=("TF_DSV41_MHC_PF_FP8_COMM=$MHC_PF_FP8_COMM")
   [[ -z "${PF_DENSE_FP8:-}" ]] || _out+=("TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8")
   # 4M Turbo decode & scheduler tuning knobs
+  [[ -z "${ATTN_SPLIT_P2:-}" ]] || _out+=("TF_DSV41_ATTN_SPLIT_P2=$ATTN_SPLIT_P2")
+  [[ -z "${ATTN_SPLIT_ROWS:-}" ]] || _out+=("TF_DSV41_ATTN_SPLIT_ROWS=$ATTN_SPLIT_ROWS")
+  [[ -z "${ATTN_SPLIT_SWA_ROWS:-}" ]] || _out+=("TF_DSV41_ATTN_SPLIT_SWA_ROWS=$ATTN_SPLIT_SWA_ROWS")
+  [[ -z "${DRAFT_ATTN_SPLIT_ROWS:-}" ]] || _out+=("TF_DSV41_DRAFT_ATTN_SPLIT_ROWS=$DRAFT_ATTN_SPLIT_ROWS")
+  [[ -z "${DRAFT_TEMP_SCALE:-}" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE=$DRAFT_TEMP_SCALE")
+  [[ -z "${DEPTH_HOST_MS:-}" ]] || _out+=("TF_DSV41_DEPTH_HOST_MS=$DEPTH_HOST_MS")
+  [[ -z "${DEPTH_FAIR:-}" ]] || _out+=("TF_DSV41_DEPTH_FAIR=$DEPTH_FAIR")
+  [[ -z "${BRANCHES_PRIO:-}" ]] || _out+=("TF_DSV41_BRANCHES_PRIO=$BRANCHES_PRIO")
   [[ -z "${CODE_ACCEPT:-}" ]] || _out+=("TF_DSV41_CODE_ACCEPT=$CODE_ACCEPT")
   [[ -z "${ATTN_SWA_DIRECT:-}" ]] || _out+=("TF_DSV41_ATTN_SWA_DIRECT=$ATTN_SWA_DIRECT")
   [[ -z "${ENGRAM_POLL:-}" ]] || _out+=("TF_DSV41_ENGRAM_POLL=$ENGRAM_POLL")

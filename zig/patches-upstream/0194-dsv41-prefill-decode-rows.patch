@@ -1,0 +1,127 @@
+From 6f54aec21bebf9a3b77ad785eae914302a6ec213 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Wed, 23 Dec 2026 12:29:09 -0500
+Subject: [PATCH] dsv41: add TF_DSV41_PREFILL_DECODE_ROWS cap during active
+ decoding
+
+Add decode_rows (TF_DSV41_PREFILL_DECODE_ROWS, 0 or multiple of 16 in
+16..8064, default 0 disabled) to kv/sched.zig so solo cold prefills
+keep full 8,064-row PF_8K throughput while prefill pieces arriving
+alongside active decoding slots are capped (e.g. 640-768 rows) for low
+staggered decode gap without k4 workspace overhead.
+---
+ .../deepseek_v41/env_validate_test.zig        |  4 ++-
+ zig/src/families/deepseek_v41/kv/sched.zig    | 27 +++++++++++++++++++
+ zig/src/families/deepseek_v41/sched_host.zig  |  2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 4 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 71ec39e4d..a599408e8 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 123, 63, 35, 56 }, counts);
++    try t.expectEqual([4]usize{ 123, 64, 35, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -183,6 +183,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+         for ([_][]const u8{ "0", "2", " 8 ", "128" }) |raw| try check(name, raw, true);
+         for ([_][]const u8{ "129", "-1", "auto" }) |raw| try check(name, raw, false);
+     }
++    for ([_][]const u8{ "0", " 640 ", "2048", "8064" }) |raw| try check("TF_DSV41_PREFILL_DECODE_ROWS", raw, true);
++    for ([_][]const u8{ "8", "500", "8080", "-1", "auto" }) |raw| try check("TF_DSV41_PREFILL_DECODE_ROWS", raw, false);
+ }
+ 
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 7bf9447fa..3b3b92091 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -169,6 +169,7 @@ pub const Floor = struct {
+ 
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
++    decode_rows: u64 = 0, // TF_DSV41_PREFILL_DECODE_ROWS: cap piece rows while any slot is decoding (0: disabled)
+     oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+@@ -183,6 +184,10 @@ pub const Settings = struct {
+     pub fn fromEnv() !Settings {
+         var s: Settings = .{};
+         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
++        if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| {
++            if (v > 0 and (v < grid or v % grid != 0)) return error.BadSettings;
++            s.decode_rows = v;
++        }
+         if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
+             if (pct > 100) return error.BadSettings;
+             s.oldest_pct = pct;
+@@ -493,6 +498,7 @@ pub const Planner = struct {
+         defer waiting.deinit(p.gpa);
+         for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
+         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
++        if (decoding and p.s.decode_rows > 0) budget = @min(budget, p.s.decode_rows);
+         std.mem.sort(*Seq, waiting.items, {}, struct {
+             fn less(_: void, a: *Seq, b: *Seq) bool {
+                 const la = a.n - 1 - a.done;
+@@ -641,6 +647,27 @@ test "a prompt that leaves mid-prefill is kept at its last grid point, if that i
+     try std.testing.expectEqual(@as(?u64, null), p.leaving(99));
+ }
+ 
++test "TF_DSV41_PREFILL_DECODE_ROWS: solo prefill uses full rows, active decoding caps piece budget" {
++    var p = Planner.init(std.testing.allocator, .{ .rows = 8064, .decode_rows = 640 });
++    defer p.deinit();
++    var out: std.ArrayList(Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++
++    // Solo prefill (no active decoders): uses full 8,064 rows.
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 20000, .submitted = 0, .done = 0, .save_at = null });
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(usize, 1), out.items.len);
++    try std.testing.expectEqual(Piece{ .key = 1, .start = 0, .end = 8064, .save = false }, out.items[0]);
++
++    // With an active decoding slot: caps piece budget to decode_rows (640).
++    try p.seqs.append(p.gpa, .{ .key = 2, .n = 1000, .submitted = 1, .done = 999, .decoding = true, .save_at = null });
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(usize, 1), out.items.len);
++    try std.testing.expectEqual(Piece{ .key = 1, .start = 8064, .end = 8064 + 640, .save = false }, out.items[0]);
++}
++
+ test {
+     _ = @import("sched_test.zig");
+     _ = @import("sched_crash_test.zig");
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 5064f69f3..1f05bf7d4 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -63,7 +63,7 @@ pub const SchedHost = struct {
+ 
+     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
+         const s = h.p.s;
+-        return std.fmt.bufPrint(buf, "prompts in pieces of {d} rows between decode rounds (short {d}, share {d}, long > {d} tokens {d} at a time{s})", .{ s.rows, s.short, s.share, s.long_prompt, s.concurrent, if (s.floor != null) ", memory floor and adaptive rows" else "" }) catch "prompts in pieces";
++        return std.fmt.bufPrint(buf, "prompts in pieces of {d} rows between decode rounds (decode_rows {d}, short {d}, share {d}, long > {d} tokens {d} at a time{s})", .{ s.rows, s.decode_rows, s.short, s.share, s.long_prompt, s.concurrent, if (s.floor != null) ", memory floor and adaptive rows" else "" }) catch "prompts in pieces";
+     }
+ 
+     fn self(ctx: *anyopaque) *SchedHost {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8ad3809bc..c3a024823 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -106,6 +106,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },
+     .{ .name = "TF_DSV41_KV_MIRROR", .scope = .dsv41, .kind = .u64, .trim = " \t", .max = 1 << 40, .forms = "positions each slot mirrors (0: off)" },
+     .{ .name = "TF_DSV41_PREFILL_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count" },
++    .{ .name = "TF_DSV41_PREFILL_DECODE_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 16, .max = 8064, .step = 16, .zero_ok = true, .forms = "a whole row count 0 or 16..8064, a multiple of 16 (0: disabled)" },
+     .{ .name = "TF_DSV41_PREFILL_OLDEST_PCT", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 100, .forms = "a whole percentage from 0 to 100" },
+     .{ .name = "TF_DSV41_INDEX_BUDGET_MIB", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .max = 4096, .forms = "a whole MiB count from 1 to 4096" },
+     .{ .name = "TF_DSV41_BATCH_SHORT", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit token count" },
+-- 
+2.54.0 (Apple Git-157)
+

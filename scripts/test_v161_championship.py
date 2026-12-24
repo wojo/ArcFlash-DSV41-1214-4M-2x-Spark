@@ -16,8 +16,10 @@ def _run_bash(script: str, env_extra: dict[str, str] | None = None) -> subproces
     for k in list(env):
         if k.startswith(("PROFILE", "EXPERT_TOPP", "PF_DENSE_FP8", "GM_FP8", "ADAPT_BYPASS",
                          "CUDA_FUSE_DEC", "PREPARED_", "SESSION_", "VISION_", "UNENCRYPTED_",
-                         "FABRIC_SYNC_", "MHC_PROJ_", "TOOL_GRAMMAR", "TEMPERATURE", "TOP_", "MIN_P",
-                         "TF_DSV41_", "POOL_TOKENS", "KV_SPLIT", "KV_MIRROR", "PREFILL_")):
+                         "FABRIC_SYNC_", "MHC_PROJ_", "MHC_DEFER_", "TOOL_GRAMMAR", "TEMPERATURE",
+                         "TOP_", "MIN_P", "TF_DSV41_", "POOL_TOKENS", "KV_SPLIT", "KV_MIRROR",
+                         "PREFILL_", "ATTN_SPLIT_", "DRAFT_", "DEPTH_", "BRANCHES_",
+                         "X3LD_EPI", "DENSE3_MINB4", "ROUTER_SK", "TAIL_JOIN", "CALIB")):
             env.pop(k, None)
     if env_extra:
         env.update(env_extra)
@@ -59,12 +61,17 @@ class ChampionshipProfilesTest(unittest.TestCase):
                 self.assertEqual(env["TF_DSV41_PF_DENSE_FP8"], want["pf_dense"])
                 self.assertEqual(env["TF_DSV41_GM_FP8"], want["gm_fp8"])
                 self.assertEqual(env["TF_DSV41_GM_FP8_V2"], want["gm_v2"])
-                self.assertEqual(env["TF_DSV41_CUDA_FUSE_DEC"], "1")
+                self.assertEqual(env["TF_DSV41_CUDA_FUSE_DEC"], "0")
+                self.assertEqual(env["TF_DSV41_ROUTER_SK"], "0")
+                self.assertEqual(env["TF_DSV41_MHC_PF_FP8_COMM"], "0")
                 self.assertEqual(env["TF_DSV41_POOL_TOKENS"], "4194304")
                 self.assertEqual(env["TF_DSV41_KV_SPLIT"], "1")
                 self.assertEqual(env["TF_DSV41_KV_MIRROR"], "16384")
-                self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.92")
+                self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.85")
+                self.assertEqual(env["TF_DSV41_PREFILL_DECODE_ROWS"], "2048")
                 self.assertEqual(env["TF_DSV41_PREFILL_CONCURRENT"], "6")
+                self.assertEqual(env["TF_DSV41_DRAFT_ATTN_SPLIT_ROWS"], "5")
+                self.assertEqual(env["TF_DSV41_DRAFT_TEMP_SCALE"], "0.7")
                 self.assertEqual(env["TF_DSV41_PF_8K"], "1")
                 self.assertEqual(env["TF_DSV41_RG_TC"], "1")
                 self.assertNotIn("TF_DSV41_ENGRAM_WKV_FP8", env)
@@ -152,6 +159,42 @@ class ChampionshipProfilesTest(unittest.TestCase):
         bad = _run_bash("source ./scripts/config.sh; check_prefill_rows", {"PF_8K": "1", "PREFILL_CHUNK": "2048"})
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("PF_8K=1 requires PREFILL_CHUNK", bad.stderr)
+
+    def test_extra_forwarded_engine_knobs(self):
+        env = _engine_env({
+            "DRAFT_TEMP_SCALE": "0.7",
+            "ATTN_SPLIT_P2": "0",
+            "ATTN_SPLIT_ROWS": "4",
+            "ATTN_SPLIT_SWA_ROWS": "2",
+            "DRAFT_ATTN_SPLIT_ROWS": "5",
+            "DEPTH_HOST_MS": "1.2",
+            "DEPTH_FAIR": "0.25",
+            "BRANCHES_PRIO": "side",
+            "PREFILL_DECODE_ROWS": "640",
+            "MHC_DEFER_AT": "0",
+            "MHC_PROJ_DEFER": "14",
+            "X3LD_EPI": "1",
+            "DENSE3_MINB4": "0",
+            "ROUTER_SK": "0",
+            "TAIL_JOIN": "0",
+            "CALIB": "none",
+        })
+        self.assertEqual(env["TF_DSV41_DRAFT_TEMP_SCALE"], "0.7")
+        self.assertEqual(env["TF_DSV41_ATTN_SPLIT_P2"], "0")
+        self.assertEqual(env["TF_DSV41_ATTN_SPLIT_ROWS"], "4")
+        self.assertEqual(env["TF_DSV41_ATTN_SPLIT_SWA_ROWS"], "2")
+        self.assertEqual(env["TF_DSV41_DRAFT_ATTN_SPLIT_ROWS"], "5")
+        self.assertEqual(env["TF_DSV41_DEPTH_HOST_MS"], "1.2")
+        self.assertEqual(env["TF_DSV41_DEPTH_FAIR"], "0.25")
+        self.assertEqual(env["TF_DSV41_BRANCHES_PRIO"], "side")
+        self.assertEqual(env["TF_DSV41_PREFILL_DECODE_ROWS"], "640")
+        self.assertEqual(env["TF_DSV41_MHC_DEFER_AT"], "0")
+        self.assertEqual(env["TF_DSV41_MHC_PROJ_DEFER"], "14")
+        self.assertEqual(env["TF_DSV41_X3LD_EPI"], "1")
+        self.assertNotIn("TF_DSV41_DENSE3_MINB4", env)
+        self.assertEqual(env["TF_DSV41_ROUTER_SK"], "0")
+        self.assertEqual(env["TF_DSV41_TAIL_JOIN"], "0")
+        self.assertEqual(env["TF_DSV41_CALIB"], "none")
 
     def test_vision_on_worker_auto_and_sampling_flags_validation(self):
         # Invalid sampling flags must be refused cleanly by start.sh preflight.

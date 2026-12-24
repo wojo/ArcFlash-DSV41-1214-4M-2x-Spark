@@ -124,6 +124,7 @@ fabric_sync_dir() {
   rtmp=$(worker 1 "d=\$(mktemp -d /tmp/dsv41-rsyncd.XXXXXX)
 cat > \"\$d/rsyncd.conf\" <<EOF
 pid file = \$d/rsyncd.pid
+lock file = \$d/rsyncd.lock
 use chroot = no
 max connections = 4
 [sync]

@@ -1,38 +1,33 @@
 From b91b301491d0a0e252ce4041253d0fdd3292c7e7 Mon Sep 17 00:00:00 2001
 From: Robert Wojciechowski <robert@wojo.net>
 Date: Wed, 23 Dec 2026 09:32:17 -0500
-Subject: [PATCH] dsv41: add K2=16 (8-bit) dense3/lin2/pfdense/pfdense_fp8
- lanes support
+Subject: [PATCH] dsv41: add K2=16 (8-bit) dense3/lin2/pfdense lanes support
 
 Promote BeastLlama v1.0's 8-bit (K2=16) multi-strip dense projections
 (attn.*, head, engram.wkv, shared, comp) from 0181's .strips/x3seg
-fallback to full fast .lanes kernels:
+fallback to full fast .lanes kernels while keeping K2=16 prefill in
+exact FP16 (leaving E4M3 FP8 pfdense strictly to K2=10/12 so 8-bit
+weights never lose mantissa precision or drift between C1 and C8):
 - dense3.cu: instantiate lanes_linear_kernel, lanes_unpack_kernel,
   lanes_rot_kernel, lanes_linear_m8_kernel at K2=16 (G=1, GW=16)
 - lin2.cu: instantiate lanes2_kernel and lanesc_kernel at K2=16
 - pfdense.cuh / pfdense_k16.cu: support LANES=true at K2=16 (G=1
   direct uint4 load without 64-bit shift UB) + pfd_dequant_kernel<16,true>
-- pfdense_fp8.cuh / pfdense_fp8_dec.cuh / pfdense_k16.cu: support
-  K2=16 strips and lanes FP8 E4M3 prefill GEMMs (48 KiB / 88 KiB SMEM)
-- Zig dispatch & tests: extend dense3_k2s, dense_m8.k2s, pfd.fp8_k2s,
-  PfDense.eligible, pfd.check, kernels_ops, kernels_pfd_fp8, and update
-  exl3_block_rot, kernels_shapes, and sm_plan_test assertions.
+- Zig dispatch & tests: extend dense3_k2s, dense_m8.k2s, PfDense.eligible,
+  pfd.check, kernels_ops, and update exl3_block_rot and sm_plan_test assertions.
 ---
  zig/kernels/cuda/exl3_block/dense3.cu         | 15 +++++-
  zig/kernels/cuda/exl3_block/lin2.cu           |  4 +-
  zig/kernels/cuda/exl3_block/pfdense.cuh       | 50 ++++++++++++-------
- zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   |  4 +-
- .../cuda/exl3_block/pfdense_fp8_dec.cuh       | 31 +++++++++---
- zig/kernels/cuda/exl3_block/pfdense_k16.cu    | 13 +++--
+ zig/kernels/cuda/exl3_block/pfdense_k16.cu    | 11 +++--
  zig/src/cuda/exl3_block_dense.zig             |  2 +-
  zig/src/cuda/exl3_block_dense_m8.zig          |  2 +-
  zig/src/cuda/exl3_block_rot.zig               |  3 +-
  zig/src/families/deepseek_v41/kernels_ops.zig | 12 ++---
- .../families/deepseek_v41/kernels_pfd_fp8.zig |  9 ++--
- .../families/deepseek_v41/kernels_shapes.zig  | 19 ++++---
+ .../families/deepseek_v41/kernels_shapes.zig  |  3 +-
  zig/src/families/deepseek_v41/knob_types.zig  |  3 +-
  .../families/deepseek_v41/sm_plan_test.zig    |  7 +--
- 14 files changed, 115 insertions(+), 59 deletions(-)
+ 11 files changed, 69 insertions(+), 43 deletions(-)
 
 diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
 index cede465e8..5edb8ef35 100644
@@ -178,100 +173,17 @@ index ba0f40379..b270bd68c 100644
              D[ti * 32 + lane] = f0;
              D[(ti + 1) * 32 + lane] = f1;
          }
-diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
-index 37695dfc9..9527de3fe 100644
---- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
-+++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
-@@ -34,8 +34,8 @@ struct Lay {
-     static_assert(WM * 16 * ES * 4 <= SMEM, "the epilogue plane fits the ring");
-     static_assert(BM % (WM * 16) == 0 && 8 % WN == 0 && (NST == 2 || NST == 3), "warp grid and ring");
-     static_assert(W_CHUNKS <= 2 * THREADS && (BM * CPR) % THREADS == 0, "loads");
--    static_assert((KT16 * 8) % NW == 0 && TPW % 2 == 0 && TPW <= 2 * KQ && K2 % 2 == 0 && K2 <= 12,
--                  "tile pairs; lanes K2 4-12");
-+    static_assert((KT16 * 8) % NW == 0 && TPW % 2 == 0 && TPW <= 2 * KQ && K2 % 2 == 0 && (K2 <= 12 || K2 == 16),
-+                  "tile pairs; lanes K2 4-12 or 16");
- };
- }  // namespace fp8
- 
-diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
-index 891ed017f..4261d3f15 100644
---- a/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
-+++ b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
-@@ -59,10 +59,17 @@ struct FastLanes {
-     __device__ __forceinline__ FastLanes() : u_off(0u), off(0u), bo16(0u) {}
-     __device__ __forceinline__ FastLanes(int ti0, int lane) {
-         const int kk = ti0 >> 3, j = ti0 & 7;
--        const int p = ((kk & 1) * 8 + j) * (4 * K2), wi = p >> 5, c0 = wi >> 2;
--        u_off = (uint32_t)((kk >> 1) * (64 * K2) + (c0 * 32 + lane) * 4) * 4u;
--        off = (uint32_t)(wi & 3);
--        bo16 = (uint32_t)((p & 31) != 0);
-+        if constexpr (K2 == 16) {
-+            const int c0 = j >> 1;
-+            u_off = (uint32_t)(kk * (32 * 16) + (c0 * 32 + lane) * 4) * 4u;
-+            off = 0u;
-+            bo16 = 0u;
-+        } else {
-+            const int p = ((kk & 1) * 8 + j) * (4 * K2), wi = p >> 5, c0 = wi >> 2;
-+            u_off = (uint32_t)((kk >> 1) * (64 * K2) + (c0 * 32 + lane) * 4) * 4u;
-+            off = (uint32_t)(wi & 3);
-+            bo16 = (uint32_t)((p & 31) != 0);
-+        }
-     }
- };
- 
-@@ -100,9 +107,12 @@ __device__ __forceinline__ uint32_t lanes_lo(uint32_t hi, uint32_t p0) {
-     if constexpr (K2 == 10) {
-         return e4m3x4(decode2_mul1((p0 >> 11) & 0xffffu, (p0 >> 6) & 0xffffu),
-                       decode2_mul1((p0 >> 1) & 0xffffu, (hi >> 12) & 0xffffu));
--    } else {
-+    } else if constexpr (K2 == 12) {
-         return e4m3x4(decode2_mul1((p0 >> 10) & 0xffffu, (p0 >> 4) & 0xffffu),
-                       decode2_mul1((hi >> 14) & 0xffffu, __byte_perm(hi, 0u, 0x4421)));
-+    } else {
-+        return e4m3x4(decode2_mul1((p0 >> 8) & 0xffffu, hi >> 16),
-+                      decode2_mul1((hi >> 8) & 0xffffu, hi & 0xffffu));
-     }
- }
- 
-@@ -112,9 +122,12 @@ __device__ __forceinline__ uint32_t lanes_hi(uint32_t hi, uint32_t lo) {
-         (void)hi;
-         return e4m3x4(decode2_mul1((lo >> 15) & 0xffffu, (lo >> 10) & 0xffffu),
-                       decode2_mul1((lo >> 5) & 0xffffu, lo & 0xffffu));
--    } else {
-+    } else if constexpr (K2 == 12) {
-         return e4m3x4(decode2_mul1((hi >> 2) & 0xffffu, (lo >> 12) & 0xffffu),
-                       decode2_mul1((lo >> 6) & 0xffffu, lo & 0xffffu));
-+    } else {
-+        return e4m3x4(decode2_mul1(((hi & 0xffu) << 8) | (lo >> 24), lo >> 16),
-+                      decode2_mul1((lo >> 8) & 0xffffu, lo & 0xffffu));
-     }
- }
- 
-@@ -180,6 +193,12 @@ __device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, cons
-         const uint32_t pre = __shfl_sync(0xffffffffu, __byte_perm(lo0, lo1, 0x5410), (lane + 31) & 31);
-         f0 = make_uint2(lanes_lo<K2>(hi0, __byte_perm(hi0, pre, 0x5432)), lanes_hi<K2>(hi0, lo0));
-         f1 = make_uint2(lanes_lo<K2>(hi1, __byte_perm(hi1, pre, 0x7632)), lanes_hi<K2>(hi1, lo1));
-+    } else if constexpr (K2 == 16) {
-+        (void)ti0; (void)fs;
-+        const uint4 u = *reinterpret_cast<const uint4*>(Wb + fl.u_off);
-+        const uint32_t pre = __shfl_sync(0xffffffffu, __byte_perm(u.y, u.w, 0x5410), (lane + 31) & 31);
-+        f0 = make_uint2(lanes_lo<16>(u.x, __byte_perm(u.x, pre, 0x5432)), lanes_hi<16>(u.x, u.y));
-+        f1 = make_uint2(lanes_lo<16>(u.z, __byte_perm(u.z, pre, 0x7632)), lanes_hi<16>(u.z, u.w));
-     } else {
-         (void)fl; (void)fs;
-         const int kk = ti0 >> 3, j = ti0 & 7;
 diff --git a/zig/kernels/cuda/exl3_block/pfdense_k16.cu b/zig/kernels/cuda/exl3_block/pfdense_k16.cu
-index 5613b0c56..1d7204d94 100644
+index 5613b0c56..b9be37950 100644
 --- a/zig/kernels/cuda/exl3_block/pfdense_k16.cu
 +++ b/zig/kernels/cuda/exl3_block/pfdense_k16.cu
-@@ -2,14 +2,21 @@
+@@ -2,14 +2,17 @@
  
  
  
 -// pfdense (TF_DSV41_PF_DENSE=fused) at K2 = 16 (8 bits): strips only (the indexer's wk), every config
--#include "pfdense.cuh"
 +// pfdense (TF_DSV41_PF_DENSE=fused) at K2 = 16 (8 bits): strips and lanes, every config of pfdense_args.h
-+#include "pfdense_fp8.cuh"
+ #include "pfdense.cuh"
  
  #define DSV41_PFD_K2 16
  #define DSV41_PFD_LN false
@@ -284,11 +196,9 @@ index 5613b0c56..1d7204d94 100644
 +template __global__ void dsv41_pfd::pfd_dequant_kernel<16, true>(const uint32_t* __restrict__, long long, long long,
 +    half* __restrict__, int);
  
-+DSV41_PFD_WIDTH(16)
- 
+-
 -DSV41_PFD_WIDTH_STRIPS(16)
-+// TF_DSV41_PF_DENSE_FP8: the e4m3 GEMMs of this width
-+DSV41_PFD_FP8(16)
++DSV41_PFD_WIDTH(16)
 diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
 index 22934e745..a6c4109ce 100644
 --- a/zig/src/cuda/exl3_block_dense.zig
@@ -360,96 +270,11 @@ index 9d3c99acb..0ba156c65 100644
          };
          f.gate_copy = try m_gate.function("_ZN17dsv41_engram_gate16gate_copy_kernelEPxiiPKhxPhxxi");
          f.paced = try m_pace.function("_ZN12dsv41_l2pace12paced_kernelEPKlijmm");
-diff --git a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
-index 2eaa871f2..040ed9b6b 100644
---- a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
-+++ b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
-@@ -24,8 +24,8 @@ pub const Set = struct {
-     rot_quant2: cuda.Function,
-     swiglu_rot_quant: cuda.Function,
-     swiglu_rot_quant_bf16: cuda.Function,
--    gemm: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes]
--    gemm256: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes], BM=256 / NST=3
-+    gemm: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12, 16][lanes]
-+    gemm256: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12, 16][lanes], BM=256 / NST=3
-     gemm256_acc16: ?[pfd.fp8_k2s.len][2]cuda.Function = null,
- 
-     /// pf: the pfdense images by pfd.k2s; k10's also holds rot_quant and rot_quant2.
-@@ -77,7 +77,7 @@ fn launchGemm(o: Ops, s: Set, a: pfd.Args, xsc: u64, k2: u32, lanes: bool, sms:
-     g.add(a);
-     g.add(xsc);
-     g.add(@as(c_int, @intFromBool(fp8CsOut(M, N, a.out_type, o.l2_bytes))));
--    const ki: usize = if (k2 == 10) 0 else 1;
-+    const ki: usize = std.mem.indexOfScalar(u32, &pfd.fp8_k2s, k2) orelse return error.Unsupported;
-     const li: usize = @intFromBool(lanes);
-     if (pfd.fp8Use256(M, N, sms)) {
-         const f256 = if (s.gemm256_acc16) |a16| a16[ki][li] else s.gemm256[ki][li];
-@@ -137,12 +137,15 @@ test "pfd fp8 256 tile and L2-aware group sizing" {
-     const t = std.testing;
-     try t.expectEqual(@as(u32, 80896), pfd.fp8Smem256(10));
-     try t.expectEqual(@as(u32, 83968), pfd.fp8Smem256(12));
-+    try t.expectEqual(@as(u32, 90112), pfd.fp8Smem256(16));
-     try t.expectEqual(@as(u32, 65536), pfd.rot2Smem(pfd.rot_max_k));
-     try t.expectEqual(@as(u32, 20480), pfd.rot2Smem(5120));
-     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_k10", pfd.fp8Symbol256(10, false));
-     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k12", pfd.fp8Symbol256(12, true));
-+    try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k16", pfd.fp8Symbol256(16, true));
-     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_k10_acc16", pfd.fp8Symbol256Acc16(10, false));
-     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k12_acc16", pfd.fp8Symbol256Acc16(12, true));
-+    try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k16_acc16", pfd.fp8Symbol256Acc16(16, true));
-     try t.expect(!pfd.fp8Use256(300, 25600, 48));
-     try t.expect(!pfd.fp8Use256(2048, 512, 48));
-     try t.expect(pfd.fp8Use256(4096, 512, 48));
 diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
-index 40fce1b88..f8137be30 100644
+index 40fce1b88..d6c2c7b1e 100644
 --- a/zig/src/families/deepseek_v41/kernels_shapes.zig
 +++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
-@@ -142,18 +142,20 @@ pub const topk = struct {
-     }
- };
- 
--test "pfd fp8: K2 10 / 12 shapes of 128-column blocks fit; other widths, short segments and long rows keep fp16" {
-+test "pfd fp8: K2 10 / 12 / 16 shapes of 128-column blocks fit; other widths, short segments and long rows keep fp16" {
-     const p = pfd;
--    try std.testing.expect(p.fp8Fits(128, 4096, 1024, 10) and p.fp8Fits(4096, 16384, 128, 12));
--    for ([_]i64{ 8, 16 }) |k2| try std.testing.expect(!p.fp8Fits(4096, 4096, 4096, k2));
-+    try std.testing.expect(p.fp8Fits(128, 4096, 1024, 10) and p.fp8Fits(4096, 16384, 128, 12) and p.fp8Fits(256, 5120, 4096, 16));
-+    for ([_]i64{ 8, 14 }) |k2| try std.testing.expect(!p.fp8Fits(4096, 4096, 4096, k2));
-     try std.testing.expect(!p.fp8Fits(127, 4096, 1024, 10)); // below fp8_min_rows
-     try std.testing.expect(!p.fp8Fits(256, 4096 + 64, 1024, 10)); // K % 128: the quantize's warp-uniform passes
-     try std.testing.expect(!p.fp8Fits(256, 16384 + 128, 1024, 10)); // the row's fp16 past rot_max_k
-     try std.testing.expect(!p.fp8Fits(256, 4096, 1024 + 64, 12));
-     try std.testing.expectEqual(@as(u32, 43008), p.fp8Smem(10));
-     try std.testing.expectEqual(@as(u32, 45056), p.fp8Smem(12));
-+    try std.testing.expectEqual(@as(u32, 49152), p.fp8Smem(16));
-     try std.testing.expectEqual(@as(u32, 32768), p.rotSmem(p.rot_max_k));
-     try std.testing.expectEqualStrings("tf_dsv41_pfd_fp8_lanes_k12", p.fp8Symbol(12, true));
-+    try std.testing.expectEqualStrings("tf_dsv41_pfd_fp8_lanes_k16", p.fp8Symbol(16, true));
-     try std.testing.expectEqualStrings("tf_dsv41_pfd_fp8_k10", p.fp8Symbol(10, false));
- }
- 
-@@ -496,8 +498,8 @@ pub const pfd = struct {
-         return std.fmt.comptimePrint("_ZN9dsv41_pfd18pfd_dequant_kernelILi{d}ELb{d}EEEvPKjxxP6__halfi", .{ k2, @intFromBool(lanes) });
-     }
- 
--    /// TF_DSV41_PF_DENSE_FP8 (pfdense_fp8.cuh): K2 10 / 12 e4m3 GEMMs, 128 x 128 (8 warps) or 256 x 128 (16 warps).
--    pub const fp8_k2s = [_]u32{ 10, 12 };
-+    /// TF_DSV41_PF_DENSE_FP8 (pfdense_fp8.cuh): K2 10 / 12 / 16 e4m3 GEMMs, 128 x 128 (8 warps) or 256 x 128 (16 warps).
-+    pub const fp8_k2s = [_]u32{ 10, 12, 16 };
-     pub const fp8_threads: u32 = 256;
-     pub const fp8_bm: usize = 128;
-     pub const fp8_threads256: u32 = 512;
-@@ -557,15 +559,16 @@ pub const pfd = struct {
-         return @intCast(4 * k);
-     }
- 
--    /// The e4m3 path's shapes: K2 10 / 12, `fp8_min_rows`+ rows, K 128-blocks up to rot_max_k, N 128-blocks.
-+    /// The e4m3 path's shapes: K2 10 / 12 / 16, `fp8_min_rows`+ rows, K 128-blocks up to rot_max_k, N 128-blocks.
-     pub fn fp8Fits(m: i64, k: i64, n: i64, k2: i64) bool {
--        if (k2 != 10 and k2 != 12) return false;
-+        if (k2 != 10 and k2 != 12 and k2 != 16) return false;
-         return m >= fp8_min_rows and k >= 128 and @rem(k, 128) == 0 and k <= rot_max_k and n >= 128 and @rem(n, 128) == 0;
-     }
+@@ -564,7 +564,8 @@ pub const pfd = struct {
  
      /// pfdense.cpp gemm's checks on the shapes and strides (dtype / alignment are the caller's).
      pub fn check(a: Args, k2: u32, lanes: bool, cfg: usize, words: usize) Error!void {
