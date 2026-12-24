@@ -162,7 +162,7 @@ DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
 # Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
-GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-24}}"
+GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-16}}"
 PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
 DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
 KV_SPLIT="${KV_SPLIT:-1}"
@@ -458,9 +458,9 @@ HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 # ---------------------------------------------------------------- memory guards
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
-MEMGUARD_GIB="${MEMGUARD_GIB:-1.25}"
+MEMGUARD_GIB="${MEMGUARD_GIB:-1.0}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
-MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-0.75}"
+MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-0.65}"
 
 # See serve_knobs.prefillRows. Validate before a restart can stop either rank.
 # Keep stop.sh usable even if a value in local.sh needs correcting.

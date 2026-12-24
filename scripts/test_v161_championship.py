@@ -92,7 +92,7 @@ class ChampionshipProfilesTest(unittest.TestCase):
                 self.assertEqual(env["TF_DSV41_KV_SPLIT"], "1")
                 self.assertEqual(env["TF_DSV41_KV_MIRROR"], "16384")
                 self.assertEqual(env["TF_DSV41_PF_WS_FLOOR_GIB"], "3.2")
-                self.assertEqual(env["TF_DSV41_GRAPHS_MAX"], "24")
+                self.assertEqual(env["TF_DSV41_GRAPHS_MAX"], "16")
                 self.assertEqual(env["TF_DSV41_SESSION_RAM_MIB"], "64")
                 self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.92")
                 self.assertEqual(env["TF_DSV41_PREFILL_DECODE_ROWS"], "4096")
