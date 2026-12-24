@@ -20,7 +20,10 @@ def _run_bash(script: str, env_extra: dict[str, str] | None = None) -> subproces
                          "FABRIC_SYNC_", "MHC_PROJ_", "MHC_DEFER_", "TOOL_GRAMMAR", "TEMPERATURE",
                          "TOP_", "MIN_P", "TF_DSV41_", "POOL_TOKENS", "KV_SPLIT", "KV_MIRROR",
                          "PREFILL_", "ATTN_SPLIT_", "DRAFT_", "DEPTH_", "BRANCHES_",
-                         "X3LD_EPI", "DENSE3_MINB4", "ROUTER_SK", "TAIL_JOIN", "CALIB")):
+                         "X3LD_EPI", "DENSE3_MINB4", "ROUTER_SK", "TAIL_JOIN", "CALIB",
+                         "PLAN_DRAW", "ATTN_WRITE", "ROUTER_WIDE", "ROUTER_ROUND",
+                         "SEARCH_FIRST", "ENGRAM_CPU", "ENGRAM_SPIN_US", "ENDING_FIRST",
+                         "DEBT_BOUND", "FATE_THREADS", "TF_TP_")):
             env.pop(k, None)
     if env_extra:
         env.update(env_extra)
@@ -70,6 +73,21 @@ class ChampionshipProfilesTest(unittest.TestCase):
                 self.assertNotIn("TF_DSV41_ENGRAM_X8", env)
                 self.assertEqual(env["TF_DSV41_PREPARED_READERS"], "4")
                 self.assertEqual(env["TF_DSV41_ADMIT_READERS"], "16")
+                self.assertEqual(env["TF_TP_PLAN_DRAW"], "1")
+                self.assertEqual(env["TF_DSV41_ATTN_WRITE"], "1")
+                self.assertEqual(env["TF_DSV41_ROUTER_WIDE"], "1")
+                self.assertEqual(env["TF_DSV41_ROUTER_ROUND"], "1")
+                self.assertEqual(env["TF_DSV41_SEARCH_FIRST"], "1")
+                self.assertEqual(env["TF_DSV41_ENGRAM_CPU"], "auto")
+                self.assertEqual(env["TF_DSV41_ENGRAM_SPIN_US"], "5000")
+                self.assertEqual(env["TF_DSV41_ENDING_FIRST"], "1")
+                self.assertEqual(env["TF_DSV41_DEBT_BOUND"], "1")
+                self.assertEqual(env["TF_TP_FATE_THREADS"], "1")
+                self.assertEqual(env["TF_DSV41_X3LD_EPI"], "1")
+                self.assertEqual(env["TF_DSV41_X3LD_EPI_PD_GU"], "2")
+                self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_WIDE"], "1")
+                self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_FILL"], "4")
+                self.assertNotIn("TF_DSV41_CALIB_FILE", env)
                 self.assertEqual(env["TF_DSV41_POOL_TOKENS"], "4194304")
                 self.assertEqual(env["TF_DSV41_KV_SPLIT"], "1")
                 self.assertEqual(env["TF_DSV41_KV_MIRROR"], "16384")
@@ -217,6 +235,49 @@ class ChampionshipProfilesTest(unittest.TestCase):
         self.assertEqual(env["TF_DSV41_ADMIT_READERS"], "8")
         self.assertEqual(env["TF_CUSTOM_A"], "1")
         self.assertEqual(env["TF_CUSTOM_B"], "foo")
+
+    def test_v120_knobs_and_interactions(self):
+        # All v1.2.0 knobs can be toggled individually for A/B testing.
+        env = _engine_env({
+            "PLAN_DRAW": "0",
+            "ATTN_WRITE": "0",
+            "ROUTER_WIDE": "0",
+            "ROUTER_ROUND": "0",
+            "SEARCH_FIRST": "0",
+            "ENGRAM_CPU": "off",
+            "ENGRAM_SPIN_US": "5000",
+            "ENDING_FIRST": "0",
+            "DEBT_BOUND": "1",
+            "FATE_THREADS": "0",
+            "X3LD_EPI": "1",
+            "X3LD_EPI_PD_GU": "2",
+            "X3LD_EPI_GU_WIDE": "1",
+            "X3LD_EPI_GU_FILL": "4",
+            "CALIB": "measure",
+            "CALIB_FILE": "/cache/calib-zig/fixed.json",
+        })
+        self.assertNotIn("TF_TP_PLAN_DRAW", env)
+        self.assertEqual(env["TF_DSV41_ATTN_WRITE"], "0")
+        self.assertEqual(env["TF_DSV41_ROUTER_WIDE"], "0")
+        self.assertEqual(env["TF_DSV41_ROUTER_ROUND"], "0")
+        self.assertEqual(env["TF_DSV41_SEARCH_FIRST"], "0")
+        self.assertEqual(env["TF_DSV41_ENGRAM_CPU"], "off")
+        self.assertNotIn("TF_DSV41_ENGRAM_SPIN_US", env)
+        self.assertEqual(env["TF_DSV41_ENDING_FIRST"], "0")
+        self.assertEqual(env["TF_DSV41_DEBT_BOUND"], "1")
+        self.assertEqual(env["TF_TP_FATE_THREADS"], "0")
+        self.assertEqual(env["TF_DSV41_X3LD_EPI_PD_GU"], "2")
+        self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_WIDE"], "1")
+        self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_FILL"], "4")
+        self.assertEqual(env["TF_DSV41_CALIB"], "measure")
+        self.assertEqual(env["TF_DSV41_CALIB_FILE"], "/cache/calib-zig/fixed.json")
+        # Setting PREFILL_OLDEST_PCT > 0 auto-disables ENDING_FIRST so kv/sched never raises BadSettings.
+        oldest = _engine_env({"PREFILL_OLDEST_PCT": "25"})
+        self.assertEqual(oldest["TF_DSV41_PREFILL_OLDEST_PCT"], "25")
+        self.assertEqual(oldest["TF_DSV41_ENDING_FIRST"], "0")
+        # BRANCHES=0 suppresses SEARCH_FIRST cleanly.
+        no_br = _engine_env({"BRANCHES": "0"})
+        self.assertNotIn("TF_DSV41_SEARCH_FIRST", no_br)
 
     def test_vision_on_worker_auto_and_sampling_flags_validation(self):
         # Invalid sampling flags must be refused cleanly by start.sh preflight.

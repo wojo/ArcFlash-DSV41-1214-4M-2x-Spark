@@ -1,0 +1,406 @@
+From 67401b83232be7851e993b1421e6bb8d22639cee Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Thu, 24 Dec 2026 14:32:04 -0500
+Subject: [PATCH] dsv41: k4Leave on slot release, TF_DSV41_ENDING_FIRST (4-turn
+ cap), and TF_DSV41_DEBT_BOUND
+
+Ports three bit-exact scheduler/lifecycle fixes for ArcFlash v1.2.0:
+- k4Leave (PLI 0231): release the 4K/8K prefill workspace immediately when a
+  slot is emptied mid-prefill instead of holding it until a later prompt ends.
+- TF_DSV41_ENDING_FIRST (PLI 0233 + 0239): let prompts that can finish within
+  the current round read before a longer prompt gets rows beside them, with a
+  4-turn starvation cap guaranteeing the oldest waiting prompt half a round.
+- TF_DSV41_DEBT_BOUND (TensorFold 79e082b8ae, ajbmachon / PLI 0232): reset
+  fair-share debt before each solo prefill piece when nobody is decoding so a
+  newly-finished decoder is owed only the last piece.
+
+Credits: PLI Labs (0231/0232/0233/0239), ajbmachon (TensorFold 79e082b8ae).
+---
+ docs/environment-names.md                     |  2 +
+ docs/environment.md                           |  2 +
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/families/deepseek_v41/forward.zig     |  2 +
+ .../families/deepseek_v41/forward_follow.zig  |  1 +
+ .../families/deepseek_v41/forward_hooks.zig   |  1 +
+ .../families/deepseek_v41/forward_prefill.zig |  2 +-
+ .../deepseek_v41/forward_prefill_k4.zig       | 10 ++
+ zig/src/families/deepseek_v41/kv/sched.zig    | 46 ++++++++-
+ .../deepseek_v41/kv/sched_crash_test.zig      | 94 +++++++++++++++++++
+ .../platform/environment_deepseek_test.zig    |  2 +
+ zig/src/platform/environment_dsv41_rules.zig  |  2 +
+ 12 files changed, 159 insertions(+), 7 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 7fc441849..4fe95cf71 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -393,6 +393,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_COPY_SKIP_DRAFT` | tool, test | other |
+ | `TF_DSV41_COPY_LOGISTIC` | tool, test | other |
+ | `TF_DSV41_CSA2_SGMM` | release, tool, test | other |
++| `TF_DSV41_DEBT_BOUND` | tool, test | other |
+ | `TF_DSV41_DECODE_TP_LANES` | tool | other |
+ | `TF_DSV41_DECODE_TP_PREFILL` | tool | other |
+ | `TF_DSV41_DECODE_TP_PROF_ROWS` | tool, test | other |
+@@ -419,6 +420,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_EMBED_MMAP` | tool, test | other |
++| `TF_DSV41_ENDING_FIRST` | tool, test | other |
+ | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CPU` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 699da4574..bf85c4019 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -681,6 +681,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_8K` | 0 or 1 |
+ | `TF_DSV41_PF_8K_MEMORY_OK` | 0 or 1 |
+ | `TF_DSV41_PF_KEEP_WS` | 0 or 1 (1 retains the 4K/8K prefill workspace across prompts until shutdown; default 0) |
++| `TF_DSV41_ENDING_FIRST` | 0 or 1 (default 0). 1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it, so a short request's first word does not wait for up to two pieces of a long prompt. The same rows are read, in another order. The oldest waiting prompt goes at most 4 reading turns in a row without a row, whatever comes beside it: the next one gives it half. Refused with `TF_DSV41_PREFILL_OLDEST_PCT` |
++| `TF_DSV41_DEBT_BOUND` | 0 or 1 (default 0). 1: while nobody decodes, fair-share debt resets before each solo prefill piece so a newly-finished decoder is owed only the last piece rather than every preceding solo piece |
+ | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 10e943002..840afd227 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 131, 67, 35, 60 }, counts);
++    try t.expectEqual([4]usize{ 133, 67, 35, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index a7c8c721e..8143068ab 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -39,6 +39,8 @@ pub const Slot = struct {
+     pending: ?struct { start: u64, n: u32 } = null,
+     /// CED replay (TF_DSV41_PREFILL=replay): the positions and ids of the stash ring "s.ced.*" (ced.zig)
+     ced: ft.Stash = .{},
++    /// the prefill workspace this slot's prompt last ran in, by its allocation's number (forward_prefill_k4.K4.allocs); 0: none
++    workspace: u64 = 0,
+ };
+ 
+ pub const Forward = struct {
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 4ca613afd..49471d627 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -157,6 +157,7 @@ pub fn drop(f: *Forward) !void {
+ pub fn release(f: *Forward) !void {
+     if (f.leads()) try f.link.?.send(&.{op_release});
+     if (f.transaction.state.pending != null) try f.transaction.rollback();
++    if (f.prefill_state != null) try (try hooks.prefill()).leave(f);
+     if (f.sess) |x| return x.reset(x.ptr);
+     if (f.kv) |k| try k.release();
+     f.slot = .{};
+diff --git a/zig/src/families/deepseek_v41/forward_hooks.zig b/zig/src/families/deepseek_v41/forward_hooks.zig
+index 092f715cc..82f65d2d7 100644
+--- a/zig/src/families/deepseek_v41/forward_hooks.zig
++++ b/zig/src/families/deepseek_v41/forward_hooks.zig
+@@ -17,6 +17,7 @@ pub const Prefill = struct {
+     promptMulti: *const fn (f: *Forward, segs: []const ft.MultiSeg) anyerror!void,
+     finish: *const fn (f: *Forward) anyerror!void,
+     finishMulti: *const fn (f: *Forward, slots: []const u32, out: []ft.Replayed) anyerror!void,
++    leave: *const fn (f: *Forward) anyerror!void, // the slot is being emptied: what its unfinished prompt holds goes back
+     ahead: *const fn (f: *Forward) ?*std.ArrayList(u32), // the read-ahead ids' list; null: TF_DSV41_PREFETCH_AHEAD off
+     replaying: *const fn (f: *const Forward) bool, // TF_DSV41_PREFILL=replay
+     deinit: *const fn (f: *Forward) void,
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index e3975037f..ef0e3cc04 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -135,7 +135,7 @@ fn finishMultiFn(f: *Forward, slots: []const u32, out: []Replayed) anyerror!void
+     return finishMulti(f, slots, out);
+ }
+ 
+-pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptLogprobs = promptLogprobsFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishMulti = finishMultiFn, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
++pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptLogprobs = promptLogprobsFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishMulti = finishMultiFn, .leave = pf_k4.k4Leave, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
+ 
+ /// Adds the prefill program's roles at `rows` (the largest segment) to `p`, at every start and segment size it uses.
+ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index 30375663a..a0e00c14f 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -240,6 +240,8 @@ pub fn acquireSegment(f: *Forward, big: bool, cs: []const calls.Call) !void {
+ /// The workspace's roles bound to one fresh zeroed allocation (the first 4K segment of a prompt).
+ pub fn k4Acquire(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
++    // whose it is, also when what follows fails with the buffer taken: that slot's release gives it back (k4Leave)
++    defer f.slot.workspace = ws.allocs;
+     if (ws.ready) return;
+     const pl = ws.plan orelse return error.Unbound;
+     var layout = scratch.Layout.init(&pl, ws.alias);
+@@ -288,6 +290,14 @@ pub fn keepWsEnv() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_PF_KEEP_WS", false);
+ }
+ 
++/// The slot is being emptied: the workspace its prompt took and never finished with goes back. Every rank empties the
++/// slot at the same place of the leader's order (Forward.release), so the ranks go on holding the same.
++pub fn k4Leave(f: *Forward) !void {
++    const ws = &pf.state(f).k4ws;
++    if (ws.buf == null or ws.keep_ws or f.slot.workspace != ws.allocs) return;
++    try k4Release(f);
++}
++
+ /// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
+ pub fn k4Release(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 3b3b92091..987b853c4 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -170,8 +170,11 @@ pub const Floor = struct {
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+     decode_rows: u64 = 0, // TF_DSV41_PREFILL_DECODE_ROWS: cap piece rows while any slot is decoding (0: disabled)
++    debt_bound: bool = false, // TF_DSV41_DEBT_BOUND: a new decoder is owed the last piece alone
+     oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
++    /// TF_DSV41_ENDING_FIRST: while a waiting prompt can end its reading within a round, no longer one gets rows beside it
++    ending_first: bool = false,
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+     concurrent: u64 = 1,
+@@ -188,11 +191,14 @@ pub const Settings = struct {
+             if (v > 0 and (v < grid or v % grid != 0)) return error.BadSettings;
+             s.decode_rows = v;
+         }
++        s.debt_bound = try @import("sys").environment.read(bool, "TF_DSV41_DEBT_BOUND", false);
+         if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
+             if (pct > 100) return error.BadSettings;
+             s.oldest_pct = pct;
+         }
+         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
++        s.ending_first = try @import("sys").environment.read(bool, "TF_DSV41_ENDING_FIRST", false);
++        if (s.ending_first and s.oldest_pct != 0) return error.BadSettings; // the oldest's reserve is what it takes away
+         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+         if (try envInt("TF_DSV41_PREFILL_CONCURRENT")) |v| s.concurrent = v;
+@@ -348,6 +354,10 @@ pub const Round = struct {
+     }
+ };
+ 
++/// With TF_DSV41_ENDING_FIRST: reading turns in a row the oldest waiting prompt may go without a row, whatever comes beside it;
++/// the next one gives it half.
++pub const most_put_off: u32 = 4;
++
+ pub const Planner = struct {
+     gpa: std.mem.Allocator,
+     s: Settings,
+@@ -356,6 +366,7 @@ pub const Planner = struct {
+     rows_now: ?u64 = null, // the rows of the last prefill round (adaptive rows)
+     counts: Counts = .{},
+     mem_since: std.AutoHashMapUnmanaged(usize, f64) = .empty, // a request the floor holds back: since when (seconds)
++    put_off: u32 = 0, // reading turns in a row in which the oldest waiting prompt got no row (most_put_off)
+ 
+     pub fn init(gpa: std.mem.Allocator, s: Settings) Planner {
+         return .{ .gpa = gpa, .s = s, .fair = .{ .share = s.share } };
+@@ -510,20 +521,36 @@ pub const Planner = struct {
+         // Spend slack on the usual shortest-first pass, including on that arrival itself.
+         var oldest: ?*Seq = null;
+         var reserved: u64 = 0;
+-        if (p.s.oldest_pct != 0 and waiting.items.len > 1 and budget != 0) {
++        // TF_DSV41_ENDING_FIRST: a short request's reading takes two rounds (to its save point, then its last rows): the rest of
++        // both would go to the long prompt, and the short one's first word would wait for it. The rows put off are read after it.
++        // The rules above say how many rows the round has, this one whose they are.
++        var first_only = p.s.ending_first and allow and waiting.items.len > 1 and waiting.items[0].n - 1 - waiting.items[0].done <= budget;
++        // the bound: after `most_put_off` turns without a row the oldest prompt gets half a round, whoever took the others
++        const due = p.s.ending_first and allow and p.put_off >= most_put_off;
++        const pct: u64 = if (due) 50 else p.s.oldest_pct;
++        if (pct != 0 and waiting.items.len > 1 and budget != 0) {
+             var first = waiting.items[0];
+             for (waiting.items[1..]) |candidate| {
+                 if (candidate.submitted < first.submitted) first = candidate;
+             }
+             if (first != waiting.items[0] and (allow or first.n - 1 - first.done <= p.s.short)) {
+-                const fraction: u64 = @intCast(@as(u128, budget) * p.s.oldest_pct / 100);
++                const fraction: u64 = @intCast(@as(u128, budget) * pct / 100);
+                 const share = @min(budget, @max(grid, fraction / grid * grid));
+                 reserved = pieceEnd(first.done, first.target(), share, grid) - first.done;
+                 oldest = first;
++                if (due) first_only = false; // else the oldest is the one that ends now: nobody older waits
+             }
+         }
++        const senior: ?usize = if (waiting.items.len == 0) null else blk: {
++            var o = waiting.items[0];
++            for (waiting.items[1..]) |x| if (x.submitted < o.submitted) {
++                o = x;
++            };
++            break :blk o.key;
++        };
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
++            if (first_only and left > budget) continue;
+             const avail = if (oldest != null and x != oldest.?) budget -| reserved else budget;
+             if (avail == 0 or (left > p.s.short and !allow)) continue;
+             const end = pieceEnd(x.done, x.target(), avail, grid);
+@@ -538,6 +565,13 @@ pub const Planner = struct {
+             x.done = end;
+             if (save) x.save_at = null;
+         }
++        // Only its own rows clear the count. A round without a turn to read, or without a row for anybody, neither counts nor clears.
++        if (senior) |key| {
++            const got = for (out.items) |x| {
++                if (x.key == key) break true;
++            } else false;
++            if (got) p.put_off = 0 else if (allow and out.items.len > 0) p.put_off += 1;
++        } else p.put_off = 0;
+         for (p.seqs.items) |*x| if (!x.decoding and x.done == x.n - 1) {
+             if (!x.damaged) try finals.append(p.gpa, x.key);
+             x.decoding = true;
+@@ -585,9 +619,11 @@ pub const Planner = struct {
+             x.long = x.n > p.s.long_prompt;
+             x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
+         };
+-        var prefilling = false;
+-        for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+-        p.fair.after(piece_s, decode_s, prefilling);
++        var decoders: usize = 0;
++        for (p.seqs.items) |x| decoders += @intFromBool(x.decoding);
++        // TF_DSV41_DEBT_BOUND (TensorFold 79e082b8ae, ajbmachon): with nobody decoding, only this piece carries over
++        if (p.s.debt_bound and decoders == 0) p.fair.debt = 0;
++        p.fair.after(piece_s, decode_s, decoders < p.seqs.items.len);
+     }
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+index 16aa494c1..89bf812f7 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_crash_test.zig
+@@ -52,3 +52,97 @@ test "edge cases: n 1 and cached n - 1 are finals at once; nothing is planned fo
+     try std.testing.expectEqual(@as(usize, 0), r.pieces.len);
+     try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, r.finals);
+ }
++
++fn stepBeside(p: *sched.Planner, long_done: u64) !void {
++    try p.seqs.append(p.gpa, seqOf(1, 97_345, long_done, 0));
++    var short = seqOf(2, 20_845, 20_272, 1);
++    short.save_at = sched.snapshotPoint(20_845);
++    try p.seqs.append(p.gpa, short);
++}
++
++test "TF_DSV41_ENDING_FIRST: a short request reads to its end before the long prompt gets a row, and the long one loses none" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const s: sched.Settings = .{ .rows = 2048, .decode_rows = 1024 };
++    var off = sched.Planner.init(arena.allocator(), s);
++    try stepBeside(&off, 8192);
++    const a = try planOnce(&off);
++    try std.testing.expectEqualSlices(sched.Piece, &.{ .{ .key = 2, .start = 20_272, .end = 20_832, .save = true }, .{ .key = 1, .start = 8192, .end = 9680, .save = false } }, a.pieces);
++    try std.testing.expectEqual(@as(usize, 0), a.finals.len);
++    const b = try planOnce(&off);
++    try std.testing.expectEqualSlices(sched.Piece, &.{ .{ .key = 2, .start = 20_832, .end = 20_844, .save = false }, .{ .key = 1, .start = 9680, .end = 11_712, .save = false } }, b.pieces);
++    try std.testing.expectEqualSlices(usize, &.{2}, b.finals);
++    var on_s = s;
++    on_s.ending_first = true;
++    var on = sched.Planner.init(arena.allocator(), on_s);
++    try stepBeside(&on, 8192);
++    const c = try planOnce(&on);
++    try std.testing.expectEqualSlices(sched.Piece, a.pieces[0..1], c.pieces);
++    const d = try planOnce(&on);
++    try std.testing.expectEqualSlices(sched.Piece, b.pieces[0..1], d.pieces);
++    try std.testing.expectEqualSlices(usize, &.{2}, d.finals);
++    var at: u64 = 8192;
++    for (0..60) |i| {
++        if (i == 3) on.ended(2);
++        const r = try planOnce(&on);
++        for (r.pieces) |x| {
++            try std.testing.expectEqual(@as(usize, 1), x.key);
++            try std.testing.expectEqual(at, x.start);
++            try std.testing.expect(x.end - x.start <= @as(u64, if (i < 3) 1024 else 2048));
++            at = x.end;
++        }
++        on.after(0.1, 0.2);
++    }
++    try std.testing.expectEqual(@as(u64, 97_344), at);
++}
++
++test "TF_DSV41_ENDING_FIRST: whatever comes beside it, without end and of any length, a long prompt waits at most 4 reading turns in a row" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    for ([_]u64{ 573, 1500, 2049, 2500, 5000 }) |new| for ([_]usize{ 1, 2, 3 }) |beside| for ([_]bool{ false, true }) |writer| {
++        if (writer and beside == 3) continue;
++        var p = sched.Planner.init(arena.allocator(), .{ .rows = 2048, .decode_rows = 1024, .ending_first = true });
++        if (writer) {
++            var chat = seqOf(9000, 100, 99, 0);
++            chat.decoding = true;
++            try p.seqs.append(p.gpa, chat);
++        }
++        try p.seqs.append(p.gpa, seqOf(1, 97_345, 0, 1));
++        const slots = beside + 1 + @intFromBool(writer);
++        const half: u64 = if (writer) 512 else 1024;
++        var key: usize = 100;
++        var at: u64 = 0;
++        var off: u32 = 0;
++        var turns: u32 = 0;
++        while (at < 97_344) : (turns += 1) {
++            try std.testing.expect(turns < 5 * (97_344 / half + 1));
++            while (p.seqs.items.len < slots) : (key += 1) {
++                var step = seqOf(key, 20_272 + new, 20_272, @floatFromInt(key));
++                step.save_at = sched.snapshotPoint(20_272 + new);
++                try p.seqs.append(p.gpa, step);
++            }
++            const r = try planOnce(&p);
++            var got: u64 = 0;
++            for (r.pieces) |x| if (x.key == 1) {
++                try std.testing.expectEqual(at, x.start);
++                got += x.end - x.start;
++                at = x.end;
++            };
++            if (off == sched.most_put_off and at < 97_344) try std.testing.expect(got >= half);
++            off = if (got == 0) off + 1 else 0;
++            try std.testing.expect(off <= sched.most_put_off);
++            for (r.finals) |k| if (k != 1) p.ended(k);
++            p.after(0, 0.2);
++        }
++    };
++}
++
++test "TF_DSV41_DEBT_BOUND: solo prefill does not accumulate multi-piece debt for a later decoder" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var p = sched.Planner.init(arena.allocator(), .{ .rows = 2048, .debt_bound = true });
++    try p.seqs.append(p.gpa, seqOf(1, 97_345, 0, 0));
++    for (0..4) |_| p.after(0.5, 0);
++    // With nobody decoding, each solo piece resets previous debt before charging itself, so debt == 0.5 (not 2.0).
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), p.fair.debt, 1e-9);
++}
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index a9cb825a1..979c11ef8 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -156,6 +156,8 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_BOOT_MEASURED", "auto" },
+         .{ "TF_DSV41_KV_SPLIT_COMPACT", "0" },
+         .{ "TF_DSV41_PREFILL_CHUNK", "32" },
++        .{ "TF_DSV41_DEBT_BOUND", "1" },
++        .{ "TF_DSV41_ENDING_FIRST", "1" },
+     };
+     for (cases) |c| {
+         try t.expectEqual(e.Scope.dsv41, e.rule(c[0]).scope);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cebd02536..8acf94d94 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -120,7 +120,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_MIRROR", .scope = .dsv41, .kind = .u64, .trim = " \t", .max = 1 << 40, .forms = "positions each slot mirrors (0: off)" },
+     .{ .name = "TF_DSV41_PREFILL_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count" },
+     .{ .name = "TF_DSV41_PREFILL_DECODE_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 16, .max = 8064, .step = 16, .zero_ok = true, .forms = "a whole row count 0 or 16..8064, a multiple of 16 (0: disabled)" },
++    .{ .name = "TF_DSV41_DEBT_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1: while nobody decodes, fair-share debt does not pile up across solo prefill pieces)" },
+     .{ .name = "TF_DSV41_PREFILL_OLDEST_PCT", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 100, .forms = "a whole percentage from 0 to 100" },
++    .{ .name = "TF_DSV41_ENDING_FIRST", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it)" },
+     .{ .name = "TF_DSV41_INDEX_BUDGET_MIB", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .max = 4096, .forms = "a whole MiB count from 1 to 4096" },
+     .{ .name = "TF_DSV41_BATCH_SHORT", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_LONG_PROMPT", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .forms = "a whole token count of at least 1" },
+-- 
+2.54.0 (Apple Git-157)
+

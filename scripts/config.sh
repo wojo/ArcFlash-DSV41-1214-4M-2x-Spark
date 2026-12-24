@@ -244,6 +244,20 @@ ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
 # 0199/0200: multi-threaded O_DIRECT prepared-weight reads & parallel codebook mark validation (-60% warm boot)
 PREPARED_READERS="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-4}}"
 ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
+# 0204..0212 (ArcFlash v1.2.0): bit-exact decode/prefill/scheduler/diagnostics wins (all individually toggleable for A/B)
+PLAN_DRAW="${PLAN_DRAW:-${TF_TP_PLAN_DRAW:-1}}"
+ATTN_WRITE="${ATTN_WRITE:-${TF_DSV41_ATTN_WRITE:-1}}"
+ROUTER_WIDE="${ROUTER_WIDE:-${TF_DSV41_ROUTER_WIDE:-1}}"
+ROUTER_ROUND="${ROUTER_ROUND:-${TF_DSV41_ROUTER_ROUND:-1}}"
+SEARCH_FIRST="${SEARCH_FIRST:-${TF_DSV41_SEARCH_FIRST:-1}}"
+ENGRAM_CPU="${ENGRAM_CPU:-${TF_DSV41_ENGRAM_CPU:-auto}}"
+ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-${TF_DSV41_ENGRAM_SPIN_US:-5000}}"
+DEBT_BOUND="${DEBT_BOUND:-${TF_DSV41_DEBT_BOUND:-1}}"
+FATE_THREADS="${FATE_THREADS:-${TF_TP_FATE_THREADS:-1}}"
+X3LD_EPI_PD_GU="${X3LD_EPI_PD_GU:-${TF_DSV41_X3LD_EPI_PD_GU:-2}}"
+X3LD_EPI_GU_WIDE="${X3LD_EPI_GU_WIDE:-${TF_DSV41_X3LD_EPI_GU_WIDE:-1}}"
+X3LD_EPI_GU_FILL="${X3LD_EPI_GU_FILL:-${TF_DSV41_X3LD_EPI_GU_FILL:-4}}"
+CALIB_FILE="${CALIB_FILE:-${TF_DSV41_CALIB_FILE:-}}"
 # Opt-in decode mHC proj_coef/AllReduce overlap (Wave 14.2 0066: e.g. 13/14 = backbone-only wob/exchange overlap; unset = off)
 MHC_DEFER_AT="${MHC_DEFER_AT:-${TF_DSV41_MHC_DEFER_AT:-exchange}}"
 MHC_PROJ_DEFER="${MHC_PROJ_DEFER:-${TF_DSV41_MHC_PROJ_DEFER:-}}"
@@ -253,6 +267,16 @@ PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-4096}}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off, default)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT-${TF_DSV41_PREFILL_OLDEST_PCT-0}}"
+# 0211: short prompts that can finish within a round go before longer ones (4-turn starvation cap; refused if PREFILL_OLDEST_PCT > 0)
+if [[ -z "${ENDING_FIRST+x}" ]]; then
+  if [[ -n "${TF_DSV41_ENDING_FIRST+x}" ]]; then
+    ENDING_FIRST="$TF_DSV41_ENDING_FIRST"
+  elif [[ -z "${PREFILL_OLDEST_PCT:-}" || "${PREFILL_OLDEST_PCT}" == "0" ]]; then
+    ENDING_FIRST=1
+  else
+    ENDING_FIRST=0
+  fi
+fi
 SSE_PACE="${SSE_PACE:-1}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -297,7 +321,7 @@ SHORT_IDX_SKIP="${SHORT_IDX_SKIP:-1}"
 KV_NORM_STORE="${KV_NORM_STORE:-1}"
 KV_SKIP_CLEAN_SYNC="${KV_SKIP_CLEAN_SYNC:-1}"
 ROUTER_GROUP_ROT="${ROUTER_GROUP_ROT:-1}"
-X3LD_EPI="${X3LD_EPI:-0}"
+X3LD_EPI="${X3LD_EPI:-1}"
 ATTN_SPLIT_ROWS="${ATTN_SPLIT_ROWS:-}"
 ATTN_SPLIT_SWA_ROWS="${ATTN_SPLIT_SWA_ROWS:-}"
 DRAFT_ATTN_SPLIT_ROWS="${DRAFT_ATTN_SPLIT_ROWS:-5}"
@@ -602,7 +626,7 @@ dsv41_engine_env() {
     "TF_DSV41_PF_OVERLAP=${PF_OVERLAP:-0}"
     "TF_DSV41_PF_TBO=${PF_TBO:-0}"
     "TF_DSV41_BRANCHES=${BRANCHES:-1}"
-    "TF_DSV41_X3LD_EPI=${X3LD_EPI:-0}"
+    "TF_DSV41_X3LD_EPI=${X3LD_EPI:-1}"
     "TF_DSV41_ROUTER_SK=${ROUTER_SK:-0}"
     "TF_DSV41_X3LD_GU_SK=${X3LD_GU_SK:-0}"
     "TF_DSV41_INDEX_BUDGET_MIB=${INDEX_BUDGET_MIB:-64}"
@@ -736,6 +760,25 @@ dsv41_engine_env() {
   [[ "${ENGRAM_X8:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_X8=1")
   [[ -z "${PREPARED_READERS:-}" ]] || _out+=("TF_DSV41_PREPARED_READERS=$PREPARED_READERS")
   [[ -z "${ADMIT_READERS:-}" ]] || _out+=("TF_DSV41_ADMIT_READERS=$ADMIT_READERS")
+  # 0204..0212 (ArcFlash v1.2.0) knobs
+  [[ "${PLAN_DRAW:-0}" != "1" ]] || _out+=("TF_TP_PLAN_DRAW=1")
+  [[ -z "${ATTN_WRITE:-}" ]] || _out+=("TF_DSV41_ATTN_WRITE=$ATTN_WRITE")
+  [[ -z "${ROUTER_WIDE:-}" ]] || _out+=("TF_DSV41_ROUTER_WIDE=$ROUTER_WIDE")
+  [[ -z "${ROUTER_ROUND:-}" ]] || _out+=("TF_DSV41_ROUTER_ROUND=$ROUTER_ROUND")
+  if [[ "${BRANCHES:-1}" != "0" && -n "${SEARCH_FIRST:-}" ]]; then
+    _out+=("TF_DSV41_SEARCH_FIRST=$SEARCH_FIRST")
+  fi
+  [[ -z "${ENGRAM_CPU:-}" ]] || _out+=("TF_DSV41_ENGRAM_CPU=$ENGRAM_CPU")
+  if [[ "${ENGRAM_CPU:-off}" == "auto" && -n "${ENGRAM_SPIN_US:-}" ]]; then
+    _out+=("TF_DSV41_ENGRAM_SPIN_US=$ENGRAM_SPIN_US")
+  fi
+  [[ -z "${ENDING_FIRST:-}" ]] || _out+=("TF_DSV41_ENDING_FIRST=$ENDING_FIRST")
+  [[ "${DEBT_BOUND:-0}" != "1" ]] || _out+=("TF_DSV41_DEBT_BOUND=1")
+  [[ -z "${FATE_THREADS:-}" ]] || _out+=("TF_TP_FATE_THREADS=$FATE_THREADS")
+  [[ -z "${X3LD_EPI_PD_GU:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_PD_GU=$X3LD_EPI_PD_GU")
+  [[ -z "${X3LD_EPI_GU_WIDE:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_WIDE=$X3LD_EPI_GU_WIDE")
+  [[ -z "${X3LD_EPI_GU_FILL:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_FILL=$X3LD_EPI_GU_FILL")
+  [[ -z "${CALIB_FILE:-}" ]] || _out+=("TF_DSV41_CALIB_FILE=$CALIB_FILE")
   if [[ -n "${EXTRA_TF_ENV:-}" ]]; then
     local _kv
     for _kv in $EXTRA_TF_ENV; do _out+=("$_kv"); done

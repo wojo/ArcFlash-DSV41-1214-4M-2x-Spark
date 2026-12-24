@@ -1,0 +1,130 @@
+From 72bfe76ca34b4c0b325e5a632c26ec4b55317eb0 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Thu, 24 Dec 2026 14:16:13 -0500
+Subject: [PATCH] dsv41: longpf slices shape[1] on fused wo_a x8/xsc sub-blocks
+
+When KV_SPLIT=1 + PF_8K=1 splits an 8064-row tf_dsv41_attn_cuda_v1.pf launch
+into sub-blocks [a, b) via longpf.blockCall(), args 0/3/4/7 had shape[0] sliced
+to b - a while args 12/17/18 (out, x8, xsc) only moved their byte offset and
+kept shape[1] = 8064. On checkpoints where wo_a.0..3 use fused rot_quant_e4m3
+(20-arg pf launch, e.g. Mia 2.92bpw K2=10/12), kernels_attn_pf.zig validates
+x8.shape[1] == R and xsc.shape[1] == R, returning error.WrongArgument on 1M
+context prompts past the split-KV union threshold (~460K tokens).
+
+Slice shape[1] = b - a on args 12/17/18 (keeping stride[0] and or_rows at the
+full segment height so pf_store_rot_quant writes each sub-block in place), and
+update block_prefill_attn.zig's fused wo_a unit test to match 0196's
+pfd.fp8_min_rows = 1024 threshold.
+---
+ .../deepseek_v41/block_prefill_attn.zig       | 24 ++++++-----
+ zig/src/families/deepseek_v41/longpf.zig      |  4 +-
+ zig/src/families/deepseek_v41/longpf_test.zig | 41 +++++++++++++++++++
+ 3 files changed, 57 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 3f8186d65..3d6863dcd 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -560,19 +560,21 @@ test "prefill attention fuses wo_a.0..3 rot_quant_e4m3 into attn_pf only when el
+     const std = @import("std");
+     const cfg: @import("config.zig").Config = .{};
+     const dense_cfg: PfDense = .{};
+-    const sp = [_]prefill.Span{.{ .slot = 0, .start = 0, .n = 129 }};
++    const sp = [_]prefill.Span{.{ .slot = 0, .start = 0, .n = 1024 }};
+     const cases = [_]struct { n: i64, world: u32, ov: u32, multi: bool, fp8: bool, pf: bool, k2_2: u32, want: bool }{
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = true },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 12, .want = true },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = false, .k2_2 = 10, .want = false },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = true },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 12, .want = true },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = false, .k2_2 = 10, .want = false },
+         .{ .n = 64, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 1, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 3, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
+-        .{ .n = 512, .world = 2, .ov = 2, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = true, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = false, .pf = true, .k2_2 = 10, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 0, .want = false },
+-        .{ .n = 129, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 8, .want = false },
++        .{ .n = 255, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 1023, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 1024, .world = 1, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 1024, .world = 3, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 1024, .world = 2, .ov = 2, .multi = false, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = true, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = false, .pf = true, .k2_2 = 10, .want = false },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 0, .want = false },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 8, .want = false },
+     };
+     for (cases) |tc| {
+         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index 92725d660..69e203663 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -160,7 +160,9 @@ pub fn blockCall(al: std.mem.Allocator, c: *const calls.Call, a: i64, b: i64) !c
+         for ([_]usize{ 12, 17, 18 }) |idx| {
+             if (idx < args.len) switch (args[idx].arg) {
+                 .t => |t| {
+-                    args[idx].arg = .{ .t = .{ .role = t.role, .dt = t.dt, .shape = t.shape, .stride = t.stride, .offset = t.offset + a * t.stride[1] * dtSize(t.dt) } };
++                    const shape = try al.dupe(i64, t.shape);
++                    if (shape.len >= 2) shape[1] = b - a;
++                    args[idx].arg = .{ .t = .{ .role = t.role, .dt = t.dt, .shape = shape, .stride = t.stride, .offset = t.offset + a * t.stride[1] * dtSize(t.dt) } };
+                 },
+                 else => {},
+             };
+diff --git a/zig/src/families/deepseek_v41/longpf_test.zig b/zig/src/families/deepseek_v41/longpf_test.zig
+index cdd69f916..bd3de5122 100644
+--- a/zig/src/families/deepseek_v41/longpf_test.zig
++++ b/zig/src/families/deepseek_v41/longpf_test.zig
+@@ -182,6 +182,47 @@ test "split KV: an exchanged attention in row blocks moves the row-indexed tenso
+     try testing.expect(exchanged > 0 and local > 0);
+ }
+ 
++test "split KV: attn_pf 20-arg fused wo_a sub-block slices shape[1] on x8/xsc to match q.shape[0]" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const cfg: Config = .{};
++    const dense_cfg: @import("knob_types.zig").PfDense = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const o: block.Options = .{
++        .world = 2,
++        .limit = limit,
++        .rope_rows = limit + 64,
++        .pool = poolOf(true),
++        .pfd = &dense_cfg,
++        .pf_dense_fp8 = true,
++        .attn_pf_cuda = true,
++    };
++    const cs = try block_prefill.emitPrefill(a, &cfg, &w, o, &backbone, n, limit - n, true);
++    var fused_exchanged: usize = 0;
++    for (cs) |*c| {
++        if (c.triton or !std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf") or c.args.len != 20) continue;
++        if (!longpf.readsExchange(c)) continue;
++        fused_exchanged += 1;
++        const lo: i64 = 640;
++        const hi: i64 = 1500;
++        const b = try longpf.blockCall(a, c, lo, hi);
++        try testing.expectEqual(hi - lo, b.args[0].arg.t.shape[0]);
++        try testing.expectEqual(n, b.args[16].arg.i); // or_rows stays full segment height
++        const x8 = b.args[17].arg.t;
++        const xsc = b.args[18].arg.t;
++        try testing.expectEqual(hi - lo, x8.shape[1]);
++        try testing.expectEqual(hi - lo, xsc.shape[1]);
++        try testing.expectEqual(n * 4096, x8.stride[0]);
++        try testing.expectEqual(n, xsc.stride[0]);
++        try testing.expectEqual(lo * 4096, x8.offset - c.args[17].arg.t.offset);
++        try testing.expectEqual(lo * 4, xsc.offset - c.args[18].arg.t.offset);
++    }
++    try testing.expect(fused_exchanged > 0);
++}
++
+ test "TF_DSV41_STREAM_LAZY: no graphed program names the stream scratch; a long segment does" {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+-- 
+2.54.0 (Apple Git-157)
+
