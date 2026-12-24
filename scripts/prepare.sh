@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modified in wojo/dsv41-1214-2x-spark-4m-turbo (2026-12): PF_8K/KV_SPLIT=1 asset & image-hash integration.
+# Modified in wojo/ArcFlash-DSV41-1214-4M-2x-Spark (2026-12): PF_8K/KV_SPLIT=1 asset & image-hash integration.
 # Prepare two DGX Sparks to serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) with upstream TensorFold (ashhart/TensorFold):
 #   1. Preflight: docker, GPU, ssh to WORKER, CX7 link detection
 #   2. Engine image (zig/Dockerfile: tensorfold-dsv41, tf-dsv41, tf-dsv41-token-map, tf-dsv41-assets,

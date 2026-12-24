@@ -14,7 +14,8 @@ def _run_bash(script: str, env_extra: dict[str, str] | None = None) -> subproces
     env = os.environ.copy()
     # Strip any ambient overrides that could leak into config.sh defaults.
     for k in list(env):
-        if k.startswith(("PROFILE", "EXPERT_TOPP", "PF_DENSE_FP8", "GM_FP8", "ADAPT_BYPASS",
+        if k.startswith(("PROFILE", "EXPERT_TOPP", "PF_DENSE_FP8", "GM_FP8", "GM_AHEAD",
+                         "ENGRAM_X8", "ADMIT_READERS", "ADAPT_BYPASS", "EXTRA_TF_ENV",
                          "CUDA_FUSE_DEC", "PREPARED_", "SESSION_", "VISION_", "UNENCRYPTED_",
                          "FABRIC_SYNC_", "MHC_PROJ_", "MHC_DEFER_", "TOOL_GRAMMAR", "TEMPERATURE",
                          "TOP_", "MIN_P", "TF_DSV41_", "POOL_TOKENS", "KV_SPLIT", "KV_MIRROR",
@@ -61,14 +62,22 @@ class ChampionshipProfilesTest(unittest.TestCase):
                 self.assertEqual(env["TF_DSV41_PF_DENSE_FP8"], want["pf_dense"])
                 self.assertEqual(env["TF_DSV41_GM_FP8"], want["gm_fp8"])
                 self.assertEqual(env["TF_DSV41_GM_FP8_V2"], want["gm_v2"])
-                self.assertEqual(env["TF_DSV41_CUDA_FUSE_DEC"], "0")
+                self.assertEqual(env["TF_DSV41_CUDA_FUSE_DEC"], "1")
                 self.assertEqual(env["TF_DSV41_ROUTER_SK"], "0")
                 self.assertEqual(env["TF_DSV41_MHC_PF_FP8_COMM"], "0")
+                self.assertEqual(env["TF_DSV41_GM_AHEAD"], "1")
+                self.assertEqual(env["TF_DSV41_GM_FP8_AHEAD"], "1")
+                self.assertNotIn("TF_DSV41_ENGRAM_X8", env)
+                self.assertEqual(env["TF_DSV41_PREPARED_READERS"], "4")
+                self.assertEqual(env["TF_DSV41_ADMIT_READERS"], "16")
                 self.assertEqual(env["TF_DSV41_POOL_TOKENS"], "4194304")
                 self.assertEqual(env["TF_DSV41_KV_SPLIT"], "1")
                 self.assertEqual(env["TF_DSV41_KV_MIRROR"], "16384")
-                self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.85")
-                self.assertEqual(env["TF_DSV41_PREFILL_DECODE_ROWS"], "2048")
+                self.assertEqual(env["TF_DSV41_PF_WS_FLOOR_GIB"], "3.2")
+                self.assertEqual(env["TF_DSV41_GRAPHS_MAX"], "24")
+                self.assertEqual(env["TF_DSV41_SESSION_RAM_MIB"], "64")
+                self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.92")
+                self.assertEqual(env["TF_DSV41_PREFILL_DECODE_ROWS"], "4096")
                 self.assertEqual(env["TF_DSV41_PREFILL_CONCURRENT"], "6")
                 self.assertEqual(env["TF_DSV41_DRAFT_ATTN_SPLIT_ROWS"], "5")
                 self.assertEqual(env["TF_DSV41_DRAFT_TEMP_SCALE"], "0.7")
@@ -178,6 +187,12 @@ class ChampionshipProfilesTest(unittest.TestCase):
             "ROUTER_SK": "0",
             "TAIL_JOIN": "0",
             "CALIB": "none",
+            "ENGRAM_X8": "1",
+            "GM_AHEAD": "0",
+            "GM_FP8_AHEAD": "0",
+            "PREPARED_READERS": "8",
+            "ADMIT_READERS": "8",
+            "EXTRA_TF_ENV": "TF_CUSTOM_A=1 TF_CUSTOM_B=foo",
         })
         self.assertEqual(env["TF_DSV41_DRAFT_TEMP_SCALE"], "0.7")
         self.assertEqual(env["TF_DSV41_ATTN_SPLIT_P2"], "0")
@@ -195,6 +210,13 @@ class ChampionshipProfilesTest(unittest.TestCase):
         self.assertEqual(env["TF_DSV41_ROUTER_SK"], "0")
         self.assertEqual(env["TF_DSV41_TAIL_JOIN"], "0")
         self.assertEqual(env["TF_DSV41_CALIB"], "none")
+        self.assertEqual(env["TF_DSV41_ENGRAM_X8"], "1")
+        self.assertNotIn("TF_DSV41_GM_AHEAD", env)
+        self.assertNotIn("TF_DSV41_GM_FP8_AHEAD", env)
+        self.assertEqual(env["TF_DSV41_PREPARED_READERS"], "8")
+        self.assertEqual(env["TF_DSV41_ADMIT_READERS"], "8")
+        self.assertEqual(env["TF_CUSTOM_A"], "1")
+        self.assertEqual(env["TF_CUSTOM_B"], "foo")
 
     def test_vision_on_worker_auto_and_sampling_flags_validation(self):
         # Invalid sampling flags must be refused cleanly by start.sh preflight.

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Modified in wojo/dsv41-1214-2x-spark-4m-turbo (v1.6.1+): TensorFold 1ce28b9630 + patches 0001..0191 + pfdense-table.json.
+# Modified in wojo/ArcFlash-DSV41-1214-4M-2x-Spark (v1.1.0): TensorFold 1ce28b9630 + patches 0001..0202 + pfdense-table.json.
 # scripts/prepare.sh supplies this file, pfdense-table.json, and patches-upstream/ as the build context.
 # Both ranks use the same image. Keep PyTorch and Triton for asset generation.
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3

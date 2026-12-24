@@ -1,0 +1,28 @@
+From 6e714e8577b17d6245fff8f76263c78604c2e7af Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Thu, 24 Dec 2026 03:31:07 -0500
+Subject: [PATCH] dsv41: require n >= rewind_min (4096) for extra session marks
+
+Skip extra mid-prompt system marks for short prompts below r.rewind_min (4096),
+matching rewind marks so short multi-turn conversations avoid arbitrary mid-turn
+prefill splits while 8K-256K and 32K prefix-replay prompts keep full 16-row marks.
+---
+ zig/src/families/deepseek_v41/kv/marks.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/kv/marks.zig b/zig/src/families/deepseek_v41/kv/marks.zig
+index f2430b4..e0f6c44 100644
+--- a/zig/src/families/deepseek_v41/kv/marks.zig
++++ b/zig/src/families/deepseek_v41/kv/marks.zig
+@@ -58,7 +58,7 @@ pub fn plan(n: u64, at: u64, limit: u64, final: ?u64, h: Hints, r: Rules, out: *
+     const end: u64 = final orelse (@min(limit, n) / r.grid * r.grid);
+     var cand: [4]?u64 = @splat(null);
+     const sys = systemLen(h);
+-    if (sys > 0) {
++    if (sys > 0 and n >= r.rewind_min) {
+         // the last message start strictly inside the system block: its last system message's own start
+         var last_in: ?u64 = null;
+         for (h.starts) |s| if (s < sys and s > 0) {
+-- 
+2.54.0 (Apple Git-157)
+

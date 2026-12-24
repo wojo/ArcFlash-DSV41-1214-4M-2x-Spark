@@ -778,9 +778,9 @@ class RuntimeMemoryGuardrails(StartRestart):
     def test_safe_runtime_defaults(self):
         m = self.env_map()
         self.assertEqual(m["TF_DSV41_FLOOR_HARD_GIB"], "2.0")
-        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "2.5")
+        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "3.2")
         self.assertEqual(m["TF_DSV41_GRAPH_FLOOR_GIB"], "3.5")
-        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "48")
+        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "24")
         self.assertEqual(m["TF_DSV41_PROGRAMS_MAX"], "64")
         self.assertNotIn("TF_DSV41_DRAFT_GRAPHS_MAX", m)
         # Verified Championship 4M Turbo production defaults
@@ -790,7 +790,7 @@ class RuntimeMemoryGuardrails(StartRestart):
         self.assertEqual(m["TF_DSV41_ATTN_SWA_DIRECT"], "1")
         self.assertEqual(m["TF_DSV41_ENGRAM_POLL"], "1")
         self.assertEqual(m["TF_DSV41_BATCH_SHORT"], "512")
-        self.assertEqual(m["TF_DSV41_PREFILL_SHARE"], "0.85")
+        self.assertEqual(m["TF_DSV41_PREFILL_SHARE"], "0.92")
         self.assertEqual(m["TF_DSV41_PREFILL_CONCURRENT"], "6")
         self.assertEqual(m["TF_DSV41_PREFILL_OLDEST_PCT"], "0")
         self.assertEqual(m["TF_DSV41_PF_OVERLAP"], "0")

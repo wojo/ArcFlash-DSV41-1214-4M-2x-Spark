@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modified in wojo/dsv41-1214-2x-spark-4m-turbo (2026-12): HOME=/cache digest persistence, vision_proxy.py launch, VISION_PORT <= 65534 guard.
+# Modified in wojo/ArcFlash-DSV41-1214-4M-2x-Spark (2026-12): HOME=/cache digest persistence, vision_proxy.py launch, VISION_PORT <= 65534 guard.
 # Serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) on two DGX Sparks with upstream TensorFold (ashhart/TensorFold):
 #   - Rank 0 (this Spark): tensorfold-dsv41 serve /model ... (OpenAI/Anthropic API on PORT)
 #   - Rank 1 (WORKER):     tf-dsv41 follow /model /assets

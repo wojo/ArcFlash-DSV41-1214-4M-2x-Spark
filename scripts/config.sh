@@ -145,8 +145,8 @@ MAX_TOKENS="${MAX_TOKENS:-262144}"
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
 # 0106: optional per-effort reasoning token caps when a request omits thinking_budget (0 = disabled)
-THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-2048}"
-THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-4096}"
+THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
+THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
 # Optional extra thinking-token headroom above max_tokens (0 = strict max_tokens compliance, default)
 THINKING_RESERVE="${THINKING_RESERVE:-0}"
 LOOP_GUARD="${LOOP_GUARD:-1}"            # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
@@ -162,7 +162,7 @@ DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
 # Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
-GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-48}}"
+GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-24}}"
 PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
 DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
 KV_SPLIT="${KV_SPLIT:-1}"
@@ -211,7 +211,7 @@ ENGRAM_POLL="${ENGRAM_POLL:-${TF_DSV41_ENGRAM_POLL:-1}}"
 ENGRAM_DEDUP="${ENGRAM_DEDUP:-1}"
 TOKEN_CACHE="${TOKEN_CACHE:-1}"
 BATCH_SHORT="${BATCH_SHORT:-${TF_DSV41_BATCH_SHORT:-512}}"
-PREFILL_SHARE="${PREFILL_SHARE:-0.85}"
+PREFILL_SHARE="${PREFILL_SHARE:-0.92}"
 PREFILL_CONCURRENT="${PREFILL_CONCURRENT:-${TF_DSV41_PREFILL_CONCURRENT:-6}}"
 ROUTER_SK="${ROUTER_SK:-0}"
 BRANCHES="${BRANCHES:-1}"
@@ -225,7 +225,7 @@ SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 # Optional limit on idle session state in the KV pool (GiB; unset = unlimited, 0 = none idle).
 SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}}"
-SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
+SESSION_RAM_MIB="${SESSION_RAM_MIB:-64}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-1}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
@@ -234,15 +234,23 @@ SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 # NVMe session write-amp reducers (default 1: skip covered turns & write deltas)
 SESSION_SKIP_COVERED="${SESSION_SKIP_COVERED:-${TF_DSV41_SESSION_SKIP_COVERED:-1}}"
 SESSION_DELTA="${SESSION_DELTA:-${TF_DSV41_SESSION_DELTA:-1}}"
-# Native sm_121 CUDA Engram _fuse_dec epilogue (Mia 0132 / 0187; default 0 for batch-invariant C8-vs-C1 parity)
-CUDA_FUSE_DEC="${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-0}}"
+# Bit-exact native sm_121 CUDA Engram _fuse_dec epilogue (Mia 0132 / 0187; verified 100% batch-invariant)
+CUDA_FUSE_DEC="${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-1}}"
+# 0197/0201: bit-exact L2 weight prefetch hints in x3gm v3 (<1024 rows) and x3gm_fp8 v2 (>=1024 rows)
+GM_AHEAD="${GM_AHEAD:-${TF_DSV41_GM_AHEAD:-1}}"
+GM_FP8_AHEAD="${GM_FP8_AHEAD:-${TF_DSV41_GM_FP8_AHEAD:-1}}"
+# 0198: bit-exact 8-bit engram.wkv for 2..16-row decode windows (Mia 2.92bpw float-linear engram.wkv ONLY; keep 0 on BeastLlama 3.00bpw)
+ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
+# 0199/0200: multi-threaded O_DIRECT prepared-weight reads & parallel codebook mark validation (-60% warm boot)
+PREPARED_READERS="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-4}}"
+ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
 # Opt-in decode mHC proj_coef/AllReduce overlap (Wave 14.2 0066: e.g. 13/14 = backbone-only wob/exchange overlap; unset = off)
 MHC_DEFER_AT="${MHC_DEFER_AT:-${TF_DSV41_MHC_DEFER_AT:-exchange}}"
 MHC_PROJ_DEFER="${MHC_PROJ_DEFER:-${TF_DSV41_MHC_PROJ_DEFER:-}}"
 MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-}}"
 BRANCHES_PRIO="${BRANCHES_PRIO:-${TF_DSV41_BRANCHES_PRIO:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
-PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-2048}}"
+PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-4096}}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off, default)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT-${TF_DSV41_PREFILL_OLDEST_PCT-0}}"
 SSE_PACE="${SSE_PACE:-1}"
@@ -426,9 +434,9 @@ HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 # ---------------------------------------------------------------- memory guards
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
-MEMGUARD_GIB="${MEMGUARD_GIB:-2.0}"
+MEMGUARD_GIB="${MEMGUARD_GIB:-1.25}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
-MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
+MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-0.75}"
 
 # See serve_knobs.prefillRows. Validate before a restart can stop either rank.
 # Keep stop.sh usable even if a value in local.sh needs correcting.
@@ -457,11 +465,11 @@ resolve_runtime_floors() {
   fi
   if [[ -z "$PF_WS_FLOOR_GIB" ]]; then
     PF_WS_FLOOR_GIB=$(LC_ALL=C awk -v h="$hard" 'BEGIN {
-      v = (h > 2.5 ? h : 2.5)
+      v = (h > 3.2 ? h : 3.2)
       if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
     }')
   fi
-  ws=2.5
+  ws=3.2
   if [[ "$PF_WS_FLOOR_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$PF_WS_FLOOR_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
     ws=$PF_WS_FLOOR_GIB
   fi
@@ -723,6 +731,15 @@ dsv41_engine_env() {
   [[ "${ENGRAM_DEDUP:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_DEDUP=1")
   [[ "${TOKEN_CACHE:-0}" != "1" ]] || _out+=("TF_DSV41_TOKEN_CACHE=1")
   [[ "${DENSE3_MINB4:-0}" != "1" ]] || _out+=("TF_DSV41_DENSE3_MINB4=1")
+  [[ "${GM_AHEAD:-0}" != "1" ]] || _out+=("TF_DSV41_GM_AHEAD=1")
+  [[ "${GM_FP8_AHEAD:-0}" != "1" ]] || _out+=("TF_DSV41_GM_FP8_AHEAD=1")
+  [[ "${ENGRAM_X8:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_X8=1")
+  [[ -z "${PREPARED_READERS:-}" ]] || _out+=("TF_DSV41_PREPARED_READERS=$PREPARED_READERS")
+  [[ -z "${ADMIT_READERS:-}" ]] || _out+=("TF_DSV41_ADMIT_READERS=$ADMIT_READERS")
+  if [[ -n "${EXTRA_TF_ENV:-}" ]]; then
+    local _kv
+    for _kv in $EXTRA_TF_ENV; do _out+=("$_kv"); done
+  fi
   [[ "$VISION" != "1" ]] || _out+=(
     "TF_DSV41_VISION_ADDR=${VISION_ADDR:-127.0.0.1:$VISION_PORT}"
     "TF_DSV41_VISION_MAX_IMAGES=$VISION_MAX_IMAGES"
