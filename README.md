@@ -4,17 +4,21 @@
 
 **Follow [@rwojo on X](https://x.com/rwojo)** for live 2× DGX Spark benchmark drops, TensorFold CUDA kernel experiments, and new release updates — or reach out on [GitHub (`@wojo`)](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark)!
 
-**ArcFlash · `#1` Overall ReceiptBench `v0.8` · `#1` SparkModelBench v2 Serving Subtotal & `#1` TensorFold · DeepSeek-V4.1-Flash-1214 EXL3 on 2× DGX Spark / GB10 · Pure `4.0M` FP8 MLA KV + Simultaneous Vision · `202` Clean Patches**
+**ArcFlash · LIVE `#1` Overall ReceiptBench `v0.8` · `#1` SparkModelBench v2 Serving Subtotal (`52.79/75`) & `#3` Overall (`76.63` UNPRUNED `12/12` RAW) · DeepSeek-V4.1-Flash-1214 EXL3 on 2× DGX Spark / GB10 · Pure `4.0M` FP8 MLA KV + Simultaneous Vision · `202` Clean Patches**
 
 > ### Our Goal & Engineering Ethos
 > **Push 2× NVIDIA DGX Spark (GB10) running DeepSeek-V4.1-Flash-1214 to `#1` real-world serving speed, `#1` tail-latency smoothness, AND verified `4.0M` context capacity with simultaneous GPU vision and ZERO quality compromises — pure `4.0M` FP8 MLA KV (no 4-bit KV), zero Coal4/Coal6 shortcuts, full unpruned `6/6` exact-routing presets, and `100%` batch-invariant arithmetic across BOTH `BeastLlama 3.00 bpw` (8-bit head/shared/dense) and `Mia 2.92 bpw` checkpoints on a single unified image.**
 >
 > **Built through `202` stacked patches and dozens of controlled A/B kernel, scheduler, RoCE, memory-layout, and quantization experiments** — keeping only changes verified across fidelity, 2-hop needle, concurrency, `4.0M`+Vision soak, and batch-parity gates, and rejecting lossy or racy shortcuts (4-bit KV, Coal4/Coal6, `MHC_PROJ_DEFER` side-stream races, and `ROUTER_SK=1` parity drift).
 >
-> **Verified Results (Pending Official Leaderboard Submissions):**
-> - **ReceiptBench `0.4.0` / ReceiptIndex `v0.8` (`spark-2x`):** **`#1 OVERALL` on ALL THREE full boards — `86.90` Full `bundle/2` (`+1.29` over `#2 c66a`), `86.28` Shared Board (`+0.19`), and `84.13` `no_think` Full `bundle/2` (`+0.08`)**, winning **all 4 pillars** (`Quality & Safety`, `Smoothness & Tail`, `Speed`, `Long Context`) with **`46/46 PASS`**, `level: valid`, **`100.00%` `batch_parity` (`277/277`, `kl = 0.0`)**, **`3/3` `vision` VERIFIED**, **pure FP8 MLA KV** (zero 4-bit KV), and **unpruned `6/6` `--routing-exact`**.
-> - **SparkModelBench v2 / SparkIndex 2.3 (`TP=2 · 256 GB`, live `9705e4d`):** **`#1 OVERALL` Serving Subtotal (`52.39/75` Mia `turbo`, `#2` `52.28/75` UNPRUNED `6/6` Mia `quality` — both ahead of Flare `52.04`/`51.92` and `PLI Labs 1214` `51.82`)**, **`#1` TensorFold / Pure FP8 EXL3 (`75.59` `#3` overall & `75.28` UNPRUNED `6/6` `#4` overall — both beating `PLI Labs 1214` `74.92`)**, and **`#1` BeastLlama (`74.41` & `73.35` — both beating `BeastLlama c66a` `73.17`)**. Delivers `4.0×` the KV pool (`4.0M` pure FP8), `20.0 / 20.0` Fidelity, up to `5,903 tok/s` cold prefill, `905K tok/s` (`0.29 s`) warm `256K` replay, `61.4` prose / `89.8` code / `124.6` structured decode, `166.6 tok/s` `C=8`, and **`41.9 s` warm restarts (`-60%`)**. *(Flare's `76.82`/`76.74` totals use sub-2.7bpw QAD + NVFP4 latent KV and Protocol-4 manual `10→12` quality regrades; on raw `11/12` `T=0` runs and the 75-point Serving Subtotal, ArcFlash leads the field.)*
-> - **Verified `4.0M` Pure FP8 KV + Full `PF_8K` + Simultaneous Active GPU Vision:** Empirically stress-tested on dedicated 2× DGX Sparks up to **`3,946,976` simultaneous live KV tokens (`94.1%` of `4.0M`)** with mid-flight Vision wakeups (`4/4` passkeys + `2/2` Vision, **`3,826.2 tok/s`** aggregate, `>= 2.62 GiB` min free RAM) and worst-case `1,004,564`-token `PF_8K` + `t+15s` Vision race (`2/2` passkeys + `1/1` Vision, `>= 2.22 GiB` min free RAM) — **`0` memguard dips, `0` restarts, `0` errors**.
+> **Verified Official Results:**
+> - **ReceiptBench `0.4.0` / ReceiptIndex `v0.8` (`spark-2x` — [LIVE Harness-valid PR #19](https://huggingface.co/datasets/receiptbench/results/discussions/19)):** **`#1 OVERALL` LIVE on ALL THREE full boards — `86.90` Full `bundle/2` (`+1.29` over `#2 c66a`), `86.28` Shared Board (`+0.19`), and `84.13` `no_think` Full `bundle/2` (`+0.08`)**, winning **all 4 pillars** (`Quality & Safety`, `Smoothness & Tail`, `Speed`, `Long Context`) with **`46/46 PASS`**, `level: valid`, **`100.00%` `batch_parity` (`277/277`, `kl = 0.0`)**, **`3/3` `vision` VERIFIED**, **pure FP8 MLA KV** (zero 4-bit KV), and **unpruned `6/6` `--routing-exact`**.
+> - **SparkModelBench v2 / SparkIndex 2.3 (`TP=2 · 256 GB`, Protocol 4 `818ce278` — [PR #196](https://github.com/Enntity/sparkmodelbench/pull/196)):**
+>   - **`#3` Overall (`76.63`) — `Mia 2.92bpw · quality 6/6` (100% UNPRUNED, `12/12` RAW Quality!)** — only `0.19` shy of `#1` Flare (`76.82`), beating pruned `PLI Labs 1214` (`74.90`) by **`+1.73` full points**!
+>   - **`#4` Overall (`75.99`) & `#1 OVERALL` Serving Subtotal (`52.79/75`) — `Mia 2.92bpw · turbo`** — beating Flare (`51.99`) by **`+0.80`** and PLI Labs (`51.80`) by **`+0.99`** on Serving (`27.34 s` C4, `91.4` code, `166.7` `C=8`).
+>   - **`#6` (`74.74`, `12/12` RAW!) & `#7` (`74.32`) — `BeastLlama 3.00bpw` (`quality 6/6` & `turbo`) — BOTH with `6/6` Full Features verified (`text`, `chat`, `tools`, `reasoning`, `1,048,575`-token `context`, `vision`)**, beating `BeastLlama c66a` (`73.12`) by **`+1.62`** / **`+1.20`**.
+>   - *(Flare's `76.82`/`76.79` totals use sub-2.7bpw QAD + NVFP4 latent KV and Protocol-4 `10→12` regrades; ArcFlash leads the entire `TP=2` field on Serving Subtotal `52.79/75` and unpruned EXL3 `76.63`.)*
+> - **Verified `4.0M` Pure FP8 KV + Full `PF_8K` + Simultaneous Active GPU Vision:** Empirically stress-tested on dedicated 2× DGX Sparks up to **`3,946,976` simultaneous live KV tokens (`94.1%` of `4.0M`)** with mid-flight Vision wakeups (`4/4` needle recall + `2/2` Vision, **`3,826.2 tok/s`** aggregate, `>= 2.62 GiB` min free RAM) and worst-case `1,004,564`-token `PF_8K` + `t+15s` Vision race (`2/2` needle recall + `1/1` Vision, `>= 2.22 GiB` min free RAM) — **`0` memguard dips, `0` restarts, `0` errors**.
 
 ### Standing on Giant Shoulders (Base Recipe & Full Upstream Credits)
 
@@ -43,17 +47,17 @@ All four presets share the same strictly non-lossy serving core:
 
 Switch profiles cleanly in one command with `./scripts/switch.sh <turbo|quality|balanced|strict>` (zero image rebuild; clears stale overrides in `scripts/local.sh`):
 
-| Profile | Routing / Prefill | Live SMB `9705e4d` (Total / Srv) | Best For |
+| Profile | Routing / Prefill | Protocol 4 SMB (Total / Srv / Qual) | Best For |
 |---|---|---:|---|
-| **`turbo`** *(default)* | `top-p 0.85` · FP8 PF (`>=1024`) | **`75.59` / `52.39`** *(Mia)* · **`74.41` / `51.21`** *(BeastL)* | Everyday speed & `#1` Serving Subtotal |
-| **`quality`** | **Unpruned 6/6** · FP8 PF (`>=1024`) | **`75.28` / `52.28`** *(Mia)* · **`73.35` / `50.15`** *(BeastL)* | Exact 6/6 routing, `#1` ReceiptBench (`86.90`) |
+| **`turbo`** *(default)* | `top-p 0.85` · FP8 PF (`>=1024`) | **`75.99` / `52.79` (`#1`)** *(Mia)* · **`74.32` / `51.22`** *(BeastL `6/6` Caps)* | Peak serving speed (`91.4` code, `27.3s` C4, `166.7` C8) |
+| **`quality`** | **Unpruned 6/6** · FP8 PF (`>=1024`) | **`76.63` (`12/12`!)** *(Mia)* · **`74.74` (`12/12`! `6/6` Caps)** *(BeastL)* | Exact 6/6 routing, `#3` SMB & LIVE `#1` ReceiptBench (`86.90`) |
 | **`balanced`** | `top-p 0.90` · FP8 PF (`>=1024`) | *middle ground* | Light pruning (`top-p 0.90`) |
 | **`strict`** | **Unpruned 6/6** · **Pure FP16/BF16 PF** | *zero-FP8 prefill* | Strict BF16/FP16 prefill parity |
 
 ![Prompt Fidelity Delta NLL](images/fidelity_delta_nll.png)
 
 > **Full precision disclosure:**
-> - **`EXPERT_TOPP=0.85`** (`PROFILE=turbo`, inherited from Mia/jayleaton) prunes low-mass routed experts during decode for `+5–9%` throughput; **`PROFILE=quality`** disables it completely (`EXPERT_TOPP=""`, full 6/6 routed experts) and **still beats `PLI Labs 1214` (`75.28` vs `74.92`) and holds `#2` overall Serving Subtotal (`52.28/75`) on Mia `2.92 bpw`**, while on **BeastLlama `3.00 bpw`** it **beats `BeastLlama c66a` on total score (`73.35` vs `73.17`) and every serving pillar (`50.15` vs `49.27`)** and takes **`#1 OVERALL` on ReceiptBench `v0.8` (`86.90` / `86.28`)**.
+> - **`EXPERT_TOPP=0.85`** (`PROFILE=turbo`, inherited from Mia/jayleaton) prunes low-mass routed experts during decode for `+5–9%` throughput (`52.79/75` `#1` Serving Subtotal); **`PROFILE=quality`** disables it completely (`EXPERT_TOPP=""`, full 6/6 routed experts) and **scores `12/12` RAW Quality on BOTH Mia (`76.63`, `#3` overall, `+1.73` over `PLI Labs 1214`) AND BeastLlama (`74.74`, `6/6` Full Features, `+1.62` over `c66a`)**, while taking **LIVE `#1 OVERALL` on ReceiptBench `v0.8` (`86.90` / `86.28`)**.
 > - **`PF_DENSE_FP8=1` + `GM_FP8=1` + `RG_TC=1`** apply E4M3/BF16 Tensor Cores only to `>= 1024`-row prefill chunks (patch `0196`; all decode and short batches `< 1024` rows stay full EXL3/FP16). Set **`PROFILE=strict`** (`PF_DENSE_FP8=0`, `GM_FP8=0`) for pure FP16/BF16 prefill with zero rebuild.
 
 ---
@@ -88,37 +92,39 @@ All four full, unedited 7-lane runs pass `15/15` decode gates, `24/24` 2-hop nee
 
 ---
 
-### All `TP=2 · 256 GB` DeepSeek-V4.1-Flash Standings (Official `leaderboard/build.py` @ `9705e4d`)
+### All `TP=2 · 256 GB` DeepSeek-V4.1-Flash Standings (Protocol 4 `818ce278` · [PR #196](https://github.com/Enntity/sparkmodelbench/pull/196))
 
-Scores below are from running all 4 `v1.1.0` (`0001..0202`) configurations alongside all 8 live public `TP=2 · 256 GB` peers in a single `leaderboard/build.py` pass against SparkModelBench commit `9705e4d` (note: Flare's `12/12` quality scores include Protocol-4 manual regrades from raw `10/12`; **on the 75-point Serving Subtotal, ArcFlash Mia `turbo` (`52.39`) and unpruned `6/6` Mia `quality` (`52.28`) rank `#1` and `#2` overall**):
+Scores below are from running all 4 fresh **Protocol 4 (`818ce278`)** `ArcFlash v1.1.0` (`97a5c05`) configurations alongside all 8 live public `TP=2 · 256 GB` peers in a single `leaderboard/build.py` pass against SparkModelBench `02b4579` (`0` cached tokens on all 32 first needle queries; both BeastLlama profiles verified **`6/6` Full Features**):
 
 | Rank | Build / Config | Precision / KV / Pool | Total | Srv /75 | Qual | Fidel | C4 | PF | Dec | Conc | 128K PF | C=8 Agg | C4 Wall |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `#1` | Flare v0.7.5+ (TrellisMX v5 DUO) | *Reduced* `2.35 bpw` QAD · NVFP4 KV | 76.82 | 51.92 | 24.9 *(P4 10→12)* | 20.0 | 13.2 | 9.1 | 5.9 | 3.8 | 7,298 | 160.1 | 25.75 s |
-| `#2` | Flare main (TrellisMX v7 QAD) | *Reduced* `2.65 bpw` QAD · NVFP4 KV | 76.74 | 52.04 | 24.7 *(P4 10→12)* | 20.0 | 13.0 | 9.2 | 6.0 | 3.8 | 7,456 | 158.0 | 26.45 s |
-| **`#3`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · Mia `2.92bpw` · `turbo`)* | Full `2.92 bpw` · **FP8 KV · `4.0M`** *(top-p `0.85`)* | **75.59** | **52.39 `#1`** | **23.2** *(11/12)* | **20.0** | **12.5** | **8.2** | **7.5** | **4.2** | **5,830** | **166.6** | **28.51 s** |
-| **`#4`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · Mia `2.92bpw` · `quality` 6/6)* | Full `2.92 bpw` · **FP8 KV · `4.0M`** *(unpruned 6/6)* | **75.28** | **52.28 `#2`** | **23.0** *(11/12)* | **20.0** | **12.4** | **8.5** | **7.4** | **4.0** | **5,842** | **161.9** | **28.70 s** |
-| `#5` | PLI Labs 1214 (Mia `v1.6.1`) | Full `2.92 bpw` · FP8 KV *(top-p `0.85`)* | 74.92 | 51.82 | 23.1 *(11/12)* | 19.8 | 11.7 | 8.0 | 7.9 | 4.3 | 4,987 | 173.0 | 32.29 s |
-| **`#6`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · BeastL `3.00bpw` · `turbo`)* | Full `3.00 bpw` 8b · **FP8 KV · `4.0M`** *(top-p `0.85`)* | **74.41** | **51.21** | **23.2** *(11/12)* | **20.0** | **12.1** | **8.2** | **7.1** | **3.8** | **5,122** | **157.0** | **30.39 s** |
-| **`#7`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · BeastL `3.00bpw` · `quality` 6/6)* | Full `3.00 bpw` 8b · **FP8 KV · `4.0M`** *(unpruned 6/6)* | **73.35** | **50.15** | **23.2** *(11/12)* | **20.0** | **11.9** | **8.0** | **6.8** | **3.5** | **5,120** | **141.7** | **31.37 s** |
-| `#8` | BeastLlama c66a (TensorFold) | `2.96 bpw` · *Reduced* 4-bit KV · `1.05M` | 73.17 | 49.27 | 23.9 *(12/12 xhigh)* | 20.0 | 11.4 | 7.8 | 6.7 | 3.4 | 4,335 | 138.2 | 33.93 s |
-| `#9` | RAD v0.90.0 | `3.0 bpw` · *Lossy* Coal6 · FP16 KV | 71.20 | 48.20 | 23.0 *(11/12)* | 19.5 | 9.3 | 6.9 | 7.3 | 5.3 | 2,000 | 212.8 | 56.58 s |
-| `#10` | BeastLlama Phase 17 T5 | *Reduced* `2.16 bpw` · 3b Attn · Coal4 | 63.54 | 43.74 | 19.8 *(10/12)* | 15.1 | 8.3 | 4.9 | 11.6 | 4.0 | 2,354 | 161.9 | 51.47 s |
-| `#11` | MiaAI-Lab v1.4 *(upstream ref)* | `2.92 bpw` · FP8 KV · `1.5M` | 57.45 | 36.45 | 21.0 *(10/12)* | 15.6 | 8.6 | 2.2 | 7.0 | 3.0 | *unverif.* | 111.0 | 44.43 s |
-| `#12` | spark-ds41f-1214 (Native) | Native FP8+MXFP4 · `262K` | 55.35 | 35.05 | 20.3 *(11/12)* | 20.0 | 5.6 | 5.9 | 2.7 | 0.8 | 3,996 | 29.0 | 97.07 s |
+| `#2` | Flare main (TrellisMX v7 QAD) | *Reduced* `2.65 bpw` QAD · NVFP4 KV | 76.79 | 51.99 | 24.8 *(P4 10→12)* | 20.0 | 13.0 | 9.2 | 6.0 | 3.8 | 7,456 | 158.0 | 26.45 s |
+| **`#3`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · Mia `2.92bpw` · `quality` 6/6)* | Full `2.92 bpw` · **FP8 KV · `4.0M`** *(unpruned 6/6)* | **76.63** | **51.83** | **24.8** *(12/12 RAW)* | **20.0** | **12.4** | **8.4** | **6.9** | **4.1** | **5,620** | **163.5** | **28.64 s** |
+| **`#4`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · Mia `2.92bpw` · `turbo`)* | Full `2.92 bpw` · **FP8 KV · `4.0M`** *(top-p `0.85`)* | **75.99** | **52.79 `#1`** | **23.2** *(11/12)* | **20.0** | **12.7** | **8.3** | **7.5** | **4.2** | **5,616** | **166.7** | **27.34 s** |
+| `#5` | PLI Labs 1214 (Mia `v1.6.1`) | Full `2.92 bpw` · FP8 KV *(top-p `0.85`)* | 74.90 | 51.80 | 23.1 *(11/12)* | 19.8 | 11.7 | 8.0 | 7.9 | 4.3 | 4,987 | 173.0 | 32.29 s |
+| **`#6`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · BeastL `3.00bpw` · `quality` 6/6 · `6/6` Caps)* | Full `3.00 bpw` 8b · **FP8 KV · `4.0M`** *(unpruned 6/6)* | **74.74** | **50.04** | **24.7** *(12/12 RAW)* | **20.0** | **11.7** | **8.1** | **6.8** | **3.5** | **4,901** | **142.8** | **32.63 s** |
+| **`#7`** | **`ArcFlash-DSV41-1214-4M-2x-Spark`** *(`v1.1.0` · BeastL `3.00bpw` · `turbo` · `6/6` Caps)* | Full `3.00 bpw` 8b · **FP8 KV · `4.0M`** *(top-p `0.85`)* | **74.32** | **51.22** | **23.1** *(11/12)* | **20.0** | **12.1** | **8.1** | **7.2** | **3.8** | **4,891** | **155.4** | **30.13 s** |
+| `#8` | BeastLlama c66a (TensorFold) | `2.96 bpw` · *Reduced* 4-bit KV · `1.05M` | 73.12 | 49.32 | 23.8 *(12/12 xhigh)* | 20.0 | 11.4 | 7.8 | 6.7 | 3.4 | 4,335 | 138.2 | 33.93 s |
+| `#9` | RAD v0.90.0 | `3.0 bpw` · *Lossy* Coal6 · FP16 KV | 71.21 | 48.21 | 23.0 *(11/12)* | 19.5 | 9.3 | 6.9 | 7.3 | 5.3 | 2,000 | 212.8 | 56.58 s |
+| `#10` | BeastLlama Phase 17 T5 | *Reduced* `2.16 bpw` · 3b Attn · Coal4 | 63.57 | 43.77 | 19.8 *(10/12)* | 15.1 | 8.3 | 4.9 | 11.6 | 4.0 | 2,354 | 161.9 | 51.47 s |
+| `#11` | MiaAI-Lab v1.4 *(upstream ref)* | `2.92 bpw` · FP8 KV · `1.5M` | 57.43 | 36.53 | 20.9 *(10/12)* | 15.6 | 8.6 | 2.2 | 7.0 | 3.0 | *unverif.* | 111.0 | 44.43 s |
+| `#12` | spark-ds41f-1214 (Native) | Native FP8+MXFP4 · `262K` | 55.32 | 35.02 | 20.3 *(11/12)* | 20.0 | 5.6 | 5.9 | 2.7 | 0.8 | 3,996 | 29.0 | 97.07 s |
 
-### Head-to-Head: BeastLlama `3.00 bpw` vs. Mia `2.92 bpw` on `ArcFlash` (`v1.1.0`)
+### Head-to-Head: BeastLlama `3.00 bpw` vs. Mia `2.92 bpw` on `ArcFlash` (`v1.1.0` Protocol 4)
 
 | Metric | **BeastLlama `3.00 bpw` `turbo`** | **BeastLlama `3.00 bpw` `quality` (6/6)** | **Mia `2.92 bpw` `turbo`** (`ENGRAM_X8=1`) | **Mia `2.92 bpw` `quality` (6/6)** (`ENGRAM_X8=1`) |
 |---|---:|---:|---:|---:|
 | **Prompt Fidelity ΔNLL (Short / 32K)** | **`+0.0033` / `+0.0042`** *(4× tighter!)* | **`+0.0033` / `+0.0042`** *(4× tighter!)* | `+0.0131` / `+0.0062` | `+0.0131` / `+0.0062` |
-| **2-Hop Needles (`16K–128K`)** | **`24 / 24`** | **`24 / 24`** | **`24 / 24`** | **`24 / 24`** |
-| **C=1 Decode (Prose / Code / Struct)** | **`58.8`** / **`81.6`** / **`113.5`** | **`57.0`** / **`78.2`** / **`104.8`** | `55.6` / **`89.8`** / **`124.6`** | **`61.4`** / `83.1` / `116.1` |
-| **Cold Prefill (`64K / 128K / 256K`)** | `5,134` / `5,122` / `5,066` | `5,084` / `5,120` / `5,052` | `5,800` / `5,830` / `5,744` | **`5,903`** / **`5,842`** / `5,700` |
-| **Warm Replay (`256K` TTFT / Rate)** | `0.29 s` (`898K tok/s`) | **`0.29 s` (`905K tok/s`)** | `0.30 s` (`871K tok/s`) | `0.31 s` (`855K tok/s`) |
-| **Staggered C4 (Wall / Max Gap)** | `30.39 s` / `1.21 s` (`3.0/3.0`) | `31.37 s` / `1.23 s` (`3.0/3.0`) | **`28.51 s`** / `1.45 s` (`3.0/3.0`) | `28.70 s` / **`1.10 s`** (`3.0/3.0`) |
-| **Concurrency (`C=8` Aggregate)** | `157.0 tok/s` | `141.7 tok/s` | **`166.6 tok/s`** | `161.9 tok/s` |
-| **Warm Restart Load Time (`0199`+`0200`)** | **`41.2 s`** (`-60%`) | **`41.9 s`** (`-60%`) | `78 s` | `78 s` |
+| **Protocol 4 Quality (RAW `T=0`)** | `11 / 12` | **`12 / 12` RAW PASS** | `11 / 12` | **`12 / 12` RAW PASS** |
+| **2-Hop Needles (`16K–128K`)** | **`24 / 24`** *(cold)* | **`24 / 24`** *(cold)* | **`24 / 24`** *(cold)* | **`24 / 24`** *(cold)* |
+| **C=1 Decode (Prose / Code / Struct)** | **`59.2`** / `82.5` / `113.9` | `58.4` / `77.4` / `104.9` | `56.2` / **`91.4`** / **`123.2`** | `52.8` / `81.1` / `115.7` |
+| **Cold Prefill (`64K / 128K / 256K`)** | `4,898` / `4,891` / `4,783` | `4,907` / `4,901` / `4,809` | `5,599` / `5,616` / `5,517` | **`5,645`** / **`5,620`** / **`5,518`** |
+| **Warm Replay (`256K` TTFT / Rate)** | `0.33 s` (`794K tok/s`) | `0.33 s` (`799K tok/s`) | **`0.32 s` (`823K tok/s`)** | `0.33 s` (`803K tok/s`) |
+| **Staggered C4 (Wall / Max Gap)** | `30.13 s` / `1.10 s` (`3.0/3.0`) | `32.63 s` / `1.15 s` (`3.0/3.0`) | **`27.34 s`** / **`0.98 s`** (`3.0/3.0`) | `28.64 s` / **`0.98 s`** (`3.0/3.0`) |
+| **Concurrency (`C=8` Aggregate)** | `155.4 tok/s` | `142.8 tok/s` | **`166.7 tok/s`** | `163.5 tok/s` |
+| **Verified Capabilities (`capabilities.json`)** | **`6 / 6` Full Features** | **`6 / 6` Full Features** | `4 / 6` *(0130/0196 tail note)* | `5 / 5` *(context skipped)* |
+| **Warm Restart Load Time (`0199`+`0200`)** | **`41.5 s`** (`-60%`) | **`41.6 s`** (`-60%`) | `48.7 s` | `48.7 s` |
 
 ---
 
