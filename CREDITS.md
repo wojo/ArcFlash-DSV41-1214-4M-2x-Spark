@@ -1,6 +1,13 @@
 # Credits & Attribution
 
-**`wojo/ArcFlash-DSV41-1214-4M-2x-Spark`** (`v1.1.0`, Apache-2.0) builds on [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark), and [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.2`–`v1.6.1+`), layering our `4.0M` pure FP8 `KV_SPLIT=1` stack, BeastLlama `8-bit` `k2=16` `.lanes`, and `v1.0.0`–`v1.1.0` patches (`0001..0202`). Everything here stands on the shoulders of the open-source engineers below:
+**`wojo/ArcFlash-DSV41-1214-4M-2x-Spark`** (`v1.2.0`, Apache-2.0) builds on [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark), [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.2`-`v1.6.1+`), and [`ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2`](https://github.com/ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2) (PLI Labs), layering our `4.0M` pure FP8 `KV_SPLIT=1` stack, BeastLlama `8-bit` `k2=16` `.lanes` + `DS_HEAD2` support, `Plus-Ten 2.8bpw` support, and `v1.0.0`-`v1.2.0` patches (`0001..0220`). Everything here stands on the shoulders of the open-source engineers below:
+
+## v1.2.0 Additional Upstream & Checkpoint Credits (`0203..0220`)
+
+- **[PLI Labs (`ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2`)](https://github.com/ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2)** (Apache-2.0): Upstream kernel and runtime optimizations adapted and extended for `4.0M` `KV_SPLIT=1`, native vision, and `k2=16` 8-bit heads across `0204..0219` (`PLAN_DRAW`, `ATTN_WRITE`, `ATTN_WRITE_FEW`, `ROUTER_WIDE`, `ROUTER_ROUND`, `ROUTER_OWN`, `SEARCH_FIRST`, `ENGRAM_CPU`/`SPIN_US`, `X3LD_EPI` `PD_GU`/`GU_WIDE`/`GU_FILL`, `ENDING_FIRST`/`DEBT_BOUND`, `FATE_THREADS`/`CALIB=measure`, 4-bit `PF_DENSE_FP8`, `SHORT_JOIN`, stream-ordered workspace clears, `DS_HEAD2`, and `IX_WP_KERNEL`).
+- **[`Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw`](https://huggingface.co/Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw)**: High-fidelity `2.8bpw` EXL3 checkpoint (`1.30574` short NLL, tighter than `2.92bpw` `1.30857`) unlocked on `ArcFlash v1.2.0` via 4-bit `K2=8` `PF_DENSE_FP8` (`0215`) and `DS_HEAD2` (`0218`).
+- **`MiaAI-Lab` PR `#331` (`0147`)**: Single-pass `replySpans` opener scan (`0220`) cutting multi-turn prompt parsing overhead from `O(turns x len)` to `O(len)`.
+- **`ajbmachon` (`TensorFold 79e082b8ae`)**: Immediate `k4Leave` workspace release on mid-prefill cancel (`0211`).
 
 ## Core Engine & Kernel Stacks
 

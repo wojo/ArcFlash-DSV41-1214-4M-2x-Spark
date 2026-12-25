@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-25 (`ArcFlash v1.2.0`)
+
+**Double `#1 OVERALL` on BOTH SparkModelBench v2 (`TP=2`, `77.85`) and ReceiptBench v0.8 (`spark-2x`, `87.13` Full / `86.49` Shared at full `4.0M` pure FP8 KV).** `+18` stacked patches (`0203..0220`, `220` total) on one unified Docker image (`tensorfold-dsv41:dsv41-mul1-tp2-stage3-ceec6a3fe710`) supporting `BeastLlama 3.00bpw`, `Plus-Ten 2.8bpw`, and `Mia 2.92bpw` with zero 4-bit KV, zero Coal4/Coal6, and active GPU vision.
+
+### Engine & Kernel Highlights (`0203..0220`)
+- **`0218` `DS_HEAD2=1` & `0219` `IX_WP_KERNEL=1`:** Two-step DSpark output head supporting both `.lanes` 4/6-bit (`Plus-Ten` / `Mia`) and 8-bit `k2=16` (`BeastLlama`), paired with native `sm_121` bit-exact `attn.ix_wp` (`-16.3%` draft pass `4.06 -> 3.40 ms`, `-8.8%` 16-row verify `71.7 -> 65.4 ms`).
+- **`0205` `ATTN_WRITE` & `0214` `ATTN_WRITE_FEW`:** Native `sm_121` CUDA decode attention kernels for `1..64` rows with fused `ROT_FOLD` variants.
+- **`0206` `ROUTER_WIDE`, `0207` `ROUTER_ROUND`, `0213` `ROUTER_OWN` (vision-safe), `0210` `X3LD_EPI` (`PD_GU=2/GU_WIDE=1/GU_FILL=4` with `K2=(2,16)`):** Accelerated routing and fused MoE gate/up epilogues.
+- **`0203` `longpf` 1M fused-`wo_a` fix, `0204` `PLAN_DRAW`, `0208` `SEARCH_FIRST`, `0209` `ENGRAM_CPU=auto` (`5000us`), `0211` `k4Leave` + `ENDING_FIRST` + `DEBT_BOUND`, `0212` `FATE_THREADS` + `CALIB=measure`, `0215` 4-bit `K2=8` `PF_DENSE_FP8`, `0216` `SHORT_JOIN`, `0217` stream-ordered clears, `0220` single-pass `replySpans` (Mia PR `#331`).**
+- **Presets & Memory Defaults:** Added `PROFILE=sprint` (`1.85M` FP8 KV peak preset), auto-zeroed `KV_MIRROR=0` when `KV_SPLIT=0`, set `GRAPHS_MAX=16`, `MEMGUARD_GIB=1.0/0.65`, and `SERVE_DIP_GIB=1.2` (keeps `PF_8K` `8064`-row segments active on `4.0M` `BeastLlama` alongside `DS_HEAD2=1`).
+
+### Verified Benchmark Receipts
+- **SparkModelBench v2 (`TP=2`, Protocol 4, `6/6` capabilities + `3/3` reasoning supplement on all 3 runs):**
+  - `Plus-Ten 2.8bpw` `sprint` (`1.85M`): **`77.85` (`#1 OVERALL`, `+0.68` over PLI Labs `77.17`)**, `12/12` tasks, `20.0/20.0` fidelity (`1.30574` short NLL).
+  - `Plus-Ten 2.8bpw` `turbo` (`4.0M` + `SESSION_DISK=1`, `sparkgov balanced`): **`77.02` (`#1` `4.0M` everyday)**, **`103.4` code (peak `112.5`)**, **`183.0` C=8**, `26.68s` C4.
+  - `BeastLlama 3.00bpw` `quality` (`4.0M` unpruned `6/6` + `SESSION_DISK=1`, `sparkgov balanced`): **`74.19`**, **`12/12` tasks (`16.0/16.0`)**, **`#1` Fidelity (`1.29885`)**.
+- **ReceiptBench v0.8 (`spark-2x`, `46/46 PASS`, `level: valid`, `run_id` `92c1da4f`):**
+  - `BeastLlama 3.00bpw` `quality 6/6` (`4.0M` `KV_SPLIT=1`, exact routing, `sparkgov balanced`): **`87.13` Full bundle/2 (`#1 OVERALL`, `+1.52` over `#1` competitor `c66a` `85.61`)** and **`86.49` Shared Board (`#1 OVERALL`, `+0.40`)**, **`10.58` `#1` Smoothness**, `58.81` C1 draft (`+5.0%` vs `v1.1.0`), `1,273 ms` TTFT p95, `1.0000` batch parity (`kl=0.0`), `3/3` vision, `1,048,527` native context.
+
+---
+
+# Changelog (Prior Releases)
+
 ## 2026-12-20 (v1.5.2)
 
 Root-caused and eliminated `~3.5–5.2 GiB` per Spark (`~7–10 GiB` cluster-wide) of avoidable engine host/GPU memory overhead with **zero Docker/Zig image rebuild**, **100% lossless greedy parity (`6/6` exact SHA-256 hashes)**, and **zero speed regression** (`+7.1%` faster at 128K needle prefill), plus fixed vision lazy-load OOM and `VISION_ON_WORKER=1` memory pressure ([#284](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/284)).
