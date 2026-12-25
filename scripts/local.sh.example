@@ -17,7 +17,7 @@
 #   LIN2_CLUSTER=1, DENSE3_MINB4=1, ROUND_GRAPH=split,gate, BRANCHES=1, GRAPHS_MAX=24,
 #   SESSION_RAM_MIB=64, MEMGUARD_GIB=1.25 / MEMGUARD_HARD_GIB=0.75, DRAFT_ATTN_SPLIT_ROWS=5 (0195),
 #   DRAFT_TEMP_SCALE=0.7, CODE_ACCEPT=1, ATTN_SWA_DIRECT=1, ENGRAM_POLL=1, BATCH_SHORT=512,
-#   SESSION_MARKS=1 (0193+0202), SESSION_SKIP_COVERED=1, SESSION_DELTA=1, VISION_ON_WORKER=1,
+#   SESSION_MARKS=1 (0193+0202), SESSION_REWIND=1 (0221), SESSION_SKIP_COVERED=1, SESSION_DELTA=1, VISION_ON_WORKER=1,
 #   LOOP_GUARD=1, TOOL_THINK_CLOSE=1, THINKING_RESERVE=0, THINKING_BUDGET_LOW=0 / MEDIUM=0 (uncapped).
 
 WORKER=user@10.0.0.2
@@ -52,8 +52,9 @@ FABRIC_PEER=10.0.0.2
 # Optional: boot from verified prepared images + manifest.json without raw checkpoint shards (0184)
 # PREPARED_ONLY=1
 
-# Optional: RAM-only sessions (no NVMe /sessions writes)
+# Optional: RAM-only sessions (no NVMe /sessions writes) or disable mid-chat rewind (0221)
 # SESSION_DISK=0
+# SESSION_REWIND=0
 
 # Optional: automatic vision sidecar placement by free RAM (0=head, 1=worker default, auto=freer node)
 # VISION_ON_WORKER=auto

@@ -255,6 +255,8 @@ SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-64}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-1}"
+# 0221 (Mia PR #316 / 0138): resume edited, shortened or forked chats at the shared page boundary after 2,672 encoder rows (0 = off, 1 = on)
+SESSION_REWIND="${SESSION_REWIND:-${TF_DSV41_SESSION_REWIND:-1}}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
@@ -657,6 +659,7 @@ dsv41_engine_env() {
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
+    "TF_DSV41_SESSION_REWIND=$SESSION_REWIND"
     "TF_DSV41_CUDA_FUSE_DEC=$CUDA_FUSE_DEC"
     "TF_DSV41_PREFILL_PIECES=${PREFILL_PIECES:-1}"
     "TF_DSV41_SHORT_JOIN=${SHORT_JOIN:-1}"

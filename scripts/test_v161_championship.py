@@ -109,6 +109,8 @@ class ChampionshipProfilesTest(unittest.TestCase):
                 self.assertEqual(env["TF_DSV41_PF_WS_FLOOR_GIB"], "3.2")
                 self.assertEqual(env["TF_DSV41_GRAPHS_MAX"], "16")
                 self.assertEqual(env["TF_DSV41_SESSION_RAM_MIB"], "64")
+                self.assertEqual(env["TF_DSV41_SESSION_MARKS"], "1")
+                self.assertEqual(env["TF_DSV41_SESSION_REWIND"], "1")
                 self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.92")
                 self.assertEqual(env["TF_DSV41_PREFILL_DECODE_ROWS"], "4096")
                 self.assertEqual(env["TF_DSV41_PREFILL_CONCURRENT"], "6")
@@ -127,6 +129,7 @@ class ChampionshipProfilesTest(unittest.TestCase):
             "PREPARED_ONLY": "1",
             "PREPARED_KEY": key,
             "SESSION_DISK": "0",
+            "SESSION_REWIND": "0",
             "SESSION_SKIP_COVERED": "1",
             "SESSION_DELTA": "1",
             "MHC_PROJ_DEFER": "14",
@@ -138,6 +141,7 @@ class ChampionshipProfilesTest(unittest.TestCase):
         self.assertNotIn("TF_DSV41_PREPARED_WRITE", env)
         self.assertEqual(env["TF_DSV41_PREPARED_KEY"], key)
         self.assertNotIn("TF_DSV41_SESSION_DISK", env)
+        self.assertEqual(env["TF_DSV41_SESSION_REWIND"], "0")
         self.assertEqual(env["TF_DSV41_SESSION_SKIP_COVERED"], "1")
         self.assertEqual(env["TF_DSV41_SESSION_DELTA"], "1")
         self.assertEqual(env["TF_DSV41_MHC_PROJ_DEFER"], "14")
