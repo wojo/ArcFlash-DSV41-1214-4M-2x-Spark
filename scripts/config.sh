@@ -11,7 +11,7 @@ if [[ -f "$_cfg_root/scripts/local.sh" ]]; then
   unset _cfg_env
   # Plain local.sh assignments suppress the trim defaults. Export them so
   # nccl_extra_collect validates and forwards the overrides to both ranks.
-  for _n in NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_PROTO; do
+  for _n in NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_PROTO NCCL_PROXY_CPUSET; do
     [[ -z "${!_n:-}" ]] || export "$_n"
   done
 fi
@@ -94,10 +94,11 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
-#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (#1/7 SparkIndex 2.3 = 75.39)
-#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=4  (#1/7 SparkIndex 2.3 = 73.94, unpruned 6/6 experts)
-#   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 28.29s C4, 157.2 C8)
+#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
+#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=4  (4.0M KV_SPLIT=1, unpruned 6/6 experts)
+#   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
+#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, PREFILL_SHARE=0.80, PREFILL_DECODE_ROWS=1024, BATCH_SHORT=2048, GM_GU2=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
 PROFILE="${PROFILE:-turbo}"
 case "$PROFILE" in
   turbo)
@@ -128,8 +129,30 @@ case "$PROFILE" in
     GM_FP8_V2="${GM_FP8_V2:-0}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
     ;;
+  sprint)
+    EXPERT_TOPP="${EXPERT_TOPP-0.85}"
+    PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+    GM_FP8="${GM_FP8:-1}"
+    GM_FP8_V2="${GM_FP8_V2:-1}"
+    ADAPT_BYPASS="${ADAPT_BYPASS:-0}"
+    KV_SPLIT="${KV_SPLIT:-0}"
+    KV_MIRROR="${KV_MIRROR:-0}"
+    POOL_TOKENS="${POOL_TOKENS:-1894400}"
+    SESSION_DISK="${SESSION_DISK:-0}"
+    PREFILL_SHARE="${PREFILL_SHARE:-0.80}"
+    ENDING_FIRST="${ENDING_FIRST:-1}"
+    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-1024}"
+    BATCH_SHORT="${BATCH_SHORT:-2048}"
+    GM_GU2="${GM_GU2:-1}"
+    COEF_LATE="${COEF_LATE:-1}"
+    MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-2}"
+    CALIB="${CALIB:-measure}"
+    ROCE_CPU="${ROCE_CPU:-18}"
+    NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-8}"
+    export NCCL_MAX_NCHANNELS
+    ;;
   *)
-    printf '[config.sh] ERROR: PROFILE must be turbo, quality, balanced, or strict (got: %s)\n' "$PROFILE" >&2
+    printf '[config.sh] ERROR: PROFILE must be turbo, quality, balanced, strict, or sprint (got: %s)\n' "$PROFILE" >&2
     exit 1
     ;;
 esac
@@ -170,7 +193,11 @@ KV_SPLIT_COMPACT="${KV_SPLIT_COMPACT:-1}"
 KV_SPLIT_DEDUP="${KV_SPLIT_DEDUP:-1}"
 KV_SPLIT_EARLY="${KV_SPLIT_EARLY:-1}"
 KV_SPLIT_HISTORY="${KV_SPLIT_HISTORY:-1}"
-KV_MIRROR="${KV_MIRROR:-16384}"
+if [[ "$KV_SPLIT" == 0 ]]; then
+  KV_MIRROR=0
+else
+  KV_MIRROR="${KV_MIRROR:-16384}"
+fi
 KV_SPLIT_UNION_MIB="${KV_SPLIT_UNION_MIB:-256}"
 # 4M Turbo defaults (override any knob to 0 in scripts/local.sh).
 # To A/B smaller prefill chunks for low decode-gap staggered multi-agent workloads,
@@ -244,7 +271,7 @@ ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
 # 0199/0200: multi-threaded O_DIRECT prepared-weight reads & parallel codebook mark validation (-60% warm boot)
 PREPARED_READERS="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-4}}"
 ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
-# 0204..0217 (ArcFlash v1.2.0): bit-exact decode/prefill/scheduler/diagnostics wins (all individually toggleable for A/B)
+# 0204..0220 (ArcFlash v1.2.0): bit-exact decode/prefill/scheduler/diagnostics wins (all individually toggleable for A/B)
 PLAN_DRAW="${PLAN_DRAW:-${TF_TP_PLAN_DRAW:-1}}"
 ATTN_WRITE="${ATTN_WRITE:-${TF_DSV41_ATTN_WRITE:-1}}"
 ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-${TF_DSV41_ATTN_WRITE_FEW:-1}}"
@@ -252,6 +279,8 @@ ROUTER_WIDE="${ROUTER_WIDE:-${TF_DSV41_ROUTER_WIDE:-1}}"
 ROUTER_ROUND="${ROUTER_ROUND:-${TF_DSV41_ROUTER_ROUND:-1}}"
 ROUTER_OWN="${ROUTER_OWN:-${TF_DSV41_ROUTER_OWN:-1}}"
 SEARCH_FIRST="${SEARCH_FIRST:-${TF_DSV41_SEARCH_FIRST:-1}}"
+DS_HEAD2="${DS_HEAD2:-${TF_DSV41_DS_HEAD2:-1}}"
+IX_WP_KERNEL="${IX_WP_KERNEL:-${TF_DSV41_IX_WP_KERNEL:-1}}"
 ENGRAM_CPU="${ENGRAM_CPU:-${TF_DSV41_ENGRAM_CPU:-auto}}"
 ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-${TF_DSV41_ENGRAM_SPIN_US:-5000}}"
 DEBT_BOUND="${DEBT_BOUND:-${TF_DSV41_DEBT_BOUND:-1}}"
@@ -263,7 +292,7 @@ CALIB_FILE="${CALIB_FILE:-${TF_DSV41_CALIB_FILE:-}}"
 # Opt-in decode mHC proj_coef/AllReduce overlap (Wave 14.2 0066: e.g. 13/14 = backbone-only wob/exchange overlap; unset = off)
 MHC_DEFER_AT="${MHC_DEFER_AT:-${TF_DSV41_MHC_DEFER_AT:-exchange}}"
 MHC_PROJ_DEFER="${MHC_PROJ_DEFER:-${TF_DSV41_MHC_PROJ_DEFER:-}}"
-MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-}}"
+MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-2}}"
 BRANCHES_PRIO="${BRANCHES_PRIO:-${TF_DSV41_BRANCHES_PRIO:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-4096}}"
@@ -340,7 +369,7 @@ GM_V3="${GM_V3:-1}"
 PF_OVERLAP="${PF_OVERLAP:-0}"
 PF_OVERLAP_SITE="${PF_OVERLAP_SITE:-0}"
 PF_WS_SHARE="${PF_WS_SHARE:-1}"
-GM_GU2="${GM_GU2:-0}"
+GM_GU2="${GM_GU2:-${TF_DSV41_GM_GU2:-0}}"
 INDEX_BUDGET_MIB="${INDEX_BUDGET_MIB:-64}"
 INDEX_BOUND="${INDEX_BOUND:-1}"
 SHORT_IDX_SKIP="${SHORT_IDX_SKIP:-1}"
@@ -352,7 +381,7 @@ ATTN_SPLIT_ROWS="${ATTN_SPLIT_ROWS:-}"
 ATTN_SPLIT_SWA_ROWS="${ATTN_SPLIT_SWA_ROWS:-}"
 DRAFT_ATTN_SPLIT_ROWS="${DRAFT_ATTN_SPLIT_ROWS:-5}"
 MHC_PFDEC="${MHC_PFDEC:-17}"
-COEF_LATE="${COEF_LATE:-0}"
+COEF_LATE="${COEF_LATE:-${TF_DSV41_COEF_LATE:-1}}"
 LIN2="${LIN2:-1}"
 LIN2_CLUSTER="${LIN2_CLUSTER:-1}"
 ROUND_GRAPH="${ROUND_GRAPH:-split,gate}"
@@ -730,6 +759,8 @@ dsv41_engine_env() {
   [[ -z "$SESSION_DELTA" ]] || _out+=("TF_DSV41_SESSION_DELTA=$SESSION_DELTA")
   [[ -z "$MHC_PROJ_DEFER" ]] || _out+=("TF_DSV41_MHC_PROJ_DEFER=$MHC_PROJ_DEFER")
   [[ -z "$MHC_PROJ_MIN_ROWS" ]] || _out+=("TF_DSV41_MHC_PROJ_MIN_ROWS=$MHC_PROJ_MIN_ROWS")
+  [[ -z "${COEF_LATE:-}" ]] || _out+=("TF_DSV41_COEF_LATE=$COEF_LATE")
+  [[ "${GM_GU2:-0}" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
   [[ "${PF_8K:-0}" != "1" ]] || _out+=("TF_DSV41_PF_8K=1" "TF_DSV41_PF_8K_MEMORY_OK=1")
   [[ "${PF_4K:-0}" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ -z "${PREFILL_CHUNK:-}" ]] || _out+=("TF_DSV41_PREFILL_CHUNK=$PREFILL_CHUNK")
@@ -787,12 +818,14 @@ dsv41_engine_env() {
   [[ "${ENGRAM_X8:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_X8=1")
   [[ -z "${PREPARED_READERS:-}" ]] || _out+=("TF_DSV41_PREPARED_READERS=$PREPARED_READERS")
   [[ -z "${ADMIT_READERS:-}" ]] || _out+=("TF_DSV41_ADMIT_READERS=$ADMIT_READERS")
-  # 0204..0217 (ArcFlash v1.2.0) knobs
+  # 0204..0220 (ArcFlash v1.2.0) knobs
   [[ "${PLAN_DRAW:-0}" != "1" ]] || _out+=("TF_TP_PLAN_DRAW=1")
   [[ -z "${ATTN_WRITE:-}" ]] || _out+=("TF_DSV41_ATTN_WRITE=$ATTN_WRITE")
   [[ -z "${ATTN_WRITE_FEW:-}" ]] || _out+=("TF_DSV41_ATTN_WRITE_FEW=$ATTN_WRITE_FEW")
   [[ -z "${ROUTER_WIDE:-}" ]] || _out+=("TF_DSV41_ROUTER_WIDE=$ROUTER_WIDE")
   [[ -z "${ROUTER_ROUND:-}" ]] || _out+=("TF_DSV41_ROUTER_ROUND=$ROUTER_ROUND")
+  [[ -z "${DS_HEAD2:-}" ]] || _out+=("TF_DSV41_DS_HEAD2=$DS_HEAD2")
+  [[ -z "${IX_WP_KERNEL:-}" ]] || _out+=("TF_DSV41_IX_WP_KERNEL=$IX_WP_KERNEL")
   if [[ "${MHC_PF_SPLIT:-1}" != "0" && -n "${ROUTER_OWN:-}" ]]; then
     _out+=("TF_DSV41_ROUTER_OWN=$ROUTER_OWN")
   fi
@@ -820,10 +853,13 @@ dsv41_engine_env() {
     "TF_DSV41_VISION_MAX_ROWS=$VISION_MAX_ROWS"
   )
   if [[ "${ENGINE_NCCL_TRIM:-1}" == 1 ]]; then
-    [[ -n "${NCCL_MAX_NCHANNELS:-}" ]] || _out+=("NCCL_MAX_NCHANNELS=4")
+    _out+=("NCCL_MAX_NCHANNELS=${NCCL_MAX_NCHANNELS:-4}")
     [[ -n "${NCCL_BUFFSIZE:-}" ]] || _out+=("NCCL_BUFFSIZE=2097152")
     [[ -n "${NCCL_PROTO:-}" || "$COMM_BACKEND" != roce ]] || _out+=("NCCL_PROTO=Simple")
+  elif [[ -n "${NCCL_MAX_NCHANNELS:-}" ]]; then
+    _out+=("NCCL_MAX_NCHANNELS=$NCCL_MAX_NCHANNELS")
   fi
+  [[ -z "${NCCL_PROXY_CPUSET:-}" ]] || _out+=("NCCL_PROXY_CPUSET=$NCCL_PROXY_CPUSET")
   if [[ "${ENGINE_MALLOC_TUNING:-1}" == 1 ]]; then
     _out+=("MALLOC_ARENA_MAX=2" "MALLOC_MMAP_THRESHOLD_=131072" "MALLOC_TRIM_THRESHOLD_=131072")
   fi

@@ -24,7 +24,9 @@ def _run_bash(script: str, env_extra: dict[str, str] | None = None) -> subproces
                          "PLAN_DRAW", "ATTN_WRITE", "ROUTER_WIDE", "ROUTER_ROUND",
                          "ROUTER_OWN", "SHORT_JOIN", "PIECE_RUNS", "REPLAY_RUNS",
                          "SEARCH_FIRST", "ENGRAM_CPU", "ENGRAM_SPIN_US", "ENDING_FIRST",
-                         "DEBT_BOUND", "FATE_THREADS", "MHC_PF_", "TF_TP_")):
+                         "DEBT_BOUND", "FATE_THREADS", "MHC_PF_", "TF_TP_",
+                         "DS_HEAD2", "IX_WP_KERNEL", "COEF_LATE", "GM_GU2",
+                         "BATCH_SHORT", "ROCE_CPU", "NCCL_")):
             env.pop(k, None)
     if env_extra:
         env.update(env_extra)
@@ -80,6 +82,12 @@ class ChampionshipProfilesTest(unittest.TestCase):
                 self.assertEqual(env["TF_DSV41_ROUTER_WIDE"], "1")
                 self.assertEqual(env["TF_DSV41_ROUTER_ROUND"], "1")
                 self.assertEqual(env["TF_DSV41_ROUTER_OWN"], "1")
+                self.assertEqual(env["TF_DSV41_DS_HEAD2"], "1")
+                self.assertEqual(env["TF_DSV41_IX_WP_KERNEL"], "1")
+                self.assertEqual(env["TF_DSV41_COEF_LATE"], "1")
+                self.assertEqual(env["TF_DSV41_MHC_PROJ_MIN_ROWS"], "2")
+                self.assertNotIn("TF_DSV41_GM_GU2", env)
+                self.assertEqual(env["NCCL_MAX_NCHANNELS"], "4")
                 self.assertEqual(env["TF_DSV41_SHORT_JOIN"], "1")
                 self.assertEqual(env["TF_DSV41_PIECE_RUNS"], "0")
                 self.assertEqual(env["TF_DSV41_REPLAY_RUNS"], "0")
@@ -252,6 +260,12 @@ class ChampionshipProfilesTest(unittest.TestCase):
             "ROUTER_WIDE": "0",
             "ROUTER_ROUND": "0",
             "ROUTER_OWN": "0",
+            "DS_HEAD2": "0",
+            "IX_WP_KERNEL": "0",
+            "COEF_LATE": "0",
+            "MHC_PROJ_MIN_ROWS": "0",
+            "GM_GU2": "1",
+            "NCCL_PROXY_CPUSET": "5-9,15-17",
             "SHORT_JOIN": "0",
             "SEARCH_FIRST": "0",
             "ENGRAM_CPU": "off",
@@ -272,6 +286,12 @@ class ChampionshipProfilesTest(unittest.TestCase):
         self.assertEqual(env["TF_DSV41_ROUTER_WIDE"], "0")
         self.assertEqual(env["TF_DSV41_ROUTER_ROUND"], "0")
         self.assertEqual(env["TF_DSV41_ROUTER_OWN"], "0")
+        self.assertEqual(env["TF_DSV41_DS_HEAD2"], "0")
+        self.assertEqual(env["TF_DSV41_IX_WP_KERNEL"], "0")
+        self.assertEqual(env["TF_DSV41_COEF_LATE"], "0")
+        self.assertEqual(env["TF_DSV41_MHC_PROJ_MIN_ROWS"], "0")
+        self.assertEqual(env["TF_DSV41_GM_GU2"], "1")
+        self.assertEqual(env["NCCL_PROXY_CPUSET"], "5-9,15-17")
         self.assertEqual(env["TF_DSV41_SHORT_JOIN"], "0")
         self.assertEqual(env["TF_DSV41_PIECE_RUNS"], "1")
         self.assertEqual(env["TF_DSV41_REPLAY_RUNS"], "1")
@@ -300,6 +320,37 @@ class ChampionshipProfilesTest(unittest.TestCase):
         self.assertEqual(legacy_runs["TF_DSV41_PIECE_RUNS"], "1")
         no_mirror = _engine_env({"KV_SPLIT": "1", "KV_MIRROR": "0"})
         self.assertEqual(no_mirror["TF_DSV41_SHORT_JOIN"], "0")
+        # KV_SPLIT=0 must auto-zero KV_MIRROR so it never hits MirrorNeedsSplit.
+        no_split = _engine_env({"KV_SPLIT": "0"})
+        self.assertEqual(no_split["TF_DSV41_KV_SPLIT"], "0")
+        self.assertEqual(no_split["TF_DSV41_KV_MIRROR"], "0")
+        self.assertEqual(no_split["TF_DSV41_SHORT_JOIN"], "1")
+
+    def test_sprint_profile(self):
+        env = _engine_env({"PROFILE": "sprint"})
+        self.assertEqual(env["TF_DSV41_EXPERT_TOPP"], "0.85")
+        self.assertEqual(env["TF_DSV41_PF_DENSE_FP8"], "1")
+        self.assertEqual(env["TF_DSV41_GM_FP8"], "1")
+        self.assertEqual(env["TF_DSV41_GM_FP8_V2"], "1")
+        self.assertEqual(env["TF_DSV41_KV_SPLIT"], "0")
+        self.assertEqual(env["TF_DSV41_KV_MIRROR"], "0")
+        self.assertEqual(env["TF_DSV41_POOL_TOKENS"], "1894400")
+        self.assertNotIn("TF_DSV41_SESSION_DISK", env)
+        self.assertEqual(env["TF_DSV41_PREFILL_SHARE"], "0.80")
+        self.assertEqual(env["TF_DSV41_ENDING_FIRST"], "1")
+        self.assertEqual(env["TF_DSV41_PREFILL_DECODE_ROWS"], "1024")
+        self.assertEqual(env["TF_DSV41_BATCH_SHORT"], "2048")
+        self.assertEqual(env["TF_DSV41_GM_GU2"], "1")
+        self.assertEqual(env["TF_DSV41_COEF_LATE"], "1")
+        self.assertEqual(env["TF_DSV41_MHC_PROJ_MIN_ROWS"], "2")
+        self.assertEqual(env["TF_DSV41_CALIB"], "measure")
+        self.assertEqual(env["TF_TP_ROCE_CPU"], "18")
+        self.assertEqual(env["NCCL_MAX_NCHANNELS"], "8")
+        self.assertEqual(env["TF_DSV41_DS_HEAD2"], "1")
+        self.assertEqual(env["TF_DSV41_IX_WP_KERNEL"], "1")
+        p = _run_bash("source ./scripts/config.sh; echo \"$ADAPT_BYPASS\"", {"PROFILE": "sprint"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "0")
 
     def test_vision_on_worker_auto_and_sampling_flags_validation(self):
         # Invalid sampling flags must be refused cleanly by start.sh preflight.

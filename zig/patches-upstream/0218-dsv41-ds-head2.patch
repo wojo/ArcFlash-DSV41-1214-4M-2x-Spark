@@ -1,0 +1,1018 @@
+From 3ed22301671660a530376aef0b5ce09b1eb720f4 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Thu, 24 Dec 2026 23:52:02 -0500
+Subject: [PATCH] dsv41: TF_DSV41_DS_HEAD2 two-step draft output head (PLI
+ 0245, linear + dense3 lanes)
+
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/deepseek_v41/ds_head2.cuh    | 269 ++++++++++++++++++
+ zig/kernels/cuda/deepseek_v41/glue.cu         |   2 +
+ zig/src/core/contract/dsv41_pending_2.zig     |   5 +
+ .../deepseek_v41/catalog_geometry.zig         |   5 +
+ .../families/deepseek_v41/ds_head2_test.zig   |  58 ++++
+ zig/src/families/deepseek_v41/dspark_dev.zig  | 217 +++++++++++++-
+ zig/src/families/deepseek_v41/dspark_emit.zig |  64 +++++
+ .../families/deepseek_v41/dspark_slots.zig    |  15 +
+ .../deepseek_v41/dspark_slots_device.zig      |   5 +-
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/kernels_glue_ops.zig         |  70 +++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |  21 ++
+ .../deepseek_v41/serve_knobs_test.zig         |   1 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 16 files changed, 734 insertions(+), 3 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/ds_head2.cuh
+ create mode 100644 zig/src/families/deepseek_v41/ds_head2_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 3833b8828..99197ddee 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -416,6 +416,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DRAFT_OVERLAP` | tool, test | other |
+ | `TF_DSV41_DRAFT_PLAIN_STREAMS` | tool, test | other |
+ | `TF_DSV41_DRAFT_SKIP` | tool, test | other |
++| `TF_DSV41_DS_HEAD2` | tool, test | other |
+ | `TF_DSV41_DRAFT_TEMP_ADAPT` | tool, test | other |
+ | `TF_DSV41_DRAFT_TEMP_SCALE` | tool, test | other |
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 5eaee00ff..429005f60 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -624,6 +624,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_GRAPH_FLOOR` | shed or hold (unset or blank: shed) |
+ | `TF_DSV41_DRAFT_CHAIN` | 0 or 1 (1 runs the draft chain on the device; unset or blank: host chain) |
+ | `TF_DSV41_DRAFT_OVERLAP` | 0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial) |
++| `TF_DSV41_DS_HEAD2` | 0 or 1 (default 0): the drafter reads a 2-bit copy of its output head and refines the best four words of every 2,048 in six bits (~260 MB/rank); only proposals change, target verification is unchanged |
+ | `TF_DSV41_DRAFT_CAPTURE` | 0 or 1 (1 captures each new draft pass key; unset or blank: no captures) |
+ | `TF_DSV41_SAMP_BATCH` | 0 or 1 (1 batches keyed sampling segments; unset or blank: 0) |
+ | `TF_DSV41_DRAFT_BATCH_PROJ` | 0 (per slot), 1 (one batched projection), or check (batched plus per-slot comparison); unset or blank: 0 |
+diff --git a/zig/kernels/cuda/deepseek_v41/ds_head2.cuh b/zig/kernels/cuda/deepseek_v41/ds_head2.cuh
+new file mode 100644
+index 000000000..0f8bb76a3
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/ds_head2.cuh
+@@ -0,0 +1,269 @@
++#pragma once
++// The drafter's head in two steps (TF_DSV41_DS_HEAD2): a 2-bit copy read whole, then the best few words of every stretch read again with 4 more bits a weight.
++// Guesses only: a guess is kept only where it equals the model's own choice, so nothing here can change a reply's target distribution.
++// Rows of the copy are words, columns the 5,120 rotated inputs of the EXL3 head (rot_in's xh), in groups of 64:
++//   code [V/16][K/256] of 1,088 bytes, sixteen words side by side: [16][4][4] u32 (word, lane l, group g of four), then [16][4] u8 their steps
++//     weight c of a group sits in lane (c >> 2) & 3, bits 8 (c & 3) + 2 (c >> 4), value (t - 1.5) * step; a step is 2^(s / 16 - 16) read as float bits (s << 19), sixteen an octave
++//   rest [V][K/256][4][4] u64: the same sixteen weights as the code word beside it, nibble 4 (c >> 4) + (c & 3), value (n - 7.5) * fine
++//   fine [V][K/64] u8
++#include <cstdint>
++#include <cuda_fp16.h>
++
++#include "exl3_decode.cuh"
++
++namespace {
++
++__device__ __forceinline__ float step_of(uint32_t s) { return __uint_as_float((s << 19) + (111u << 23)); }
++// a word's 64 bytes of code for 256 inputs (k of 20), and their four steps
++constexpr size_t PIECE = 1088, TILE = 20 * PIECE;
++__device__ __forceinline__ const uint8_t* piece(const uint8_t* code, int word, int k) { return code + (size_t)(word >> 4) * TILE + (size_t)k * PIECE; }
++__device__ __forceinline__ float f16_at(uint32_t w, int h) { return __half2float(__ushort_as_half((unsigned short)(h ? w >> 16 : w & 0xffffu))); }
++
++// sums of the 16 x 8 products over 32 columns: a unsigned codes, b signed inputs
++__device__ __forceinline__ void mma_u8s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
++    asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++}  // namespace
++
++// out [M, V] = the 2-bit copy times the rows of xh rounded to 8 bits a group. Every block reads and rounds the rows once, then its warps take tiles of 16 words.
++template <int P>
++__device__ __forceinline__ void scan_body(const half* __restrict__ xh, const uint8_t* __restrict__ code, float* __restrict__ out, long long ld, int M, int V) {
++    constexpr int K = 5120, G = K / 64, WARPS = 8, R = 8 * P, AHEAD = 1;  // pieces asked for before they are used
++    extern __shared__ __align__(16) uint32_t dyn[];     // the host gives R * G * 72 bytes: 45 KiB for 8 rows, 90 for 16 (an opt-in over 48)
++    auto& q = *reinterpret_cast<uint32_t (*)[R][G][4][4]>(dyn);            // row, group, lane, quarter
++    auto& xs = *reinterpret_cast<float2 (*)[G][R]>(dyn + (size_t)R * G * 16);  // step of the row's group; minus 1.5 times the sum of its codes times that step
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++
++    // 16 lanes a group: lane l holds inputs 4 l .. 4 l + 3
++    for (int i = tid >> 4; i < R * G; i += WARPS * 2) {
++        const int g = i % G, r = i / G, l = tid & 15;
++        float v[4] = {0.f, 0.f, 0.f, 0.f};
++        if (r < M) {
++            const uint2 u = *reinterpret_cast<const uint2*>(xh + (size_t)r * K + g * 64 + 4 * l);
++            v[0] = f16_at(u.x, 0); v[1] = f16_at(u.x, 1); v[2] = f16_at(u.y, 0); v[3] = f16_at(u.y, 1);
++        }
++        float top = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
++        const float st = fmaxf(top, 1e-12f) * (1.f / 127.f), inv = 1.f / st;
++        int sum = 0;
++        uint32_t w = 0;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int z = max(-127, min(127, __float2int_rn(v[j] * inv)));
++            sum += z;
++            w |= (uint32_t)(z & 255) << (8 * j);
++        }
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++        q[r][g][l & 3][l >> 2] = w;
++        if (l == 0) xs[g][r] = make_float2(st, -1.5f * (float)sum * st);
++    }
++    __syncthreads();
++
++    const int w8 = lane >> 2, l4 = lane & 3;
++    for (int tile = blockIdx.x * WARPS + warp; tile * 16 < V; tile += gridDim.x * WARPS) {
++        const uint8_t* at = piece(code, tile * 16, 0);  // whole tiles: the copy ends on one
++        auto part = [&](int k, uint4& ca, uint4& cb, uint32_t& sa, uint32_t& sb) {
++            const uint8_t* p = at + (size_t)k * PIECE;
++            ca = *reinterpret_cast<const uint4*>(p + 64 * w8 + 16 * l4);
++            cb = *reinterpret_cast<const uint4*>(p + 64 * (w8 + 8) + 16 * l4);
++            sa = reinterpret_cast<const uint32_t*>(p + 1024)[w8];
++            sb = reinterpret_cast<const uint32_t*>(p + 1024)[w8 + 8];
++        };
++        float acc[P][4];
++#pragma unroll
++        for (int p = 0; p < P; ++p) acc[p][0] = acc[p][1] = acc[p][2] = acc[p][3] = 0.f;
++        uint4 na[AHEAD], nb[AHEAD];
++        uint32_t ta[AHEAD], tb[AHEAD];
++#pragma unroll
++        for (int i = 0; i < AHEAD; ++i) part(i, na[i], nb[i], ta[i], tb[i]);
++#pragma unroll 1
++        for (int k = 0; k < K / 256; ++k) {
++            const uint4 wa = na[0], wb = nb[0];
++            const uint32_t ga = ta[0], gb = tb[0];
++#pragma unroll
++            for (int i = 0; i + 1 < AHEAD; ++i) { na[i] = na[i + 1]; nb[i] = nb[i + 1]; ta[i] = ta[i + 1]; tb[i] = tb[i + 1]; }
++            if (k + AHEAD < K / 256) part(k + AHEAD, na[AHEAD - 1], nb[AHEAD - 1], ta[AHEAD - 1], tb[AHEAD - 1]);
++            const uint32_t ua[4] = {wa.x, wa.y, wa.z, wa.w}, ub[4] = {wb.x, wb.y, wb.z, wb.w};
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int g = 4 * k + j;
++                const uint32_t x = ua[j], y = ub[j], m = 0x03030303u;
++                const float fa = step_of((ga >> (8 * j)) & 255u), fb = step_of((gb >> (8 * j)) & 255u);
++#pragma unroll
++                for (int p = 0; p < P; ++p) {
++                    const uint4 z = *reinterpret_cast<const uint4*>(q[8 * p + w8][g][l4]);
++                    int c[4] = {0, 0, 0, 0};
++                    mma_u8s8(c, x & m, y & m, (x >> 2) & m, (y >> 2) & m, z.x, z.y);
++                    mma_u8s8(c, (x >> 4) & m, (y >> 4) & m, (x >> 6) & m, (y >> 6) & m, z.z, z.w);
++                    const float4 s = *reinterpret_cast<const float4*>(&xs[g][8 * p + 2 * l4]);
++                    acc[p][0] += fa * ((float)c[0] * s.x + s.y);
++                    acc[p][1] += fa * ((float)c[1] * s.z + s.w);
++                    acc[p][2] += fb * ((float)c[2] * s.x + s.y);
++                    acc[p][3] += fb * ((float)c[3] * s.z + s.w);
++                }
++            }
++        }
++#pragma unroll
++        for (int p = 0; p < P; ++p)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int r = 8 * p + 2 * l4 + (i & 1), v = tile * 16 + w8 + (i & 2) * 4;
++                if (r < M && v < V) out[(size_t)r * ld + v] = acc[p][i];
++            }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_ds_head2_scan8(const half* __restrict__ xh, const uint8_t* __restrict__ code, float* __restrict__ out, long long ld, int M, int V) {
++    scan_body<1>(xh, code, out, ld, M, V);
++}
++extern "C" __global__ void __launch_bounds__(256) dsv41_ds_head2_scan16(const half* __restrict__ xh, const uint8_t* __restrict__ code, float* __restrict__ out, long long ld, int M, int V) {
++    scan_body<2>(xh, code, out, ld, M, V);
++}
++
++// scores [S, V]: in every stretch of 2,048 words the best four get their head score from all six bits instead of two, on the unrounded inputs.
++// Grid (ceil(V / 2048), S), 256 threads: two warps a word. When base != nullptr, updates scores += alpha * (exact - base[row, word]);
++// when base == nullptr, writes scores[word] = exact directly in place (zero alias UB).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_head2_again(float* __restrict__ scores, const float* __restrict__ base, long long ld, const half* __restrict__ xh,
++                     const uint8_t* __restrict__ code, const unsigned long long* __restrict__ rest, const uint8_t* __restrict__ fine,
++                     int V, int per, int at, float alpha) {
++    constexpr int K = 5120, C = 2048, TOP = 4;
++    __shared__ float tv[8];
++    __shared__ int ti[8];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c0 = blockIdx.x * C, s = blockIdx.y;
++    float* sc = scores + (size_t)s * V;
++    float v[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) { const int w = c0 + i * 256 + tid; v[i] = w < V ? sc[w] : -INFINITY; }
++    int word = -1;
++#pragma unroll 1
++    for (int k = 0; k < TOP; ++k) {
++        float bv = -INFINITY;
++        int bi = 1 << 30;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) if (v[i] > bv) { bv = v[i]; bi = i * 256 + tid; }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++        }
++        __syncthreads();
++        if (lane == 0) { tv[warp] = bv; ti[warp] = bi; }
++        __syncthreads();
++        bv = tv[0]; bi = ti[0];
++#pragma unroll
++        for (int w = 1; w < 8; ++w) if (tv[w] > bv || (tv[w] == bv && ti[w] < bi)) { bv = tv[w]; bi = ti[w]; }
++        if ((bi & 255) == tid && bi < C) v[bi >> 8] = -INFINITY;
++        if (k == warp >> 1) word = bi < C ? c0 + bi : -1;
++    }
++    if (word < 0) return;
++    const half* x = xh + (size_t)(s * per + at) * K;
++    // five code words of sixteen weights a lane, all asked for before the first is used
++    uint32_t t[5];
++    unsigned long long n[5];
++    uint8_t fs[5], es[5];
++    uint2 u[5][4];
++#pragma unroll
++    for (int q = 0; q < 5; ++q) {
++        const int i = q * 64 + (warp & 1) * 32 + lane, k = i >> 4, l = (i >> 2) & 3, j = i & 3, g = 4 * k + j;
++        const uint8_t* p = piece(code, word, k);
++        t[q] = reinterpret_cast<const uint32_t*>(p)[(word & 15) * 16 + 4 * l + j];
++        fs[q] = p[1024 + (word & 15) * 4 + j];
++        n[q] = rest[(size_t)word * (K / 16) + i];
++        es[q] = fine[(size_t)word * (K / 64) + g];
++#pragma unroll
++        for (int h = 0; h < 4; ++h) u[q][h] = *reinterpret_cast<const uint2*>(x + g * 64 + 16 * h + 4 * l);
++    }
++    float sum = 0.f;
++#pragma unroll
++    for (int q = 0; q < 5; ++q) {
++        float a = 0.f, b = 0.f;
++#pragma unroll
++        for (int h = 0; h < 4; ++h)
++#pragma unroll
++            for (int y = 0; y < 4; ++y) {
++                const float z = f16_at(y < 2 ? u[q][h].x : u[q][h].y, y & 1);
++                a += z * ((float)((t[q] >> (8 * y + 2 * h)) & 3u) - 1.5f);
++                b += z * ((float)((uint32_t)(n[q] >> (16 * h + 4 * y)) & 15u) - 7.5f);
++            }
++        sum += step_of(fs[q]) * a + step_of(es[q]) * b;
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++    if (lane == 0) tv[warp] = sum;
++    __syncthreads();
++    if (lane == 0 && !(warp & 1)) {
++        const float exact = tv[warp] + tv[warp + 1];
++        if (base)
++            sc[word] += alpha * (exact - base[(size_t)(s * per + at) * ld + word]);
++        else
++            sc[word] = exact;
++    }
++}
++
++// At start, a slice of N words (whole blocks of 128): w [N, K] f32 = the EXL3 head's output turn (Hadamard over 128 words, svh) of its unpacked weights q [K, N] f16.
++extern "C" __global__ void __launch_bounds__(128)
++dsv41_ds_head2_turn(const half* __restrict__ q, const half* __restrict__ svh, float* __restrict__ w, int N) {
++    const int lane = threadIdx.x & 31, nb = blockIdx.x, k = blockIdx.y * 4 + (threadIdx.x >> 5), c = nb * 128 + 4 * lane;
++    float v[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) v[j] = __half2float(q[(size_t)k * N + c + j]);
++    tf_exl3::fwht128(v, lane);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) w[(size_t)(c + j) * 5120 + k] = v[j] * tf_exl3::HAD_SCALE * __half2float(svh[c + j]);
++}
++
++// ... and its two copies (word 0 of the slice starts a tile). One warp a word and group of 64; the coarse step is the best of six, the fine one just covers what is left. bad counts weights the fine step cannot cover.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_head2_pack(const float* __restrict__ w, uint8_t* __restrict__ code, unsigned long long* __restrict__ rest, uint8_t* __restrict__ fine, int N, int* __restrict__ bad) {
++    constexpr int G = 80;
++    const int lane = threadIdx.x & 31, i = blockIdx.x * 8 + (threadIdx.x >> 5), word = i / G, g = i % G;
++    if (word >= N) return;
++    float v[2] = {w[(size_t)word * 5120 + g * 64 + 2 * lane], w[(size_t)word * 5120 + g * 64 + 2 * lane + 1]};
++    auto most = [&](float x) { for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o)); return x; };
++    auto total = [&](float x) { for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o); return x; };
++    auto byte_of = [&](float x, bool up) { const int z = (int)(__float_as_uint(x) - (111u << 23)); return (uint32_t)max(0, min(255, (z + (up ? (1 << 19) - 1 : 1 << 18)) >> 19)); };
++    auto code_of = [&](float x, float st, float mid, float hi) { return fminf(fmaxf(rintf(x / st + mid), 0.f), hi); };
++    const float top = most(fmaxf(fabsf(v[0]), fabsf(v[1])));
++    const float cut[6] = {.8f, .65f, .55f, .45f, .38f, .33f};
++    uint32_t bs = 0;
++    float be = INFINITY;
++    for (int c = 0; c < 6; ++c) {
++        const uint32_t s = byte_of(top * cut[c] / 1.5f, false);
++        const float st = step_of(s);
++        float e = 0.f;
++        for (int j = 0; j < 2; ++j) { const float d = v[j] - (code_of(v[j], st, 1.5f, 3.f) - 1.5f) * st; e += d * d; }
++        e = total(e);
++        if (e < be) { be = e; bs = s; }
++    }
++    const float st = step_of(bs);
++    float d[2];
++    uint32_t t[2];
++    for (int j = 0; j < 2; ++j) { const float z = code_of(v[j], st, 1.5f, 3.f); t[j] = (uint32_t)z; d[j] = v[j] - (z - 1.5f) * st; }
++    const uint32_t fs = byte_of(most(fmaxf(fabsf(d[0]), fabsf(d[1]))) / 7.5f, true);
++    const float ft = step_of(fs);
++    int miss = 0;
++    uint32_t cw[4] = {0, 0, 0, 0};
++    unsigned long long rw[4] = {0, 0, 0, 0};
++    for (int j = 0; j < 2; ++j) {
++        const float n = code_of(d[j], ft, 7.5f, 15.f);
++        miss += fabsf(d[j] - (n - 7.5f) * ft) > .5001f * ft;
++        const int c = 2 * lane + j, l = (c >> 2) & 3;
++        cw[l] |= t[j] << (8 * (c & 3) + 2 * (c >> 4));
++        rw[l] |= (unsigned long long)(uint32_t)n << (4 * (4 * (c >> 4) + (c & 3)));
++    }
++    const size_t at = (size_t)word * 320 + (g >> 2) * 16 + (g & 3);
++    uint8_t* p = code + (piece(code, word, g >> 2) - code);
++    for (int l = 0; l < 4; ++l) {
++        uint32_t lo = (uint32_t)rw[l], hi = (uint32_t)(rw[l] >> 32);
++        for (int o = 16; o > 0; o >>= 1) { cw[l] |= __shfl_xor_sync(0xffffffffu, cw[l], o); lo |= __shfl_xor_sync(0xffffffffu, lo, o); hi |= __shfl_xor_sync(0xffffffffu, hi, o); }
++        if (lane == 0) { reinterpret_cast<uint32_t*>(p)[(word & 15) * 16 + 4 * l + (g & 3)] = cw[l]; rest[at + 4 * l] = (unsigned long long)hi << 32 | lo; }
++    }
++    if (lane == 0) { p[1024 + (word & 15) * 4 + (g & 3)] = (uint8_t)bs; fine[(size_t)word * G + g] = (uint8_t)fs; }
++    if (miss) atomicAdd(bad, miss);
++}
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index b9d7f893c..3e8272489 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -692,3 +692,5 @@ dsv41_engram_fuse_dec(uint16_t* __restrict__ X, long long x_stride,
+     }
+ }
+ }  // namespace dsv41_glue
++
++#include "ds_head2.cuh"  // TF_DSV41_DS_HEAD2: the drafter's head in two steps
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 1765a1e82..c01704622 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -361,6 +361,11 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue21ds_accept_rows_kernelEPKxS1_S1_iPx", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue21ds_accept_rows_kernelEPKxS1_S1_iPx", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 20, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue20ds_stage_rows_kernelEPKxS1_iPxPiiiiiiiiiii", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue20ds_stage_rows_kernelEPKxS1_iPxPiiiiiiiiiii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue16vs_choose_kernelEPKfiiiiyxidddPx", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue16vs_choose_kernelEPKfiiiiyxidddPx", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 60, .static = 24576, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_ds_head2_scan8", .image = "dsv41_glue", .symbol = "dsv41_ds_head2_scan8", .threads = 256, .dynamic = 46080, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_ds_head2_scan16", .image = "dsv41_glue", .symbol = "dsv41_ds_head2_scan16", .threads = 256, .dynamic = 92160, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 80, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_ds_head2_again", .image = "dsv41_glue", .symbol = "dsv41_ds_head2_again", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 37, .static = 64, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_ds_head2_turn", .image = "dsv41_glue", .symbol = "dsv41_ds_head2_turn", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 25, .static = 0, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_ds_head2_pack", .image = "dsv41_glue", .symbol = "dsv41_ds_head2_pack", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfglue _ZN12dsv41_pfglue20top_positions_kernelEPKxxiiPi", .image = "dsv41_pfglue", .symbol = "_ZN12dsv41_pfglue20top_positions_kernelEPKxxiiPi", .threads = 1024, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 50, .static = 42016, .bound = 1024 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfglue _ZN12dsv41_pfglue16cand_keys_kernelEPKixiiiPi", .image = "dsv41_pfglue", .symbol = "_ZN12dsv41_pfglue16cand_keys_kernelEPKixiiiPi", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfglue _ZN12dsv41_pfglue13counts_kernelEPKiiPKxiiPi", .image = "dsv41_pfglue", .symbol = "_ZN12dsv41_pfglue13counts_kernelEPKiiPKxiiPi", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 62b35627d..584a367de 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -2,6 +2,7 @@
+ const dk = @import("dsv41_kernels");
+ const cuda = @import("cuda");
+ const catalog = @import("catalog.zig");
++const glue_ops = @import("kernels_glue_ops.zig");
+ fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
+     const e = &catalog.entries[@intFromPtr(f.handle.?) - 1];
+     e.threads = @max(e.threads, threads);
+@@ -65,6 +66,10 @@ pub fn operators(f: dk.ops.Functions) void {
+     };
+     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
+     if (f.ds_accept_rows) |fun| note(fun, 32, 0, 1);
++    inline for (.{ "ds_head2_again", "ds_head2_pack" }) |name| if (@field(f, name)) |fun| note(fun, 256, 0, 1);
++    if (f.ds_head2_turn) |fun| note(fun, 128, 0, 1);
++    if (f.ds_head2_scan8) |fun| note(fun, 256, 8 * glue_ops.head2_row_shared, 1);
++    if (f.ds_head2_scan16) |fun| note(fun, 256, 16 * glue_ops.head2_row_shared, 1);
+     if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
+ }
+ fn gm(f: dk.exl3.Gm) void {
+diff --git a/zig/src/families/deepseek_v41/ds_head2_test.zig b/zig/src/families/deepseek_v41/ds_head2_test.zig
+new file mode 100644
+index 000000000..0e29fd9fc
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/ds_head2_test.zig
+@@ -0,0 +1,58 @@
++//! Host tests of TF_DSV41_DS_HEAD2: the rewritten drafter pass (both R1 dense3 and upstream linear),
++//! and the 2-bit+4-bit copy's layout.
++
++const std = @import("std");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const check = @import("calls_check.zig");
++const emit = @import("dspark_emit.zig");
++const dk = @import("dsv41_kernels");
++const Config = @import("config.zig").Config;
++const t = std.testing;
++
++fn same(a: std.mem.Allocator, x: calls.Call, y: calls.Call) !bool {
++    return std.mem.eql(u8, try std.json.Stringify.valueAlloc(a, x, .{}), try std.json.Stringify.valueAlloc(a, y, .{}));
++}
++
++test "TF_DSV41_DS_HEAD2: only the head linear is replaced by glue.ds_head2 under both R1=1 (dense3) and R1=0 (linear)" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const cfg: Config = .{};
++    for ([_]bool{ false, true }) |r1| {
++        const o: block.Options = .{ .limit = 8192, .r1 = r1, .rank = 1, .world = 2, .branches = true };
++        for ([_]i64{ 1, 2, 3 }) |slots| {
++            const whole = try emit.emitPassSlots(a, &cfg, &w, o, 5, slots, 4);
++            const hc = emit.headCall(whole).?;
++            try t.expectEqual(if (r1) emit.HeadKind.dense3 else emit.HeadKind.linear, hc.kind);
++            const two = (try emit.withHead2(a, whole)).?;
++            const rows = slots * 5;
++            try t.expectEqual(whole.len, two.len);
++            var changed: usize = 0;
++            for (whole, two) |x, y| {
++                if (try same(a, x, y)) continue;
++                changed += 1;
++                try t.expectEqualStrings("glue.ds_head2", y.name);
++                try t.expect(y.glue);
++                try t.expectEqualStrings("L.head.xh", y.args[0].arg.t.role.buf);
++                try t.expectEqualSlices(i64, &.{ rows, 64640 }, y.args[1].arg.t.shape);
++            }
++            try t.expectEqual(@as(usize, 1), changed);
++            try t.expect(emit.headLinear(two) == null and try emit.withHead2(a, two) == null);
++        }
++    }
++}
++
++test "TF_DSV41_DS_HEAD2: the copy's parts follow each other, 2 and 4 bits a weight and a byte for 64" {
++    const V = 64640;
++    const h: dk.ops.Head2 = .{ .ptr = 1 << 20, .V = V };
++    try t.expectEqual(@as(u64, 4000 * V), dk.ops.Head2.bytes(V));
++    try t.expectEqual(@as(u64, 1 << 20), h.at(0, 0));
++    try t.expectEqual(@as(u64, (1 << 20) + 2048 * 1360), h.at(0, 2048));
++    try t.expectEqual(h.at(0, V), h.at(1, 0));
++    try t.expectEqual(h.at(1, V), h.at(2, 0));
++    try t.expectEqual(h.ptr + dk.ops.Head2.bytes(V), h.at(2, V));
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 8752789c6..d6d97414e 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -2,6 +2,7 @@
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
+ const tp = @import("tp");
+ const calls = @import("block_calls.zig");
+ const run = @import("run.zig");
+@@ -32,6 +33,12 @@ pub fn modeFromEnv() !Mode {
+ 
+ pub const check_passes = 8;
+ 
++/// TF_DSV41_DS_HEAD2: the drafter's output head read in two steps (2-bit scan + 6-bit top-4/2048 refinement).
++/// Off by default; both ranks must agree at boot.
++pub fn head2FromEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_DS_HEAD2", false);
++}
++
+ pub const Dev = struct {
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+@@ -64,6 +71,8 @@ pub const Dev = struct {
+     stats: struct { passes: u64 = 0, graphed: u64 = 0 } = .{},
+     /// TF_DSV41_DRAFT_CHAIN=1: the chain on the device (Chain); null: the host's
+     chain: ?*Chain = null,
++    /// TF_DSV41_DS_HEAD2: this rank's 2-bit+4-bit copy of the drafter's head; null: full EXL3 head
++    head2: ?cuda.DeviceBuffer = null,
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, comm: tp.collective.Collective, stream: cuda.Stream, want: Mode, k: usize, hidden: usize, rows_max: usize, conf: bool, region_bytes: usize, regions: usize, vocab_lo: u32) !*Dev {
+         const x = try gpa.create(Dev);
+@@ -124,6 +133,7 @@ pub const Dev = struct {
+         x.cache.deinit();
+         x.send.free();
+         x.gathered.free();
++        if (x.head2) |*b| b.free();
+         x.host.free();
+         x.done.deinit();
+         x.agreement.deinit();
+@@ -148,6 +158,211 @@ pub const Dev = struct {
+         return .{ @alignCast(std.mem.bytesAsSlice(i64, b[0 .. 8 * n64])), @alignCast(std.mem.bytesAsSlice(i32, b[8 * n64 ..][0 .. 4 * n32])) };
+     }
+ 
++    /// The copy's parts, `V` words a rank.
++    fn head2Of(x: *const Dev, V: usize) ?dk.ops.Head2 {
++        return if (x.head2) |b| .{ .ptr = b.ptr, .V = V } else null;
++    }
++
++    const HeadSpec = struct {
++        kind: emit.HeadKind,
++        trellis: calls.Tensor,
++        svh: calls.Tensor,
++        st_k: i64,
++        st_nb: i64,
++        k: usize,
++        v: usize,
++        k2: u32,
++        sk: usize,
++        wk: usize,
++        minb: u32,
++        programs: usize,
++    };
++
++    fn extractHead(pass_calls: []const calls.Call) ?HeadSpec {
++        const hc = emit.headCall(pass_calls) orelse return null;
++        const l = pass_calls[hc.index].args;
++        switch (hc.kind) {
++            .linear => {
++                if (l[0].arg.t.shape.len < 2 or l[6].arg.t.shape.len < 2) return null;
++                const k: usize = @intCast(l[0].arg.t.shape[1]);
++                const v: usize = @intCast(l[6].arg.t.shape[1]);
++                const k2: u32 = @intCast(l[9].arg.i);
++                if (std.mem.indexOfScalar(u32, &dk.dense.linear_k2s, k2) == null) return null;
++                return .{
++                    .kind = .linear,
++                    .trellis = l[1].arg.t,
++                    .svh = l[4].arg.t,
++                    .st_k = l[2].arg.i,
++                    .st_nb = l[3].arg.i,
++                    .k = k,
++                    .v = v,
++                    .k2 = k2,
++                    .sk = @intCast(l[11].arg.i),
++                    .wk = @intCast(l[12].arg.i),
++                    .minb = 0,
++                    .programs = (v / 128) * @as(usize, @intCast(l[11].arg.i)),
++                };
++            },
++            .dense3 => {
++                if (l[1].arg != .list or l[1].arg.list.len != 1 or l[2].arg != .list or l[2].arg.list.len != 1) return null;
++                if (l[6].arg != .list or l[6].arg.list.len < 11) return null;
++                const meta = l[6].arg.list;
++                const k: usize = @intCast(meta[0].i);
++                const v: usize = @intCast(meta[1].i);
++                const k2: u32 = @intCast(l[8].arg.i);
++                if (std.mem.indexOfScalar(u32, &dk.dense.dense3_k2s, k2) == null) return null;
++                return .{
++                    .kind = .dense3,
++                    .trellis = l[1].arg.list[0].t,
++                    .svh = l[2].arg.list[0].t,
++                    .st_k = meta[4].i,
++                    .st_nb = meta[5].i,
++                    .k = k,
++                    .v = v,
++                    .k2 = k2,
++                    .sk = @intCast(meta[2].i),
++                    .wk = @intCast(meta[3].i),
++                    .minb = @intCast(l[10].arg.i),
++                    .programs = @intCast(l[7].arg.i),
++                };
++            },
++        }
++    }
++
++    /// TF_DSV41_DS_HEAD2: build the 2-bit+4-bit copy of the drafter's EXL3 head (supports both `.linear` strips and
++    /// R1 `.dense3` lanes across all supported widths including 4-bit k2=8, 6-bit k2=12, and 8-bit k2=16).
++    /// Falls back cleanly on all ranks if the head shape/width/range/energy check does not qualify.
++    pub fn initHead2(x: *Dev, r: *run.Runner, pass_calls: []const calls.Call, budget: u64) !bool {
++        if (!try head2FromEnv()) return false;
++        const kn = dk.ops;
++        const ops = r.kernels.others(r.stream);
++        const spec = extractHead(pass_calls);
++        const V: usize = if (spec) |sp| sp.v else 0;
++        const fits = spec != null and spec.?.k == kn.head2_k and V > 0 and V % 128 == 0;
++        const have = ops.f.ds_head2_scan8 != null and ops.f.ds_head2_scan16 != null and ops.f.ds_head2_again != null and ops.f.ds_head2_turn != null and ops.f.ds_head2_pack != null;
++        var buf: ?cuda.DeviceBuffer = null;
++        errdefer if (buf) |*b| b.free();
++        if (fits and have) buf = cuda.DeviceBuffer.alloc(x.d, @intCast(kn.Head2.bytes(V))) catch null;
++        const ag = x.agreement.agree();
++        if (!try ag.all(ag.ctx, buf != null)) {
++            if (buf) |*b| b.free();
++            buf = null;
++            std.log.scoped(.dsv41).warn("draft head in two steps: OFF on all ranks, TF_DSV41_DS_HEAD2=1 asked for it (this rank: head fits {}, kernels {})", .{ fits, have });
++            return false;
++        }
++        const sp = spec.?;
++        const trellis = try r.tensorAddr(sp.trellis);
++        const svh = try r.tensorAddr(sp.svh);
++        const n = kn.head2_slice;
++        var wq = try cuda.DeviceBuffer.allocVia(x.d, n * kn.head2_k * 2, null);
++        defer wq.free();
++        var turned = try cuda.DeviceBuffer.allocVia(x.d, n * kn.head2_k * 4, null);
++        defer turned.free();
++        var bad = try cuda.DeviceBuffer.allocVia(x.d, 4, null);
++        defer bad.free();
++        try bad.upload(0, std.mem.asBytes(&@as(i32, 0)));
++        const h: kn.Head2 = .{ .ptr = buf.?.ptr, .V = V };
++        var v: usize = 0;
++        while (v < V) : (v += n) {
++            const m = @min(n, V - v);
++            const slice_ptr = trellis + 4 * @as(u64, @intCast(sp.st_nb)) * (v / 128);
++            switch (sp.kind) {
++                .linear => try r.kernels.linears(r.stream).unpack(slice_ptr, wq.ptr, kn.head2_k, m, sp.st_k, sp.st_nb, sp.k2),
++                .dense3 => try r.kernels.linears(r.stream).lanesUnpack(slice_ptr, wq.ptr, kn.head2_k, m, sp.st_k, sp.st_nb, sp.k2),
++            }
++            try ops.dsHead2Slice(wq.ptr, svh, turned.ptr, h, v, m, bad.ptr);
++        }
++        try r.stream.synchronize();
++        var missed: i32 = 0;
++        try bad.download(0, std.mem.asBytes(&missed));
++        const off = if (missed == 0) (x.head2Apart(r, sp, trellis, svh, h) catch 1.0) else 1.0;
++        const ok_rank = missed == 0 and off <= 0.25;
++        if (!try ag.all(ag.ctx, ok_rank)) {
++            if (buf) |*b| b.free();
++            buf = null;
++            std.log.scoped(.dsv41).warn("draft head in two steps: OFF on all ranks (this rank: missed {d}, energy apart {d:.3}; falling back to full EXL3 head)", .{ missed, off });
++            return false;
++        }
++        if (r.addressOf(emit.head2_table)) |t| {
++            const span = [2]i64{ @intCast(h.at(0, 0)), @intCast(@min(budget, kn.head2_word[0] * V) / 16 * 16) };
++            try cuda.DeviceBuffer.upload(.{ .d = x.d, .ptr = t, .len = 16 }, 0, std.mem.asBytes(&span));
++        }
++        x.head2 = buf;
++        buf = null;
++        if (x.comm.rank() == 0) std.log.scoped(.dsv41).info("draft head in two steps: on (TF_DSV41_DS_HEAD2, {t} k2={d}): {d} words/rank, {d} MB/pass, {d} MB kept, scores {d:.3} energy apart", .{ sp.kind, sp.k2, V, V * kn.head2_word[0] / 1_000_000, kn.Head2.bytes(V) / 1_000_000, off });
++        return true;
++    }
++
++    /// Eight synthetic rows through the full EXL3 head and through the 2-bit copy: squared error over squared scores.
++    fn head2Apart(x: *Dev, r: *run.Runner, sp: HeadSpec, trellis: u64, svh: u64, h: dk.ops.Head2) !f64 {
++        const M = 8;
++        const K = dk.ops.head2_k;
++        const rows = try x.gpa.alloc(f16, M * K);
++        defer x.gpa.free(rows);
++        var rng = std.Random.DefaultPrng.init(0x311);
++        for (rows) |*v| v.* = @floatCast(rng.random().floatNorm(f32));
++        const got = try x.gpa.alloc(f32, 2 * M * h.V);
++        defer x.gpa.free(got);
++        var xh = try cuda.DeviceBuffer.allocVia(x.d, 2 * rows.len, null);
++        defer xh.free();
++        try xh.upload(0, std.mem.sliceAsBytes(rows));
++        var y = try cuda.DeviceBuffer.allocVia(x.d, 4 * got.len, null);
++        defer y.free();
++        var cnt = try cuda.DeviceBuffer.allocVia(x.d, 4 * 8 * (h.V / 128), null);
++        defer cnt.free();
++        try cnt.fill8(0, r.stream.handle);
++        var z_buf: ?cuda.DeviceBuffer = if (sp.sk > 1) try cuda.DeviceBuffer.allocVia(x.d, 4 * sp.sk * M * h.V, null) else null;
++        defer if (z_buf) |*zb| zb.free();
++        const z_ptr: u64 = if (z_buf) |zb| zb.ptr else 0;
++        switch (sp.kind) {
++            .linear => try r.kernels.linears(r.stream).linear(xh.ptr, trellis, sp.st_k, sp.st_nb, svh, 0, y.ptr, .f32, z_ptr, cnt.ptr, M, K, h.V, sp.k2, sp.sk, sp.wk, 0),
++            .dense3 => {
++                var tab = std.mem.zeroes(dk.dense.LinTable);
++                tab.n = 1;
++                tab.s[0] = .{
++                    .xh = xh.ptr,
++                    .T = trellis,
++                    .stride_k = sp.st_k,
++                    .stride_nb = sp.st_nb,
++                    .svh = svh,
++                    .y = y.ptr,
++                    .Z = z_ptr,
++                    .counters = cnt.ptr,
++                    .K = @intCast(K),
++                    .N = @intCast(h.V),
++                    .SK = @intCast(sp.sk),
++                    .wk = @intCast(sp.wk),
++                    .p0 = 0,
++                    .ld = @intCast(h.V),
++                };
++                try r.kernels.linears(r.stream).lanesLinearRaw(tab, .f32, M, sp.programs, sp.k2, sp.wk, sp.minb, false);
++            },
++        }
++        try r.kernels.others(r.stream).dsHead2Scan(xh.ptr, h, y.ptr + 4 * M * h.V, M);
++        try r.stream.synchronize();
++        try y.download(0, std.mem.sliceAsBytes(got));
++        var apart: f64 = 0;
++        var whole: f64 = 0;
++        for (got[0 .. M * h.V], got[M * h.V ..]) |a, b| {
++            apart += (@as(f64, a) - b) * (@as(f64, a) - b);
++            whole += @as(f64, a) * a;
++        }
++        return if (whole > 0) apart / whole else error.Head2Wrong;
++    }
++
++    /// Two-step draft head (glue.ds_head2): 2-bit scan over all V words, then in-place 6-bit refinement of the top-4
++    /// words per 2,048-word stretch in every row before ds_out runs dsCandidates.
++    pub fn launchHead2(x: *Dev, r: *run.Runner, xh: calls.Tensor, logits: calls.Tensor) !void {
++        const rows: usize = @intCast(logits.shape[0]);
++        const V: usize = @intCast(logits.shape[1]);
++        const h = x.head2Of(V) orelse return error.NoHead2;
++        const ops = r.kernels.others(r.stream);
++        const xh_ptr = try r.tensorAddr(xh);
++        const lg_ptr = try r.tensorAddr(logits);
++        try ops.dsHead2Scan(xh_ptr, h, lg_ptr, rows);
++        try ops.dsHead2Again(lg_ptr, 0, xh_ptr, h, rows, 1, 0, 1.0);
++    }
++
+     /// ds_out on the device for `rows` rows at offset `at` (no sync or alloc; graphable): candidates, gather, copies.
+     pub fn launch(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, rows: usize, at: usize) !void {
+         if (at + rows > x.rows_max) return error.Rows;
+@@ -254,7 +469,7 @@ pub const Dev = struct {
+ 
+     /// The device buffers a graphed pass bakes in besides the runner's roles.
+     pub fn words(x: *const Dev, out: []u64) usize {
+-        const w = [_]u64{ x.send.ptr, x.gathered.ptr, @intFromPtr(x.host.bytes.ptr), @intFromPtr(x.stage.bytes.ptr) };
++        const w = [_]u64{ x.send.ptr, x.gathered.ptr, if (x.head2) |b| b.ptr else 0, @intFromPtr(x.host.bytes.ptr), @intFromPtr(x.stage.bytes.ptr) };
+         @memcpy(out[0..w.len], &w);
+         var m: usize = w.len;
+         if (x.chain) |ch| for (ch.bufs) |b| {
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 63967bce7..f63e6d98f 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -379,6 +379,70 @@ const Ds = struct {
+     }
+ };
+ 
++/// Which kernel emitted the drafter's output head linear in a pass.
++pub const HeadKind = enum { linear, dense3 };
++
++/// The drafter's output head linear call inside a pass program.
++pub const HeadCall = struct { index: usize, kind: HeadKind };
++
++/// The read-ahead table of the 2-bit copy: one span, filled by Dev.initHead2 when present.
++pub const head2_table = "s.ds.head2.pf";
++
++/// The call of a pass that reads the drafter's head into "w.ds.logits": either upstream `.linear` or R1 `.dense3` (`.lanes`).
++pub fn headCall(pass_calls: []const calls.Call) ?HeadCall {
++    for (pass_calls, 0..) |c, i| {
++        if (c.glue) continue;
++        if (std.mem.eql(u8, c.name, "tensorfold_exl3_linear_v4.linear") and c.args.len >= 13) {
++            const y = c.args[6].arg;
++            if (y == .t and y.t.role == .buf and std.mem.eql(u8, y.t.role.buf, "w.ds.logits"))
++                return .{ .index = i, .kind = .linear };
++        }
++        if (std.mem.eql(u8, c.name, "tf_dsv41_dense3_v1.linear") and c.args.len >= 12) {
++            if (c.args[3].arg == .list and c.args[3].arg.list.len == 1) {
++                const y = c.args[3].arg.list[0];
++                if (y == .t and y.t.role == .buf and std.mem.eql(u8, y.t.role.buf, "w.ds.logits"))
++                    return .{ .index = i, .kind = .dense3 };
++            }
++        }
++    }
++    return null;
++}
++
++/// Convenience index of the drafter's head call, or null if absent / already rewritten.
++pub fn headLinear(pass_calls: []const calls.Call) ?usize {
++    return if (headCall(pass_calls)) |hc| hc.index else null;
++}
++
++/// TF_DSV41_DS_HEAD2: a pass with the head's linear replaced by "glue.ds_head2" (xh, logits), which performs the
++/// 2-bit scan followed by in-place 6-bit refinement of the top-4 words per 2,048-word stretch before "glue.ds_out".
++/// Also rewrites any "s.head.pf" L2 prefetch table to `head2_table`. Returns null if no eligible head linear exists.
++pub fn withHead2(a: std.mem.Allocator, pass_calls: []const calls.Call) !?[]const calls.Call {
++    const hc = headCall(pass_calls) orelse return null;
++    const out = try a.dupe(calls.Call, pass_calls);
++    const xh = out[hc.index].args[0];
++    const logits: calls.Named = switch (hc.kind) {
++        .linear => out[hc.index].args[6],
++        .dense3 => .{ .arg = out[hc.index].args[3].arg.list[0] },
++    };
++    const two = try a.dupe(calls.Named, &.{ xh, logits });
++    out[hc.index].glue = true;
++    out[hc.index].name = "glue.ds_head2";
++    out[hc.index].args = two;
++    var ends: usize = 0;
++    for (out) |*c| {
++        if (std.mem.eql(u8, c.name, "glue.ds_out")) ends += 1;
++        if (c.args.len > 0) switch (c.args[0].arg) {
++            .opaque_table => |t| if (t.role == .buf and std.mem.eql(u8, t.role.buf, "s.head.pf")) {
++                const args = try a.dupe(calls.Named, c.args);
++                args[0].arg = .{ .opaque_table = .{ .role = .{ .buf = head2_table }, .dt = .i64, .shape = &.{ 1, 2 }, .stride = &.{ 2, 1 } } };
++                c.args = args;
++            },
++            else => {},
++        };
++    }
++    return if (ends == 1) out else null;
++}
++
+ /// An ingest of `n` rows from row `skip` of "w.taps" (arena-owned by `a`).
+ pub fn emitIngest(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64) ![]calls.Call {
+     return emitIngestAt(a, cfg, w, o, n, skip, .{});
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 8a490f713..69724fc4a 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -33,6 +33,8 @@ pub const SlotPass = struct {
+     arena: std.heap.ArenaAllocator,
+     /// a pass's launches by its slot count - 1
+     programs: [][]const calls.Call,
++    /// TF_DSV41_DS_HEAD2: passes with the head read in two steps (by slot count - 1); empty when off, null for >16 rows
++    head2_programs: []const ?[]const calls.Call = &.{},
+     h64: []i64,
+     h32: []i32,
+     /// the last pass's host results, [rows][W k] / [rows][D]; the host step's scratch
+@@ -106,6 +108,7 @@ pub const SlotPass = struct {
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, nslots: u32, group: u32) !void {
+         const n: i64 = f.cfg.dspark_block;
+         for (1..group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, n, @intCast(k), nslots));
++        if (try dsd.head2FromEnv()) if (try emit.withHead2(a, try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, n, 1, nslots))) |two| try p.add(two);
+         // the overlapped ingests' own scratch, at a row window's most rows a slot
+         const ovl = try overlapFromEnv();
+         if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, .{ .ring_slots = nslots })));
+@@ -200,6 +203,7 @@ pub const SlotPass = struct {
+             } else {
+                 _ = try x.device(&x.send, 2 * R * f.cfg.hidden); // the embedding's and exchanges' send, at its largest
+                 x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
++                if (try x.dev.?.initHead2(r, x.programs[0], f.opts.l2pf_budget)) try x.rewriteHead2();
+                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
+                 const ko = r.kernels.others(r.stream).f;
+                 if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= iface.max_slots) {
+@@ -296,6 +300,17 @@ pub const SlotPass = struct {
+         gpa.destroy(x);
+     }
+ 
++    /// TF_DSV41_DS_HEAD2: rewrite every pass with at most 16 rows to use the two-step draft head.
++    fn rewriteHead2(x: *SlotPass) !void {
++        const a = x.arena.allocator();
++        const block: usize = x.f.cfg.dspark_block;
++        const two = try a.alloc(?[]const calls.Call, x.programs.len);
++        for (two, x.programs, 1..) |*t, pg, k| {
++            t.* = if (k * block <= 16) try emit.withHead2(a, pg) else null;
++        }
++        x.head2_programs = two;
++    }
++
+     pub fn pass(x: *SlotPass) iface.Pass {
+         return .{ .ptr = x, .vtable = if (x.dev != null) &vtable_begin else &vtable };
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index b1b71e5ff..108d67d09 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -419,7 +419,8 @@ pub fn markSeen(x: *SlotPass, key: u32) void {
+ pub fn groupBody(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+     _ = stream;
+-    try x.f.runner.window(x.programs[x.cur_k - 1]);
++    const pg = if (x.head2_programs.len >= x.cur_k) (x.head2_programs[x.cur_k - 1] orelse x.programs[x.cur_k - 1]) else x.programs[x.cur_k - 1];
++    try x.f.runner.window(pg);
+ }
+ 
+ // glue ---------------------------------------------------------------------------------------------------------
+@@ -467,6 +468,8 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     }
+     if (std.mem.eql(u8, step, "widen"))
+         return k.widenF32(try r.tensorAddr(c.args[0].arg.t), try r.tensorAddr(c.args[1].arg.t), numel(c.args[0].arg.t));
++    if (std.mem.eql(u8, step, "ds_head2"))
++        return (x.dev orelse return error.NoHead2).launchHead2(r, c.args[0].arg.t, c.args[1].arg.t);
+     if (std.mem.eql(u8, step, "ds_out")) {
+         if (x.dev) |dv| if (dv.on()) {
+             x.last_logits = try r.tensorAddr(c.args[0].arg.t);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 9a65fcf36..9ec6c794b 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 136, 67, 35, 60 }, counts);
++    try t.expectEqual([4]usize{ 137, 67, 35, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 3a7f90c1e..c7bd160a2 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -354,3 +354,73 @@ pub fn engramFuseDec(o: Ops, x: u64, x_stride: i64, kv: u64, kv_stride: i64, qk:
+     a.add(@as(c_int, @intFromBool(has_gate)));
+     try o.go(f, .{ 4, rows, 1 }, 128, 0, null, &a);
+ }
++
++/// The drafter's head in two steps (TF_DSV41_DS_HEAD2, ds_head2.cuh): the model width its kernels are built for, and the bytes of a word.
++pub const head2_k = 5120;
++/// 2-bit code with its steps (sixteen words side by side), 4-bit rest, the rest's steps.
++pub const head2_word = [3]u64{ head2_k / 4 + head2_k / 64, head2_k / 2, head2_k / 64 };
++/// Words packed at a time at the start (whole blocks of 128).
++pub const head2_slice = 2048;
++/// Shared memory the coarse read takes a row: 80 groups of 64 inputs in 8 bits with their step and sum.
++pub const head2_row_shared: u32 = head2_k / 64 * (64 + 8);
++/// Blocks of the coarse read, eight 16-word tiles at a time each: one per SM of a Spark.
++pub const head2_blocks = 48;
++
++/// The copy, one allocation, its parts in head2_word's order; `V` a whole number of 128.
++pub const Head2 = struct {
++    ptr: u64,
++    V: usize,
++
++    pub fn bytes(V: usize) u64 {
++        return V * (head2_word[0] + head2_word[1] + head2_word[2]);
++    }
++    /// Part `i`'s first byte at word `v` (a multiple of 16).
++    pub fn at(h: Head2, i: usize, v: usize) u64 {
++        var p = h.ptr;
++        for (head2_word[0..i]) |w| p += w * h.V;
++        return p + head2_word[i] * v;
++    }
++};
++
++/// Words [v, v + n) of the copy from their unpacked EXL3 weights `wq` [K, n] f16; `turned` [n, K] f32 is scratch, `bad` an i32 count.
++pub fn dsHead2Slice(o: Ops, wq: u64, svh: u64, turned: u64, h: Head2, v: usize, n: usize, bad: u64) !void {
++    const ft = o.f.ds_head2_turn orelse return error.NoHead2;
++    const fp = o.f.ds_head2_pack orelse return error.NoHead2;
++    if (n == 0 or n % 128 != 0 or v + n > h.V) return error.Shape;
++    var a: cuda.Args = .{};
++    for ([_]u64{ wq, svh + 2 * v, turned }) |x| a.add(x);
++    a.add(@as(c_int, @intCast(n)));
++    try o.go(ft, .{ n / 128, head2_k / 4, 1 }, 128, 0, null, &a);
++    var b: cuda.Args = .{};
++    b.add(turned);
++    for (0..3) |i| b.add(h.at(i, v));
++    b.add(@as(c_int, @intCast(n)));
++    b.add(bad);
++    try o.go(fp, .{ (n * (head2_k / 64) + 7) / 8, 1, 1 }, 256, 0, null, &b);
++}
++
++/// The coarse read: out [rows, V] f32 from the head's rotated inputs xh [rows, K] f16.
++pub fn dsHead2Scan(o: Ops, xh: u64, h: Head2, out: u64, rows: usize) !void {
++    if (rows == 0 or rows > 16) return error.Shape;
++    const f = (if (rows > 8) o.f.ds_head2_scan16 else o.f.ds_head2_scan8) orelse return error.NoHead2;
++    var a: cuda.Args = .{};
++    for ([_]u64{ xh, h.at(0, 0), out }) |x| a.add(x);
++    a.add(@as(i64, @intCast(h.V)));
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(h.V)));
++    try o.go(f, .{ head2_blocks, 1, 1 }, 256, head2_row_shared * @as(u32, if (rows > 8) 16 else 8), null, &a);
++}
++
++/// The second read: in `scores` [slots, V], the best four of every 2,048 words get all six bits (base == 0 writes in place).
++pub fn dsHead2Again(o: Ops, scores: u64, base: u64, xh: u64, h: Head2, slots: usize, logit_width: usize, step_i: usize, alpha: f32) !void {
++    const f = o.f.ds_head2_again orelse return error.NoHead2;
++    if (slots == 0 or slots > 16 or step_i >= logit_width) return error.Shape;
++    var a: cuda.Args = .{};
++    for ([_]u64{ scores, base }) |x| a.add(x);
++    a.add(@as(i64, @intCast(h.V)));
++    a.add(xh);
++    for (0..3) |i| a.add(h.at(i, 0));
++    for ([_]usize{ h.V, logit_width, step_i }) |x| a.add(@as(c_int, @intCast(x)));
++    a.add(alpha);
++    try o.go(f, .{ (h.V + 2047) / 2048, slots, 1 }, 256, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index e353584e1..fee6934ec 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -4,6 +4,10 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const shapes = @import("kernels_shapes.zig");
+ const glue_ops = @import("kernels_glue_ops.zig");
++pub const Head2 = glue_ops.Head2;
++pub const head2_k = glue_ops.head2_k;
++pub const head2_word = glue_ops.head2_word;
++pub const head2_slice = glue_ops.head2_slice;
+ const fitShared = @import("cuda").qlinear.block.experts.fitShared;
+ 
+ fn dim(x: usize) u32 {
+@@ -83,6 +87,12 @@ pub const Functions = struct {
+     vs_choose: ?cuda.Function = null,
+     /// glue.cu's native sm_121 Engram _fuse_dec epilogue (Mia 0132: TF_DSV41_CUDA_FUSE_DEC); optional
+     engram_fuse_dec: ?cuda.Function = null,
++    /// ds_head2.cuh (TF_DSV41_DS_HEAD2): the drafter's head in two steps; null in a fatbin built before it
++    ds_head2_scan8: ?cuda.Function = null,
++    ds_head2_scan16: ?cuda.Function = null,
++    ds_head2_again: ?cuda.Function = null,
++    ds_head2_turn: ?cuda.Function = null,
++    ds_head2_pack: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+ 
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+@@ -157,6 +167,14 @@ pub const Functions = struct {
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+         f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
++        f.ds_head2_scan8 = m_glue.function("dsv41_ds_head2_scan8") catch null;
++        f.ds_head2_scan16 = m_glue.function("dsv41_ds_head2_scan16") catch null;
++        if (f.ds_head2_scan16) |fun| {
++            if (!try fitShared(fun, "dsv41_ds_head2_scan16", glue_ops.head2_row_shared * 16, optin)) f.ds_head2_scan16 = null;
++        }
++        f.ds_head2_again = m_glue.function("dsv41_ds_head2_again") catch null;
++        f.ds_head2_turn = m_glue.function("dsv41_ds_head2_turn") catch null;
++        f.ds_head2_pack = m_glue.function("dsv41_ds_head2_pack") catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         return f;
+     }
+@@ -602,6 +620,9 @@ pub const Ops = struct {
+     pub const pickMerge = glue_ops.pickMerge;
+     pub const carry = glue_ops.carry;
+     pub const engramFuseDec = glue_ops.engramFuseDec;
++    pub const dsHead2Slice = glue_ops.dsHead2Slice;
++    pub const dsHead2Scan = glue_ops.dsHead2Scan;
++    pub const dsHead2Again = glue_ops.dsHead2Again;
+ 
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+     pub fn l2Segments(o: Ops, table: u64, n: usize, grid: usize, threads: usize, chunk: u32, bulk: bool) !void {
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+index 21673fdd5..32e8fd5c9 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+@@ -12,6 +12,7 @@ const Config = @import("config.zig").Config;
+ // CED replay's programs on the same emitter (TF_DSV41_PREFILL=replay)
+ test {
+     _ = @import("ced_test.zig");
++    _ = @import("ds_head2_test.zig");
+     _ = @import("multi_test.zig");
+     _ = @import("short_join.zig");
+     _ = @import("short_join_test.zig");
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 20f706cab..d9c0d1de9 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -62,6 +62,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_PIECES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DS_HEAD2", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 reads the drafter's output head in two steps: 2-bit scan + 6-bit top-4/2048 refinement; default 0)" },
+     .{ .name = "TF_DSV41_LANE_ALLOC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SYNC_EACH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_POLL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.54.0 (Apple Git-157)
+
