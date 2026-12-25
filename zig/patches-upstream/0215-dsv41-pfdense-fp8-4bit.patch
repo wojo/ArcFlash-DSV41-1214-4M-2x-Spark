@@ -1,0 +1,379 @@
+From 10dc4e8cbfdf7b0e519aff734386f614fb38e683 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Thu, 24 Dec 2026 19:38:29 -0500
+Subject: [PATCH] dsv41: extend PF_DENSE_FP8 e4m3 GEMMs to 4-bit (K2=8) dense
+ weights
+
+Ported from PLI 0257 (adapted to TensorFold + patches 0001..0214,
+including BM=256 and ACC16 variants in pfdense_fp8.cuh):
+- Add K2=8 (4-bit EXL3 mul1) unpack paths to pfdense_fp8_dec.cuh
+  (load_lanes_words, lanes_lo/hi, strip_lo/hi, STRIP_M2, e4m3_pair,
+  DecStep) and enable K2=8 in pfdense_fp8.cuh.
+- Instantiate DSV41_PFD_FP8(8) in pfdense_k8.cu (128, 256, and
+  256_acc16 for strips and lanes) and register all 6 K2=8 kernels in
+  dsv41_pending_2.zig.
+- Extend pfd.fp8_k2s to {8, 10, 12} with pfd.fp8Slot(k2) in
+  kernels_shapes.zig and kernels_pfd_fp8.zig, automatically covering
+  rot_quant2, swiglu_rot_quant, fused attn_pf wo_a, and FP8 GEMM for
+  4-bit dense packs such as Plus-Ten 2.8bpw.
+---
+ zig/kernels/cuda/exl3_block/pfdense_fp8.cuh   |  6 +--
+ .../cuda/exl3_block/pfdense_fp8_dec.cuh       | 53 ++++++++++++++-----
+ zig/kernels/cuda/exl3_block/pfdense_k8.cu     |  5 +-
+ zig/src/core/contract/dsv41_pending_2.zig     |  6 +++
+ .../families/deepseek_v41/block_prefill.zig   | 15 +++---
+ .../families/deepseek_v41/kernels_pfd_fp8.zig | 12 +++--
+ .../families/deepseek_v41/kernels_shapes.zig  | 19 ++++---
+ .../deepseek_v41/serve_knobs_apply.zig        |  2 +-
+ 8 files changed, 83 insertions(+), 35 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+index 37695dfc9..7979fc5d9 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8.cuh
+@@ -1,4 +1,4 @@
+-// TF_DSV41_PF_DENSE_FP8: pfdense's K2 10 / 12 (mul1) GEMM on FP8 tensor cores (mma.m16n8k32 e4m3, fp32/fp16 sums).
++// TF_DSV41_PF_DENSE_FP8: pfdense's K2 8 / 10 / 12 (mul1) GEMM on FP8 tensor cores (mma.m16n8k32 e4m3, fp32/fp16 sums).
+ 
+ // Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (Apache-2.0, patches 0026 and 0032).
+ #pragma once
+@@ -27,7 +27,7 @@ struct Lay {
+     static constexpr int STAGE = A_BYTES + W_BYTES;
+     static constexpr int RING = NST * STAGE;
+     static constexpr int BBUF = KT16 * 8 * 32 * 8;    // decoded e4m3 B fragments of a stage: 256 B a tile
+-    static constexpr int SMEM = RING + 2 * BBUF;      // 128: 43,008 / 45,056 B; 256/NST3: 80,896 / 83,968 B
++    static constexpr int SMEM = RING + 2 * BBUF;      // K2 8/10/12: 40,960 / 43,008 / 45,056 B; 256/NST3: 77,824 / 80,896 / 83,968 B
+     static constexpr int W_CHUNKS = KT16 * 8 * K2;     // 16-byte chunks of a stage's words
+     static constexpr int TPW = KT16 * 8 / NW;          // tiles a warp decodes a stage
+     static_assert(A_BYTES % 16 == 0 && STAGE % 16 == 0 && SMEM <= 101376, "16-byte stages fit 99 KiB");
+@@ -387,7 +387,7 @@ __device__ __forceinline__ void fp8_body(const Args& a, const float* __restrict_
+                     flush_f16x2(acc[mt][2 * nt + 1], t1);
+                 }
+             }
+-        } else if constexpr (L::TPW == 2 && NT >= 4 && (K2 == 10 || K2 == 12)) {
++        } else if constexpr (L::TPW == 2 && NT >= 4 && (K2 == 8 || K2 == 10 || K2 == 12)) {
+             DecStep<K2, LANES> ds;
+ #pragma unroll
+             for (int kq = 0; kq < fp8::KQ; ++kq) {
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
+index 891ed017f..ccc73c56f 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense_fp8_dec.cuh
+@@ -85,6 +85,10 @@ template <int K2>
+ __device__ __forceinline__ void load_lanes_words(const unsigned char* Wb, const FastLanes<K2>& fl, uint32_t& x0,
+                                                  uint32_t& x1, uint32_t& x2) {
+     const uint4 u = *reinterpret_cast<const uint4*>(Wb + fl.u_off);
++    if constexpr (K2 == 8) {   // a word a tile: a pair is the chunk's first two or last two
++        x0 = fl.off ? u.z : u.x; x1 = fl.off ? u.w : u.y; x2 = 0u;
++        return;
++    }
+     if (fl.off < 2u) {
+         if (fl.off == 0u) { x0 = u.x; x1 = u.y; x2 = u.z; }
+         else { x0 = u.y; x1 = u.z; x2 = u.w; }
+@@ -97,7 +101,11 @@ __device__ __forceinline__ void load_lanes_words(const unsigned char* Wb, const
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t lanes_lo(uint32_t hi, uint32_t p0) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)hi;
++        return e4m3x4(decode2_mul1((p0 >> 12) & 0xffffu, (p0 >> 8) & 0xffffu),
++                      decode2_mul1((p0 >> 4) & 0xffffu, p0 & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         return e4m3x4(decode2_mul1((p0 >> 11) & 0xffffu, (p0 >> 6) & 0xffffu),
+                       decode2_mul1((p0 >> 1) & 0xffffu, (hi >> 12) & 0xffffu));
+     } else {
+@@ -108,7 +116,11 @@ __device__ __forceinline__ uint32_t lanes_lo(uint32_t hi, uint32_t p0) {
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t lanes_hi(uint32_t hi, uint32_t lo) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)hi;
++        return e4m3x4(decode2_mul1((lo >> 12) & 0xffffu, (lo >> 8) & 0xffffu),
++                      decode2_mul1((lo >> 4) & 0xffffu, lo & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         (void)hi;
+         return e4m3x4(decode2_mul1((lo >> 15) & 0xffffu, (lo >> 10) & 0xffffu),
+                       decode2_mul1((lo >> 5) & 0xffffu, lo & 0xffffu));
+@@ -120,7 +132,11 @@ __device__ __forceinline__ uint32_t lanes_hi(uint32_t hi, uint32_t lo) {
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t strip_lo(uint32_t hi, uint32_t m2) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)m2;
++        return e4m3x4(decode2_mul1(hi >> 16, (hi >> 12) & 0xffffu),
++                      decode2_mul1((hi >> 8) & 0xffffu, (hi >> 4) & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         (void)m2;
+         return e4m3x4(decode2_mul1(hi >> 16, (hi >> 11) & 0xffffu),
+                       decode2_mul1((hi >> 6) & 0xffffu, (hi >> 1) & 0xffffu));
+@@ -132,7 +148,11 @@ __device__ __forceinline__ uint32_t strip_lo(uint32_t hi, uint32_t m2) {
+ 
+ template <int K2>
+ __device__ __forceinline__ uint32_t strip_hi(uint32_t m2, uint32_t mid) {
+-    if constexpr (K2 == 10) {
++    if constexpr (K2 == 8) {
++        (void)mid;
++        return e4m3x4(decode2_mul1(m2 >> 16, (m2 >> 12) & 0xffffu),
++                      decode2_mul1((m2 >> 8) & 0xffffu, (m2 >> 4) & 0xffffu));
++    } else if constexpr (K2 == 10) {
+         (void)mid;
+         return e4m3x4(decode2_mul1(m2 >> 16, (m2 >> 11) & 0xffffu),
+                       decode2_mul1((m2 >> 6) & 0xffffu, (m2 >> 1) & 0xffffu));
+@@ -142,22 +162,26 @@ __device__ __forceinline__ uint32_t strip_hi(uint32_t m2, uint32_t mid) {
+     }
+ }
+ 
++// Where a strip's second half begins, in bits past its first state.
++template <int K2>
++constexpr int STRIP_M2 = K2 == 8 ? 16 : K2 == 10 ? 20 : 18;
++
+ // Warp's tile pair ti0, ti0 + 1 of raw stage W as e4m3 B fragments (used in prologue and BM=128/ACC16).
+ template <int K2, bool LANES>
+ __device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, const FastLanes<K2>& fl,
+                                           const FastStrip<K2>& fs, int lane, uint2& f0, uint2& f1) {
+     constexpr int TW = 4 * K2;
+-    if constexpr (!LANES && (K2 == 10 || K2 == 12)) {
++    if constexpr (!LANES && (K2 == 8 || K2 == 10 || K2 == 12)) {
+         (void)fl; (void)lane;
+         const uint32_t* t0 = reinterpret_cast<const uint32_t*>(Wb) + ti0 * TW;
+         const uint32_t r0 = t0[fs.w0], r1 = t0[fs.w1], r2 = t0[fs.w2];
+         const uint32_t hi0 = __funnelshift_l(r1, r0, fs.off), mid0 = __funnelshift_l(r2, r1, fs.off);
+-        const uint32_t m20 = __funnelshift_l(mid0, hi0, K2 == 10 ? 20 : 18);
++        const uint32_t m20 = __funnelshift_l(mid0, hi0, STRIP_M2<K2>);
+         f0 = make_uint2(strip_lo<K2>(hi0, m20), strip_hi<K2>(m20, mid0));
+         const uint32_t* t1 = t0 + TW;
+         const uint32_t q0 = t1[fs.w0], q1 = t1[fs.w1], q2 = t1[fs.w2];
+         const uint32_t hi1 = __funnelshift_l(q1, q0, fs.off), mid1 = __funnelshift_l(q2, q1, fs.off);
+-        const uint32_t m21 = __funnelshift_l(mid1, hi1, K2 == 10 ? 20 : 18);
++        const uint32_t m21 = __funnelshift_l(mid1, hi1, STRIP_M2<K2>);
+         f1 = make_uint2(strip_lo<K2>(hi1, m21), strip_hi<K2>(m21, mid1));
+     } else if constexpr (!LANES) {
+         (void)fl; (void)fs;
+@@ -165,11 +189,13 @@ __device__ __forceinline__ void e4m3_pair(const unsigned char* Wb, int ti0, cons
+         uint32_t w[lane_words<K2>()], s[8];
+         load_lane_words<K2>(W + ti0 * TW, lane, w); lane_states<K2>(w, lane, s); f0 = e4m3_frag(s);
+         load_lane_words<K2>(W + (ti0 + 1) * TW, lane, w); lane_states<K2>(w, lane, s); f1 = e4m3_frag(s);
+-    } else if constexpr (K2 == 10 || K2 == 12) {
++    } else if constexpr (K2 == 8 || K2 == 10 || K2 == 12) {
+         (void)ti0; (void)fs;
+         uint32_t x0, x1, x2, hi0, lo0, hi1, lo1;
+         load_lanes_words<K2>(Wb, fl, x0, x1, x2);
+-        if constexpr (K2 == 10) {
++        if constexpr (K2 == 8) {
++            hi0 = lo0 = x0; hi1 = lo1 = x1;
++        } else if constexpr (K2 == 10) {
+             const uint32_t sl = fl.bo16 ? 0x4321u : 0x6543u;
+             hi0 = __byte_perm(x1, x0, sl + 0x1111u); lo0 = __byte_perm(x1, x0, sl);
+             hi1 = __byte_perm(x2, x1, sl); lo1 = __byte_perm(x2, x1, sl - 0x1111u);
+@@ -208,7 +234,10 @@ struct DecStep {
+         if constexpr (LANES) {
+             (void)fs;
+             uint32_t hi0, lo0, hi1, lo1;
+-            if constexpr (K2 == 10) {
++            if constexpr (K2 == 8) {
++                (void)fl;
++                hi0 = lo0 = a; hi1 = lo1 = b;
++            } else if constexpr (K2 == 10) {
+                 const uint32_t sl = fl.bo16 ? 0x4321u : 0x6543u;
+                 hi0 = __byte_perm(b, a, sl + 0x1111u); lo0 = __byte_perm(b, a, sl);
+                 hi1 = __byte_perm(c, b, sl); lo1 = __byte_perm(c, b, sl - 0x1111u);
+@@ -222,7 +251,7 @@ struct DecStep {
+         } else {
+             (void)fl; (void)lane;
+             const uint32_t hi = __funnelshift_l(b, a, fs.off), mid = __funnelshift_l(c, b, fs.off);
+-            a = hi; b = __funnelshift_l(mid, hi, K2 == 10 ? 20 : 18); c = mid;
++            a = hi; b = __funnelshift_l(mid, hi, STRIP_M2<K2>); c = mid;
+         }
+     }
+     __device__ __forceinline__ void t0_lo() {
+@@ -247,7 +276,7 @@ struct DecStep {
+         } else {
+             (void)Dn;
+             const uint32_t hi = __funnelshift_l(b, a, fs.off), mid = __funnelshift_l(c, b, fs.off);
+-            a = hi; b = __funnelshift_l(mid, hi, K2 == 10 ? 20 : 18); c = mid;
++            a = hi; b = __funnelshift_l(mid, hi, STRIP_M2<K2>); c = mid;
+         }
+     }
+     __device__ __forceinline__ void t1_c() {
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k8.cu b/zig/kernels/cuda/exl3_block/pfdense_k8.cu
+index 37756c660..87693348a 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k8.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k8.cu
+@@ -3,7 +3,7 @@
+ 
+ 
+ // pfdense (TF_DSV41_PF_DENSE=fused) at K2 = 8 (4 bits): strips and lanes, every config of pfdense_args.h
+-#include "pfdense.cuh"
++#include "pfdense_fp8.cuh"
+ 
+ #define DSV41_PFD_K2 8
+ #define DSV41_PFD_LN false
+@@ -17,3 +17,6 @@ template __global__ void dsv41_pfd::pfd_dequant_kernel<8, true>(const uint32_t*
+     half* __restrict__, int);
+ 
+ DSV41_PFD_WIDTH(8)
++
++// TF_DSV41_PF_DENSE_FP8: the e4m3 GEMMs of this width (4-bit weights, e.g. Plus-Ten 2.8bpw)
++DSV41_PFD_FP8(8)
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 71c5c5460..1765a1e82 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -299,6 +299,12 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_rot_quant2_e4m3", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_rot_quant2_e4m3", .threads = 256, .dynamic = 65536, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_swiglu_rot_quant_e4m3", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_swiglu_rot_quant_e4m3", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_swiglu_rot_quant_e4m3_bf16", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k8 tf_dsv41_pfd_fp8_k8", .image = "dsv41_pfdense_k8", .symbol = "tf_dsv41_pfd_fp8_k8", .threads = 256, .dynamic = 40960, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k8 tf_dsv41_pfd_fp8_lanes_k8", .image = "dsv41_pfdense_k8", .symbol = "tf_dsv41_pfd_fp8_lanes_k8", .threads = 256, .dynamic = 40960, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k8 tf_dsv41_pfd_fp8_256_k8", .image = "dsv41_pfdense_k8", .symbol = "tf_dsv41_pfd_fp8_256_k8", .threads = 512, .dynamic = 77824, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k8 tf_dsv41_pfd_fp8_256_k8_acc16", .image = "dsv41_pfdense_k8", .symbol = "tf_dsv41_pfd_fp8_256_k8_acc16", .threads = 512, .dynamic = 77824, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k8 tf_dsv41_pfd_fp8_256_lanes_k8", .image = "dsv41_pfdense_k8", .symbol = "tf_dsv41_pfd_fp8_256_lanes_k8", .threads = 512, .dynamic = 77824, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pfdense_k8 tf_dsv41_pfd_fp8_256_lanes_k8_acc16", .image = "dsv41_pfdense_k8", .symbol = "tf_dsv41_pfd_fp8_256_lanes_k8_acc16", .threads = 512, .dynamic = 77824, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_lanes_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_lanes_k10", .threads = 256, .dynamic = 43008, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 122, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfdense_k10 tf_dsv41_pfd_fp8_256_k10", .image = "dsv41_pfdense_k10", .symbol = "tf_dsv41_pfd_fp8_256_k10", .threads = 512, .dynamic = 80896, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 57e9dcb08..87555b486 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -591,15 +591,16 @@ test "C7b: L.sh.g and L.sh.u are BF16 only when shared w1/w2/w3 all run FP8 dens
+     const c: Config = .{};
+     const pfd_cfg: PfDense = .{};
+     const base_o: block.Options = .{ .pf_dense_fp8 = true, .pfd = &pfd_cfg };
+-    const cases = [_]struct { o: block.Options, n: i64, bad_w: ?[]const u8 = null, bad_k2: u32 = 8, bf16: bool }{
+-        .{ .o = base_o, .n = 256, .bf16 = true },
+-        .{ .o = .{ .pf_dense_fp8 = false, .pfd = &pfd_cfg }, .n = 256, .bf16 = false },
+-        .{ .o = .{ .pf_dense_fp8 = true, .pfd = null }, .n = 256, .bf16 = false },
++    const cases = [_]struct { o: block.Options, n: i64, bad_w: ?[]const u8 = null, bad_k2: u32 = 16, bf16: bool }{
++        .{ .o = base_o, .n = 1024, .bf16 = true },
++        .{ .o = .{ .pf_dense_fp8 = false, .pfd = &pfd_cfg }, .n = 1024, .bf16 = false },
++        .{ .o = .{ .pf_dense_fp8 = true, .pfd = null }, .n = 1024, .bf16 = false },
+         .{ .o = base_o, .n = 64, .bf16 = false },
+         .{ .o = .{ .pf_dense_fp8 = true, .pfd = &pfd_cfg, .branches = true, .pf_overlap = 2, .world = 2 }, .n = 1024, .bf16 = false },
+-        .{ .o = base_o, .n = 256, .bad_w = "L2.moe.shared.0.w1", .bad_k2 = 8, .bf16 = false },
+-        .{ .o = base_o, .n = 256, .bad_w = "L2.moe.shared.0.w2", .bad_k2 = 8, .bf16 = false },
+-        .{ .o = base_o, .n = 256, .bad_w = "L2.moe.shared.0.w3", .bad_k2 = 16, .bf16 = false },
++        .{ .o = base_o, .n = 1024, .bad_w = "L2.moe.shared.0.w1", .bad_k2 = 8, .bf16 = true },
++        .{ .o = base_o, .n = 1024, .bad_w = "L2.moe.shared.0.w1", .bad_k2 = 16, .bf16 = false },
++        .{ .o = base_o, .n = 1024, .bad_w = "L2.moe.shared.0.w2", .bad_k2 = 16, .bf16 = false },
++        .{ .o = base_o, .n = 1024, .bad_w = "L2.moe.shared.0.w3", .bad_k2 = 16, .bf16 = false },
+     };
+     for (cases) |tc| {
+         var w: block.Widths = .{};
+diff --git a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+index 2eaa871f2..88bf36397 100644
+--- a/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
++++ b/zig/src/families/deepseek_v41/kernels_pfd_fp8.zig
+@@ -1,4 +1,4 @@
+-//! pfdense_fp8.cuh (TF_DSV41_PF_DENSE_FP8): rot_in + e4m3 quantize, then pfdense's K2 10 / 12 GEMM on FP8 MMA.
++//! pfdense_fp8.cuh (TF_DSV41_PF_DENSE_FP8): rot_in + e4m3 quantize, then pfdense's K2 8 / 10 / 12 GEMM on FP8 MMA.
+ 
+ const cuda = @import("cuda");
+ const std = @import("std");
+@@ -24,8 +24,8 @@ pub const Set = struct {
+     rot_quant2: cuda.Function,
+     swiglu_rot_quant: cuda.Function,
+     swiglu_rot_quant_bf16: cuda.Function,
+-    gemm: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes]
+-    gemm256: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 10, 12][lanes], BM=256 / NST=3
++    gemm: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 8, 10, 12][lanes]
++    gemm256: [pfd.fp8_k2s.len][2]cuda.Function, // [K2 8, 10, 12][lanes], BM=256 / NST=3
+     gemm256_acc16: ?[pfd.fp8_k2s.len][2]cuda.Function = null,
+ 
+     /// pf: the pfdense images by pfd.k2s; k10's also holds rot_quant and rot_quant2.
+@@ -77,7 +77,7 @@ fn launchGemm(o: Ops, s: Set, a: pfd.Args, xsc: u64, k2: u32, lanes: bool, sms:
+     g.add(a);
+     g.add(xsc);
+     g.add(@as(c_int, @intFromBool(fp8CsOut(M, N, a.out_type, o.l2_bytes))));
+-    const ki: usize = if (k2 == 10) 0 else 1;
++    const ki: usize = pfd.fp8Slot(k2) orelse return error.Shape;
+     const li: usize = @intFromBool(lanes);
+     if (pfd.fp8Use256(M, N, sms)) {
+         const f256 = if (s.gemm256_acc16) |a16| a16[ki][li] else s.gemm256[ki][li];
+@@ -135,10 +135,14 @@ pub fn gemm(o: Ops, a: pfd.Args, x: u64, x_dtype: c_int, suh: u64, xsc: u64, k2:
+ 
+ test "pfd fp8 256 tile and L2-aware group sizing" {
+     const t = std.testing;
++    try t.expectEqual(@as(u32, 40960), pfd.fp8Smem(8));
++    try t.expectEqual(@as(u32, 77824), pfd.fp8Smem256(8));
+     try t.expectEqual(@as(u32, 80896), pfd.fp8Smem256(10));
+     try t.expectEqual(@as(u32, 83968), pfd.fp8Smem256(12));
+     try t.expectEqual(@as(u32, 65536), pfd.rot2Smem(pfd.rot_max_k));
+     try t.expectEqual(@as(u32, 20480), pfd.rot2Smem(5120));
++    try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k8", pfd.fp8Symbol256(8, true));
++    try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_k8_acc16", pfd.fp8Symbol256Acc16(8, false));
+     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_k10", pfd.fp8Symbol256(10, false));
+     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_lanes_k12", pfd.fp8Symbol256(12, true));
+     try t.expectEqualStrings("tf_dsv41_pfd_fp8_256_k10_acc16", pfd.fp8Symbol256Acc16(10, false));
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 411a92e1a..0136fcfe1 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -142,17 +142,19 @@ pub const topk = struct {
+     }
+ };
+ 
+-test "pfd fp8: K2 10 / 12 shapes of 128-column blocks fit; other widths, short segments and long rows keep fp16" {
++test "pfd fp8: K2 8 / 10 / 12 shapes of 128-column blocks fit; other widths, short segments and long rows keep fp16" {
+     const p = pfd;
+-    try std.testing.expect(p.fp8Fits(p.fp8_min_rows, 4096, 1024, 10) and p.fp8Fits(4096, 16384, 128, 12));
+-    for ([_]i64{ 8, 16 }) |k2| try std.testing.expect(!p.fp8Fits(4096, 4096, 4096, k2));
++    try std.testing.expect(p.fp8Fits(p.fp8_min_rows, 5120, 1280, 8) and p.fp8Fits(p.fp8_min_rows, 4096, 1024, 10) and p.fp8Fits(4096, 16384, 128, 12));
++    for ([_]i64{ 6, 16 }) |k2| try std.testing.expect(!p.fp8Fits(4096, 4096, 4096, k2));
+     try std.testing.expect(!p.fp8Fits(p.fp8_min_rows - 1, 4096, 1024, 10)); // below fp8_min_rows
+     try std.testing.expect(!p.fp8Fits(p.fp8_min_rows, 4096 + 64, 1024, 10)); // K % 128: the quantize's warp-uniform passes
+     try std.testing.expect(!p.fp8Fits(p.fp8_min_rows, 16384 + 128, 1024, 10)); // the row's fp16 past rot_max_k
+     try std.testing.expect(!p.fp8Fits(p.fp8_min_rows, 4096, 1024 + 64, 12));
++    try std.testing.expectEqual(@as(u32, 40960), p.fp8Smem(8));
+     try std.testing.expectEqual(@as(u32, 43008), p.fp8Smem(10));
+     try std.testing.expectEqual(@as(u32, 45056), p.fp8Smem(12));
+     try std.testing.expectEqual(@as(u32, 32768), p.rotSmem(p.rot_max_k));
++    try std.testing.expectEqualStrings("tf_dsv41_pfd_fp8_lanes_k8", p.fp8Symbol(8, true));
+     try std.testing.expectEqualStrings("tf_dsv41_pfd_fp8_lanes_k12", p.fp8Symbol(12, true));
+     try std.testing.expectEqualStrings("tf_dsv41_pfd_fp8_k10", p.fp8Symbol(10, false));
+ }
+@@ -514,8 +516,11 @@ pub const pfd = struct {
+         return std.fmt.comptimePrint("_ZN9dsv41_pfd18pfd_dequant_kernelILi{d}ELb{d}EEEvPKjxxP6__halfi", .{ k2, @intFromBool(lanes) });
+     }
+ 
+-    /// TF_DSV41_PF_DENSE_FP8 (pfdense_fp8.cuh): K2 10 / 12 e4m3 GEMMs, 128 x 128 (8 warps) or 256 x 128 (16 warps).
+-    pub const fp8_k2s = [_]u32{ 10, 12 };
++    /// TF_DSV41_PF_DENSE_FP8 (pfdense_fp8.cuh): K2 8 / 10 / 12 e4m3 GEMMs, 128 x 128 (8 warps) or 256 x 128 (16 warps).
++    pub const fp8_k2s = [_]u32{ 8, 10, 12 };
++    pub fn fp8Slot(k2: u32) ?usize {
++        return std.mem.indexOfScalar(u32, &fp8_k2s, k2);
++    }
+     pub const fp8_threads: u32 = 256;
+     pub const fp8_bm: usize = 128;
+     pub const fp8_threads256: u32 = 512;
+@@ -575,9 +580,9 @@ pub const pfd = struct {
+         return @intCast(4 * k);
+     }
+ 
+-    /// The e4m3 path's shapes: K2 10 / 12, `fp8_min_rows`+ rows, K 128-blocks up to rot_max_k, N 128-blocks.
++    /// The e4m3 path's shapes: K2 8 / 10 / 12, `fp8_min_rows`+ rows, K 128-blocks up to rot_max_k, N 128-blocks.
+     pub fn fp8Fits(m: i64, k: i64, n: i64, k2: i64) bool {
+-        if (k2 != 10 and k2 != 12) return false;
++        if (k2 != 8 and k2 != 10 and k2 != 12) return false;
+         return m >= fp8_min_rows and k >= 128 and @rem(k, 128) == 0 and k <= rot_max_k and n >= 128 and @rem(n, 128) == 0;
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 4259096f7..2280aae3a 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -154,7 +154,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.rot_fold & 2 != 0) log.info("rot fold: {s}", .{if (f.opts.r1) "R1's attention merge writes wo_a's rotated rows (no wo_a rot_in launch)" else "bit 1 folds R1's split attention only; without R1 wo_a keeps its rot_in launch"});
+     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
+     if (f.opts.index_tp_shard) log.info("index TP shard: streamed prefill top-k sharded across {d} ranks (TF_DSV41_INDEX_TP_SHARD)", .{f.opts.world});
+-    if (f.opts.pf_dense_fp8) log.info("pf dense fp8: {s}", .{if (f.opts.pfd != null) "K2 10 / 12 prefill projections of 128+ rows on e4m3 tensor cores (TF_DSV41_PF_DENSE_FP8)" else "TF_DSV41_PF_DENSE_FP8=1 acts with TF_DSV41_PF_DENSE=fused only; fp16 projections run"});
++    if (f.opts.pf_dense_fp8) log.info("pf dense fp8: {s}", .{if (f.opts.pfd != null) "K2 8 / 10 / 12 prefill projections of 1024+ rows on e4m3 tensor cores (TF_DSV41_PF_DENSE_FP8)" else "TF_DSV41_PF_DENSE_FP8=1 acts with TF_DSV41_PF_DENSE=fused only; fp16 projections run"});
+     if (f.opts.gm_fp8) log.info("gm fp8: {s}", .{if (f.opts.gm_v2 != .off) (if (f.opts.gm_fp8_v2) (if (dk.gm_fp8.aheadKnob(env(dk.gm_fp8.ahead_name)) catch false) "routed-MoE prefill of 1024+ rows on E4M3 tensor cores at BM=128 with L2 weight prefetch (TF_DSV41_GM_FP8_V2 + TF_DSV41_GM_FP8_AHEAD)" else "routed-MoE prefill of 1024+ rows on E4M3 tensor cores at BM=128 (TF_DSV41_GM_FP8_V2)") else "routed-MoE prefill of 1024+ rows on E4M3 tensor cores (TF_DSV41_GM_FP8)") else "TF_DSV41_GM_FP8=1 acts with TF_DSV41_GM_V2=1 or split only; fp16 x3gm runs"});
+     if (f.opts.gm_fp8_v2 and !f.opts.gm_fp8) log.info("gm fp8 v2: TF_DSV41_GM_FP8_V2=1 acts with TF_DSV41_GM_FP8=1 only; fp16 x3gm runs", .{});
+     if (f.opts.rg_tc) log.info("router tc: prefill router logits and indexer head weights of 64+ rows on bf16 tensor cores (TF_DSV41_RG_TC)", .{});
+-- 
+2.54.0 (Apple Git-157)
+

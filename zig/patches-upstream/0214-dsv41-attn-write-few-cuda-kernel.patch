@@ -1,0 +1,748 @@
+From 0ef102128c52bd23c59ba1c3e68a988f7024b352 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Thu, 24 Dec 2026 19:35:13 -0500
+Subject: [PATCH] dsv41: TF_DSV41_ATTN_WRITE_FEW=1 CUDA decode attention for
+ 1..4 rows with ROT_FOLD bit 1 (PLI 0252)
+
+Port of ProprietaryLegal patch 0252 (PLI Labs) onto TensorFold
+1ce28b9630b8 + ArcFlash v1.2.0 (patch 0205):
+- Adds attn_wh.cuh (87,680 B SMEM, 16 heads/block, 4 clusters/row at
+  1..2 rows and 2 clusters/row at 3..4 rows) using attn_wr.cuh's exact
+  by-place helpers, wr_chain/wr_sum, and Args.qrope bit 1 (SWA direct).
+- Extends wh_body with template <bool ROWS, int CS, bool ROT> and exports
+  both plain and ROT_FOLD bit-1 (RotIn) entrypoints wired through
+  kernels_ops.zig and kernels_attn_rot.zig so ATTN_WRITE_FEW=1 fires under
+  our default ROT_FOLD=3. Bit-exact.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/deepseek_v41/attn_cuda.cu    |  21 ++
+ zig/kernels/cuda/deepseek_v41/attn_wh.cuh     | 324 ++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |   8 +
+ .../deepseek_v41/attn_wr_wiring_test.zig      |  69 ++--
+ zig/src/families/deepseek_v41/catalog.zig     |   2 +-
+ .../deepseek_v41/catalog_geometry.zig         |   3 +-
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   3 +-
+ .../deepseek_v41/kernels_attn_rot.zig         |   1 +
+ .../families/deepseek_v41/kernels_attn_wr.zig |  59 +++-
+ zig/src/families/deepseek_v41/kernels_ops.zig |   3 +
+ zig/src/families/deepseek_v41/serve_knobs.zig |   5 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   1 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 16 files changed, 477 insertions(+), 27 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/attn_wh.cuh
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 1d403986c..4069fa2e1 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -366,6 +366,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ATTN_SPLIT_SWA_ROWS` | tool, test | other |
+ | `TF_DSV41_ATTN_SWA_DIRECT` | tool, test | other |
+ | `TF_DSV41_ATTN_WRITE` | tool, test | other |
++| `TF_DSV41_ATTN_WRITE_FEW` | tool, test | other |
+ | `TF_DSV41_BATCH_SHORT` | tool, test | other |
+ | `TF_DSV41_BIAS_VL` | tool, test | other |
+ | `TF_DSV41_BOOT_GROWTH_GIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 364dae6ef..e4345f21f 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -735,6 +735,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ATTN_SWA_DIRECT` | 0 or 1 |
+ | `TF_DSV41_ATTN_PF_CUDA` | 0 or 1 |
+ | `TF_DSV41_ATTN_WRITE` | 0 or 1 (1: a written round's attention with chosen keys on attn_wr.cuh, the same bytes as split_kernel / split_rot_kernel; default 0) |
++| `TF_DSV41_ATTN_WRITE_FEW` | 0 or 1 (1: the same for rounds of 1 to 4 rows on attn_wh.cuh, plain and ROT_FOLD bit 1; default 0) |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+ | `TF_DSV41_PRUNE_KIT` | 0 or 1 |
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index f99c7344b..040260135 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -425,6 +425,7 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
+ #include "attn_rot.cuh"
+ #include "attn_pf.cuh"
+ #include "attn_wr.cuh"
++#include "attn_wh.cuh"
+ #include "attn_pf_stream.cuh"
+ #include "attn_rms2.cuh"
+ 
+@@ -602,3 +603,23 @@ TF_ATTN_WR_ROT(tf_dsv41_attn_wr_rot, false, false)
+ TF_ATTN_WR_ROT(tf_dsv41_attn_wr_rot_rows, true, false)
+ #undef TF_ATTN_WR
+ #undef TF_ATTN_WR_ROT
++// TF_DSV41_ATTN_WRITE_FEW: the same for 1 to 4 rows, 16 heads a block, plain and ROT_FOLD bit 1.
++#define TF_ATTN_WH(NAME, ROWS, CS) \
++    extern "C" __global__ void __launch_bounds__(dsv41_attn::WR_NT, 1) NAME(dsv41_attn::Args a) { \
++        dsv41_attn::RotIn empty{}; \
++        dsv41_attn::wh_body<ROWS, CS, false>(a, empty); \
++    }
++#define TF_ATTN_WH_ROT(NAME, ROWS, CS) \
++    extern "C" __global__ void __launch_bounds__(dsv41_attn::WR_NT, 1) NAME(dsv41_attn::Args a, const dsv41_attn::RotIn ro) { \
++        dsv41_attn::wh_body<ROWS, CS, true>(a, ro); \
++    }
++TF_ATTN_WH(tf_dsv41_attn_wh_4, false, 2)
++TF_ATTN_WH(tf_dsv41_attn_wh_4_rows, true, 2)
++TF_ATTN_WH(tf_dsv41_attn_wh_2, false, 1)
++TF_ATTN_WH(tf_dsv41_attn_wh_2_rows, true, 1)
++TF_ATTN_WH_ROT(tf_dsv41_attn_wh_rot_4, false, 2)
++TF_ATTN_WH_ROT(tf_dsv41_attn_wh_rot_4_rows, true, 2)
++TF_ATTN_WH_ROT(tf_dsv41_attn_wh_rot_2, false, 1)
++TF_ATTN_WH_ROT(tf_dsv41_attn_wh_rot_2_rows, true, 1)
++#undef TF_ATTN_WH
++#undef TF_ATTN_WH_ROT
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_wh.cuh b/zig/kernels/cuda/deepseek_v41/attn_wh.cuh
+new file mode 100644
+index 000000000..2f90b32e3
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_wh.cuh
+@@ -0,0 +1,324 @@
++// SPDX-License-Identifier: Apache-2.0
++// Attention when replies are written, few rows (1 to 4): split_kernel's / split_rot_kernel's bytes with 16 heads a block
++// and two tiles of 32 keys at a time. Port of PLI Labs patch 0252 (TF_DSV41_ATTN_WRITE_FEW), extended with ROT_FOLD bit 1
++// (RotIn) fusion using attn_wr.cuh's wr_signs<ROT> / wr_emit<ROT>. Operands by place after jayleaton/deepseek-v41-tensorfold-spark
++// patch 0082 (Copyright 2026 Jay Leaton, Apache-2.0).
++// A row's 5 pieces x 2 head halves (CS = 2: x 2 column halves) are clusters of five blocks, one a piece. Each warp scores
++// the 16 heads against 8 keys of its tile, the two tiles' running maxima follow in split_kernel's order, then each warp adds
++// both tiles, one after the other, to its own 64 (CS = 2: 32) columns. The merge is attn_wr.cuh's, a fifth of the segments a block.
++#pragma once
++
++constexpr int WH_SM_Q = 0;                              // [16][512] bf16 by place
++constexpr int WH_SM_KV = 16384;                         // [2][32][512] bf16 by place
++constexpr int WH_SM_P = WH_SM_KV + 65536;               // [2][16][32] bf16
++constexpr int WH_SM_TMAX = WH_SM_P + 2048;              // [2][4][16] fp32
++constexpr int WH_SM_WSUM = WH_SM_TMAX + 512;            // [2][4][16] fp32
++constexpr int WH_SM_PHYS = WH_SM_WSUM + 512;            // [128] int32
++constexpr int WH_SM_HAS = WH_SM_PHYS + 512;             // [4] int32
++constexpr int WH_SM_CS = WH_SM_HAS + 64;                // [64] fp32
++constexpr int WH_SM_ML = WH_SM_CS + 256;                // [32] m, [32] l (16 used)
++constexpr int WH_SM_ABF = WH_SM_ML + 256;               // wr_chain's table
++constexpr int WH_SMEM = WH_SM_ABF + 12 * 128 + 64;      // 87,680 B
++constexpr int WH_SM_PO = 0;                             // after the products: [16][512] fp32
++static_assert(WH_SMEM == 87680 && WH_SMEM % 128 == 0 && 16 * D * 4 <= WH_SM_P, "shared memory");
++
++struct WhRaw { uint2 v[10]; uint2 sc; };                // a thread's 72 or 80 bytes of a stored key and the key's scales
++
++__device__ __forceinline__ void wh_load(WhRaw& w, const uint8_t* V, const uint8_t* S, long long vs, long long ss, int row, int lane8) {
++    const uint2* v = reinterpret_cast<const uint2*>(V + (row >= 0 ? row : 0) * vs);
++    const uint2 z = make_uint2(0u, 0u);
++#pragma unroll
++    for (int i = 0; i < 3; ++i) {
++        const int u = 8 * i + lane8;
++        w.v[2 * i] = row >= 0 ? v[2 * u] : z;
++        w.v[2 * i + 1] = row >= 0 ? v[2 * u + 1] : z;
++    }
++    const int u = 24 + lane8, at = u < NOPE / 16 ? 2 * u : NOPE / 8 + 4 * (u - NOPE / 16);
++#pragma unroll
++    for (int e = 0; e < 4; ++e) w.v[6 + e] = row >= 0 && (e < 2 || lane8 >= 4) ? v[at + e] : z;
++    w.sc = row >= 0 ? *reinterpret_cast<const uint2*>(S + row * ss) : z;
++}
++
++// wr_dequant_tile from registers, into tile t of the pair
++__device__ __forceinline__ void wh_unpack(uint8_t* kv, const WhRaw& w, int key, int lane8) {
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int u = 8 * i + lane8;
++        uint4 o0, o1;
++        if (u < NOPE / 16) {
++            const uint2 r0 = w.v[2 * i], r1 = w.v[2 * i + 1];
++            const int j = u >> 2;
++            const float s = pow2b(((j < 4 ? w.sc.x : w.sc.y) >> ((j & 3) * 8)) & 0xffu);
++            o0 = make_uint4(deq2(r0.x & 0xffffu, s, s), deq2(r0.y & 0xffffu, s, s), deq2(r1.x & 0xffffu, s, s), deq2(r1.y & 0xffffu, s, s));
++            o1 = make_uint4(deq2(r0.x >> 16, s, s), deq2(r0.y >> 16, s, s), deq2(r1.x >> 16, s, s), deq2(r1.y >> 16, s, s));
++        } else {
++            o0 = make_uint4(w.v[6].x, w.v[7].x, w.v[8].x, w.v[9].x);
++            o1 = make_uint4(w.v[6].y, w.v[7].y, w.v[8].y, w.v[9].y);
++        }
++        const bool up = lane8 < 4;
++        const int b = up ? 0 : 1;
++        *reinterpret_cast<uint4*>(kv + wr_kswz(key, wr_chunk(u, b))) = wr_sel(up, o0, o1);
++        *reinterpret_cast<uint4*>(kv + wr_kswz(key, wr_chunk(u, b ^ 1))) = wr_sel(up, o1, o0);
++    }
++}
++
++template <bool ROWS, int CS, bool ROT>
++__device__ __forceinline__ void wh_body(const Args& a, const RotIn& ro) {
++    extern __shared__ __align__(16) uint8_t sm[];
++    constexpr int JN = 4 / CS;                                           // 16-column units a warp
++    const int r = blockIdx.z, band = blockIdx.y / CS, side = blockIdx.y % CS, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int wt = warp >> 2, wn = warp & 3, g = lane >> 2, tq = lane & 3, key = tid >> 3, lane8 = tid & 7;
++    const int c = static_cast<int>(cl_rank());
++    const uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++    float* sm_cs = reinterpret_cast<float*>(sm + WH_SM_CS);
++    float* ml = reinterpret_cast<float*>(sm + WH_SM_ML);
++    float* abf = reinterpret_cast<float*>(sm + WH_SM_ABF);
++    float* tmax = reinterpret_cast<float*>(sm + WH_SM_TMAX);
++    float* wsum = reinterpret_cast<float*>(sm + WH_SM_WSUM);
++    int* phys = reinterpret_cast<int*>(sm + WH_SM_PHYS);
++    int* has = reinterpret_cast<int*>(sm + WH_SM_HAS);
++    const float NINF = -INFINITY;
++    // what the first steps and the merge need, all asked for at once
++    int tk = -1;
++    if (tid < CH && c < NCOMP && c * CH + tid < a.ts && a.has_comp) tk = a.tok[static_cast<long long>(r) * a.ts + c * CH + tid];
++    const int cnt = a.has_comp ? a.cnt[r] : 0;
++    const float sink = tid < 16 ? a.sink[16 * band + tid] : 0.f;
++    constexpr int NSEG = 64 / CS, SEGS = CS == 1 ? 2 : 1;                 // this cluster's pieces of 128 columns; a warp's of them
++    auto seg_h = [&](int s) { return CS == 1 ? s >> 2 : s >> 1; };
++    auto seg_d = [&](int s) { return CS == 1 ? (s & 3) * 128 : (2 * side + (s & 1)) * 128; };
++    uint2 su[SEGS];
++#pragma unroll
++    for (int k = 0; k < SEGS; ++k) {
++        const int s = c + NCH * (warp + 8 * k);
++        su[k] = s < NSEG ? wr_signs<ROT>(ro, 16 * band + seg_h(s), seg_d(s) + 4 * lane) : make_uint2(0u, 0u);
++    }
++    const uint4* q4 = reinterpret_cast<const uint4*>(a.q + (static_cast<long long>(r) * 32 + 16 * band + (tid >> 4)) * D);
++    uint4 qv[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) qv[i] = q4[16 * i + (tid & 15)];
++    auto works = [&](int cc) { return cc == NCOMP || cc * CH < cnt; };
++    const bool mine = works(c);
++    const int at = row_pos<ROWS>(a, r);
++    const float* csr = a.cs + static_cast<long long>(at) * a.csst;
++    if (tid < 64) sm_cs[tid] = csr[tid];
++    float acc[2 * JN][4];
++#pragma unroll
++    for (int j = 0; j < 2 * JN; ++j)
++        for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
++    float om0 = NINF, om1 = NINF, l0 = 0.f, l1 = 0.f;
++    if (mine) {
++        if (tid < CH) {
++            const long long sl = ROWS ? a.sl[r] : 0;
++            int row = -1;
++            if (c < NCOMP) {
++                if (c * CH + tid < cnt && tk >= 0)
++                    row = a.psh > 0 ? ((a.pt + (ROWS ? sl * a.pts : 0))[tk >> a.psh] << a.psh) + (tk & ((1 << a.psh) - 1)) : tk;
++            } else {
++                const int lo = max(a.lo[r], at - (WINDOW - 1)), p = at - (WINDOW - 1) + tid;
++                if (p >= lo && p >= 0) row = (p & (a.ring - 1)) + (ROWS ? static_cast<int>(sl) * a.ring : 0);
++            }
++            phys[tid] = row;
++            const int any = __any_sync(FULL, row >= 0) ? 1 : 0;
++            if (lane == 0) has[warp] = any;
++        }
++        __syncthreads();                                                 // rows, the rotation
++        {                                                                // q by place: a head's words come in as 16 threads x 4, go out as chunks
++            // unit u (32 bytes, 16 columns) holds columns 16 u ..; a thread has half a unit: x (even tid) or y (odd); its neighbour has the rest
++            const int hl = tid >> 4, w16 = tid & 15;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int x16 = 16 * i + w16, u = x16 >> 1, half = x16 & 1;
++                uint4 v = qv[i];
++                if (i == 3 && w16 >= 8) {                                // columns 448 to 511: rope_word's rotation
++                    const int j = 4 * (w16 - 8);
++                    v = make_uint4(rope_word(v.x, sm_cs, j), rope_word(v.y, sm_cs, j + 1), rope_word(v.z, sm_cs, j + 2), rope_word(v.w, sm_cs, j + 3));
++                }
++                // chunk (u, 0) = x.x x.z y.x y.z, chunk (u, 1) = x.y x.w y.y y.w
++                *reinterpret_cast<uint2*>(sm + WH_SM_Q + wr_swz(hl, wr_chunk(u, 0)) + 8 * half) = make_uint2(v.x, v.z);
++                *reinterpret_cast<uint2*>(sm + WH_SM_Q + wr_swz(hl, wr_chunk(u, 1)) + 8 * half) = make_uint2(v.y, v.w);
++            }
++        }
++        const bool comp = c < NCOMP;
++        const uint8_t* V = comp ? a.cv : a.sv;
++        const uint8_t* S = comp ? a.csc : a.ssc;
++        const long long vs = comp ? a.cvs : a.svs, ss = comp ? a.css : a.sss;
++        WhRaw raw[2];
++        wh_load(raw[0], V, S, vs, ss, phys[key], lane8);
++        wh_load(raw[1], V, S, vs, ss, phys[32 + key], lane8);
++        const int qr = lane & 15, kr = 8 * wn + (lane & 7), half = (lane >> 3) & 1, q_sub = lane >> 4;
++        const int vkey = 16 * half + 4 * ((lane & 7) >> 1) + (lane & 1);
++        uint8_t* kv_mine = sm + WH_SM_KV + wt * 32768;
++#pragma unroll
++        for (int pr = 0; pr < 2; ++pr) {
++            wh_unpack(sm + WH_SM_KV, raw[0], key, lane8);
++            wh_unpack(sm + WH_SM_KV + 32768, raw[1], key, lane8);
++            if (pr == 0) {                                               // the next pair is on its way behind the products
++                wh_load(raw[0], V, S, vs, ss, phys[64 + key], lane8);
++                wh_load(raw[1], V, S, vs, ss, phys[96 + key], lane8);
++            }
++            const int tile = 2 * pr + wt;
++            const bool ha = has[2 * pr] != 0, hb = has[2 * pr + 1] != 0;
++            __syncthreads();
++            float sv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++            uint32_t qa[4], kb[2];
++#pragma unroll 4
++            for (int s = 0; s < 32; ++s) {
++                qmm_frag::ldmatrix4(qa, sm + WH_SM_Q + wr_swz(qr, 2 * s + q_sub));
++                qmm_frag::ldmatrix2(kb, kv_mine + wr_kswz(kr, 2 * s + half));
++                qmm_frag::mma(sv, qa, kb[0], kb[1]);
++            }
++            const int kc = 8 * wn + 2 * tq;
++            const bool v0 = phys[tile * WR_KT + kc] >= 0, v1 = phys[tile * WR_KT + kc + 1] >= 0;
++            const float sc = __int_as_float(0x3D3504F3);
++            sv[0] = v0 ? __fmul_rn(sv[0], sc) : NINF;
++            sv[1] = v1 ? __fmul_rn(sv[1], sc) : NINF;
++            sv[2] = v0 ? __fmul_rn(sv[2], sc) : NINF;
++            sv[3] = v1 ? __fmul_rn(sv[3], sc) : NINF;
++            float m0 = fmaxf(sv[0], sv[1]), m1 = fmaxf(sv[2], sv[3]);
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 2));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 2));
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 1));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 1));
++            if (tq == 0) {
++                tmax[warp * 16 + g] = m0;
++                tmax[warp * 16 + g + 8] = m1;
++            }
++            __syncthreads();
++            // the running maximum over the first tile, then the second: every warp needs both factors
++            float al0[2], al1[2], nm0[2], nm1[2];
++            bool act0[2], act1[2];
++#pragma unroll
++            for (int t = 0; t < 2; ++t) {
++                const float* tm = tmax + t * 64 + g;
++                const float t0 = fmaxf(fmaxf(tm[0], tm[16]), fmaxf(tm[32], tm[48])), t1 = fmaxf(fmaxf(tm[8], tm[24]), fmaxf(tm[40], tm[56]));
++                act0[t] = t0 != NINF;
++                act1[t] = t1 != NINF;
++                nm0[t] = act0[t] ? fmaxf(om0, t0) : om0;
++                nm1[t] = act1[t] ? fmaxf(om1, t1) : om1;
++                al0[t] = act0[t] ? (om0 == NINF ? 0.0f : texp(__fsub_rn(om0, nm0[t]))) : 1.0f;
++                al1[t] = act1[t] ? (om1 == NINF ? 0.0f : texp(__fsub_rn(om1, nm1[t]))) : 1.0f;
++                om0 = nm0[t];
++                om1 = nm1[t];
++            }
++            const float n0 = wt ? nm0[1] : nm0[0], n1 = wt ? nm1[1] : nm1[0];
++            const bool c0 = wt ? act0[1] : act0[0], c1 = wt ? act1[1] : act1[0];
++            const float p0 = (v0 && c0) ? texp(__fsub_rn(sv[0], n0)) : 0.0f, p1 = (v1 && c0) ? texp(__fsub_rn(sv[1], n0)) : 0.0f;
++            const float p2 = (v0 && c1) ? texp(__fsub_rn(sv[2], n1)) : 0.0f, p3 = (v1 && c1) ? texp(__fsub_rn(sv[3], n1)) : 0.0f;
++            float a0 = __fadd_rn(p0, p1), a1 = __fadd_rn(p2, p3);
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 2));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 2));
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 1));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 1));
++            if (tq == 0) {
++                wsum[warp * 16 + g] = a0;
++                wsum[warp * 16 + g + 8] = a1;
++            }
++            const __nv_bfloat162 lo2 = __floats2bfloat162_rn(p0, p1), hi2 = __floats2bfloat162_rn(p2, p3);
++            const int pp = wr_place_pair(kc >> 1);
++            reinterpret_cast<uint32_t*>(sm + WH_SM_P + wt * 1024 + wr_swz32(g, pp >> 2))[pp & 3] = *reinterpret_cast<const uint32_t*>(&lo2);
++            reinterpret_cast<uint32_t*>(sm + WH_SM_P + wt * 1024 + wr_swz32(g + 8, pp >> 2))[pp & 3] = *reinterpret_cast<const uint32_t*>(&hi2);
++            __syncthreads();
++#pragma unroll
++            for (int t = 0; t < 2; ++t) {
++                if (t ? hb : ha) {
++                    const float* w = wsum + t * 64 + g;
++                    l0 = __fmaf_rn(l0, al0[t], __fadd_rn(__fadd_rn(w[0], w[32]), __fadd_rn(w[16], w[48])));
++                    l1 = __fmaf_rn(l1, al1[t], __fadd_rn(__fadd_rn(w[8], w[40]), __fadd_rn(w[24], w[56])));
++#pragma unroll
++                    for (int j = 0; j < 2 * JN; ++j) {
++                        acc[j][0] = __fmul_rn(acc[j][0], al0[t]);
++                        acc[j][1] = __fmul_rn(acc[j][1], al0[t]);
++                        acc[j][2] = __fmul_rn(acc[j][2], al1[t]);
++                        acc[j][3] = __fmul_rn(acc[j][3], al1[t]);
++                    }
++                    uint32_t pa[4], vb[4];
++#pragma unroll
++                    for (int b = 0; b < 2; ++b) {
++                        qmm_frag::ldmatrix4(pa, sm + WH_SM_P + t * 1024 + wr_swz32(qr, 2 * b + q_sub));
++#pragma unroll
++                        for (int jj = 0; jj < JN; ++jj) {
++                            const int unit = 16 * side + JN * warp + jj;
++                            qmm_frag::ldmatrix4t(vb, sm + WH_SM_KV + t * 32768 + wr_kswz(vkey + 2 * b, 2 * unit + q_sub));
++                            qmm_frag::mma(acc[2 * jj], pa, vb[0], vb[1]);
++                            qmm_frag::mma(acc[2 * jj + 1], pa, vb[2], vb[3]);
++                        }
++                    }
++                } else {
++#pragma unroll
++                    for (int j = 0; j < 2 * JN; ++j)                     // split_kernel adds the tile's zeros: only -0 becomes +0
++                        for (int e = 0; e < 4; ++e) acc[j][e] = __fadd_rn(acc[j][e], 0.0f);
++                }
++            }
++            __syncthreads();
++        }
++    }
++    const bool direct = (a.qrope & 2) && !(a.has_comp && cnt > 0);       // bit 1: TF_DSV41_ATTN_SWA_DIRECT (need == 1)
++    if (mine) {
++        float* po = reinterpret_cast<float*>(sm + WH_SM_PO);
++#pragma unroll
++        for (int j = 0; j < 2 * JN; ++j) {
++            const int p = 4 * (2 * (16 * side + JN * warp) + j) + tq, col = 2 * ((p & ~15) + wr_col_pair(p & 15));
++            *reinterpret_cast<float2*>(po + g * D + col) = make_float2(acc[j][0], acc[j][1]);
++            *reinterpret_cast<float2*>(po + (g + 8) * D + col) = make_float2(acc[j][2], acc[j][3]);
++        }
++        if (tq == 0 && warp == 0) { ml[g] = om0; ml[g + 8] = om1; ml[32 + g] = l0; ml[40 + g] = l1; }
++    }
++    __syncthreads();
++    cl_arrive();
++    cl_wait();
++    auto peer_ml = [&](int cc, int i) {
++        return __uint_as_float(ld_peer(ml + i, cc));
++    };
++    if (tid < 16) {
++        if (direct) {
++            const float cm = peer_ml(NCOMP, tid), cw = peer_ml(NCOMP, 32 + tid);
++            const bool act = cw > 0.f;                                   // merge_direct_swa
++            const float nm = act ? fmaxf(NINF, cm) : NINF, bb = act ? texp(__fsub_rn(cm, nm)) : 0.f, l = __fmul_rn(bb, cw);
++            const float top = fmaxf(nm, sink), af = nm == NINF ? 0.f : texp(__fsub_rn(nm, top));
++            abf[tid] = bb;
++            abf[2 * NCH * 32 + tid] = af;
++            abf[(2 * NCH + 1) * 32 + tid] = __fmaf_rn(l, af, sink == NINF ? 0.f : texp(__fsub_rn(sink, top)));
++        } else {
++            float pm[NCH], pl[NCH];
++#pragma unroll
++            for (int cc = 0; cc < NCH; ++cc) { pm[cc] = works(cc) ? peer_ml(cc, tid) : NINF; pl[cc] = works(cc) ? peer_ml(cc, 32 + tid) : 0.f; }
++            wr_chain(pm, pl, sink, abf, tid);
++        }
++    }
++    float4 v[SEGS][NCH];
++#pragma unroll
++    for (int k = 0; k < SEGS; ++k) {
++        const int s = c + NCH * (warp + 8 * k);
++        if (s < NSEG) {
++            const int at4 = seg_h(s) * D + seg_d(s) + 4 * lane;
++#pragma unroll
++            for (int cc = 0; cc < NCH; ++cc) {
++                if (direct ? cc != NCOMP : !works(cc)) { v[k][cc] = make_float4(0.f, 0.f, 0.f, 0.f); continue; }
++                v[k][cc] = wr_peer4(sb + WH_SM_PO + at4 * 4, cc);
++            }
++        }
++    }
++    __syncthreads();
++#pragma unroll
++    for (int k = 0; k < SEGS; ++k) {
++        const int s = c + NCH * (warp + 8 * k);
++        if (s < NSEG) {
++            const int h = seg_h(s);
++            float x[4];
++            if (direct) {
++                const float bb = abf[h], af = abf[2 * NCH * 32 + h], den = abf[(2 * NCH + 1) * 32 + h];
++                const float4 w = v[k][NCOMP];
++                x[0] = div_full(__fmul_rn(__fmul_rn(w.x, bb), af), den);
++                x[1] = div_full(__fmul_rn(__fmul_rn(w.y, bb), af), den);
++                x[2] = div_full(__fmul_rn(__fmul_rn(w.z, bb), af), den);
++                x[3] = div_full(__fmul_rn(__fmul_rn(w.w, bb), af), den);
++            } else {
++                wr_sum(abf, h, v[k], x);
++            }
++            wr_emit<ROT>(a, ro, sm_cs, r, 16 * band + h, seg_d(s) + 4 * lane, x, su[k], lane);
++        }
++    }
++    __syncthreads();                                                     // a peer may still read this block's sums
++    cl_arrive();
++    cl_wait();
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 0d870bfe3..71c5c5460 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -138,6 +138,14 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wr_rot_cl_rows", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wr_rot_cl_rows", .threads = 256, .dynamic = 90240, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wr_rot", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wr_rot", .threads = 256, .dynamic = 90240, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wr_rot_rows", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wr_rot_rows", .threads = 256, .dynamic = 90240, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_4", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_4", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_4_rows", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_4_rows", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_2", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_2", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_2_rows", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_2_rows", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_rot_4", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_rot_4", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_rot_4_rows", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_rot_4_rows", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_rot_2", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_rot_2", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_wh_rot_2_rows", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_wh_rot_2_rows", .threads = 256, .dynamic = 87680, .cluster = 5, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_stream_topk_rb4", .image = "dsv41_attn", .symbol = "tf_dsv41_stream_topk_rb4", .threads = 512, .dynamic = 87296, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn tf_dsv41_attn_rms2", .image = "dsv41_attn", .symbol = "tf_dsv41_attn_rms2", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/attn_wr_wiring_test.zig b/zig/src/families/deepseek_v41/attn_wr_wiring_test.zig
+index b381709b1..19c065c02 100644
+--- a/zig/src/families/deepseek_v41/attn_wr_wiring_test.zig
++++ b/zig/src/families/deepseek_v41/attn_wr_wiring_test.zig
+@@ -93,8 +93,10 @@ test "a written round's attention: attn_wr takes split_kernel and split_rot_kern
+     plain.r1 = false; // q arrives rotated: attn_kernel
+     var moved: usize = 0;
+     var moved_rot: usize = 0;
++    var few: usize = 0;
++    var few_rot: usize = 0;
+     var stayed: usize = 0;
+-    for ([_]block.Options{ live, folded, alone, plain }) |o| for ([_]i64{ 1, 2, 3, 5, 8, 9, 16, 32, 33, 64 }) |n| for ([_]bool{ false, true }) |chats| {
++    for ([_]block.Options{ live, folded, alone, plain }) |o| for ([_]i64{ 1, 2, 3, 4, 5, 8, 9, 16, 32, 33, 64 }) |n| for ([_]bool{ false, true }) |chats| {
+         var arena = std.heap.ArenaAllocator.init(t.allocator);
+         defer arena.deinit();
+         const a = arena.allocator();
+@@ -111,30 +113,53 @@ test "a written round's attention: attn_wr takes split_kernel and split_rot_kern
+             var scratch: rp.Scratch = .{ .ptr = 0, .len = 0 };
+             const before = Fake.n;
+             k.ops.attn_wr = null;
++            k.ops.attn_few = null;
+             try t.expect(try rp.call(&k, stream, "tf_dsv41_attn_cuda_v1", "attn", args, &.{}, &scratch));
+             const old = Fake.last;
+-            k.ops.attn_wr = .{
+-                .cl = .{ .{ .d = &driver, .handle = @ptrFromInt(1) }, .{ .d = &driver, .handle = @ptrFromInt(2) } },
+-                .one = .{ .{ .d = &driver, .handle = @ptrFromInt(3) }, .{ .d = &driver, .handle = @ptrFromInt(4) } },
+-                .rot_cl = .{ .{ .d = &driver, .handle = @ptrFromInt(5) }, .{ .d = &driver, .handle = @ptrFromInt(6) } },
+-                .rot_one = .{ .{ .d = &driver, .handle = @ptrFromInt(7) }, .{ .d = &driver, .handle = @ptrFromInt(8) } },
+-            };
+-            try t.expect(try rp.call(&k, stream, "tf_dsv41_attn_cuda_v1", "attn", args, &.{}, &scratch));
+-            try t.expectEqual(before + 2, Fake.n);
+-            var want = old;
++            const f = struct {
++                fn f(d: *cuda.Driver, h: usize) cuda.Function {
++                    return .{ .d = d, .handle = @ptrFromInt(h) };
++                }
++            }.f;
+             const is_rot = args.len > 25;
+-            if (o.world == 2 and o.r1 and old.args.has_comp != 0 and n >= 3 and n <= 32) {
+-                const base: usize = if (is_rot) (if (n <= 8) 5 else 7) else (if (n <= 8) 1 else 3);
+-                want.f = base + @intFromBool(chats);
+-                want.grid = .{ 5, 1, @intCast(n) };
+-                want.threads = 256;
+-                want.shared = 90240;
+-                want.cluster = if (n <= 8) 5 else 1;
+-                try t.expect(old.args.q != 0 and old.args.cv != 0 and old.args.tok != 0 and old.args.pt != 0 and (old.args.pts != 0) == chats and (old.args.qrope & 1) != 0 and old.args.H == 32);
+-                if (is_rot) moved_rot += 1 else moved += 1;
+-            } else stayed += 1;
+-            try t.expectEqualDeep(want, Fake.last);
++            for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |on| {
++                k.ops.attn_wr = if (on[0]) .{
++                    .cl = .{ f(&driver, 1), f(&driver, 2) },
++                    .one = .{ f(&driver, 3), f(&driver, 4) },
++                    .rot_cl = .{ f(&driver, 5), f(&driver, 6) },
++                    .rot_one = .{ f(&driver, 7), f(&driver, 8) },
++                } else null;
++                k.ops.attn_few = if (on[1]) .{
++                    .four = .{ f(&driver, 21), f(&driver, 22) },
++                    .two = .{ f(&driver, 23), f(&driver, 24) },
++                    .rot_four = .{ f(&driver, 25), f(&driver, 26) },
++                    .rot_two = .{ f(&driver, 27), f(&driver, 28) },
++                } else null;
++                try t.expect(try rp.call(&k, stream, "tf_dsv41_attn_cuda_v1", "attn", args, &.{}, &scratch));
++                var want = old;
++                const ours = o.world == 2 and o.r1 and old.args.has_comp != 0;
++                if (ours and on[1] and n <= 4) {
++                    const base: usize = if (is_rot) (if (n <= 2) 25 else 27) else (if (n <= 2) 21 else 23);
++                    want.f = base + @intFromBool(chats);
++                    want.grid = .{ 5, if (n <= 2) 4 else 2, @intCast(n) };
++                    want.threads = 256;
++                    want.shared = 87680;
++                    want.cluster = 5;
++                    if (is_rot) few_rot += 1 else few += 1;
++                } else if (ours and on[0] and n >= 3 and n <= 32) {
++                    const base: usize = if (is_rot) (if (n <= 8) 5 else 7) else (if (n <= 8) 1 else 3);
++                    want.f = base + @intFromBool(chats);
++                    want.grid = .{ 5, 1, @intCast(n) };
++                    want.threads = 256;
++                    want.shared = 90240;
++                    want.cluster = if (n <= 8) 5 else 1;
++                    if (is_rot) moved_rot += 1 else moved += 1;
++                } else stayed += 1;
++                if (ours) try t.expect(old.args.q != 0 and old.args.cv != 0 and old.args.tok != 0 and old.args.pt != 0 and (old.args.pts != 0) == chats and (old.args.qrope & 1) != 0 and old.args.H == 32);
++                try t.expectEqualDeep(want, Fake.last);
++            }
++            try t.expectEqual(before + 4, Fake.n);
+         }
+     };
+-    try t.expect(moved > 0 and moved_rot > 0 and stayed > 0);
++    try t.expect(moved > 0 and moved_rot > 0 and few > 0 and few_rot > 0 and stayed > 0);
+ }
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index eff45206b..e74ab1e85 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -108,7 +108,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").attnRot(try dk.attn_rot.Rot.resolve(m[7], 262144));
+     @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolve(m[7], 262144));
+-    @import("catalog_geometry.zig").attnWr(try dk.attn_wr.Set.resolve(m[7], 262144));
++    @import("catalog_geometry.zig").attnWr(try dk.attn_wr.Set.resolve(m[7], 262144), try dk.attn_wr.few.Set.resolve(m[7], 262144));
+     @import("catalog_geometry.zig").pfdFp8(try dk.pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, 262144, true));
+     @import("catalog_geometry.zig").gmFp8(try dk.gm_fp8.Set.resolve(m[24], 262144, true, true, false));
+     @import("catalog_geometry.zig").gmFp8(try dk.gm_fp8.Set.resolve(m[24], 262144, true, true, true));
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 19bb5ca4f..62b35627d 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -238,7 +238,8 @@ pub fn base(image: []const u8, symbol: []const u8) void {
+     }
+ }
+ 
+-pub fn attnWr(f: dk.attn_wr.Set) void {
++pub fn attnWr(f: dk.attn_wr.Set, few: dk.attn_wr.few.Set) void {
++    for (few.four ++ few.two ++ few.rot_four ++ few.rot_two) |fun| note(fun, dk.attn_wr.NT, dk.attn_wr.few.smem, dk.attn_wr.cluster);
+     for (f.cl) |fun| note(fun, dk.attn_wr.NT, dk.attn_wr.smem, dk.attn_wr.cluster);
+     for (f.one) |fun| note(fun, dk.attn_wr.NT, dk.attn_wr.smem, 1);
+     for (f.rot_cl) |fun| note(fun, dk.attn_wr.NT, dk.attn_wr.smem, dk.attn_wr.cluster);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 13130ba92..d6208717e 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 134, 67, 35, 60 }, counts);
++    try t.expectEqual([4]usize{ 135, 67, 35, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 43cd24eea..0ed7f70ff 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -179,8 +179,9 @@ pub const Kernels = struct {
+         if (try gm_fp8.knob(env(gm_fp8.name))) k.gm_fp8 = try gm_fp8.Set.resolve(m[24], optin, try gm_fp8.v2Knob(env(gm_fp8.v2_name)), fp8_acc16, try gm_fp8.aheadKnob(env(gm_fp8.ahead_name)));
+         // TF_DSV41_ATTN_PF_CUDA: native CUDA prefill attention resolved only when set (an older image still loads)
+         if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
+-        // TF_DSV41_ATTN_WRITE: native CUDA write-round decode attention resolved only when set (an older image still loads)
++        // TF_DSV41_ATTN_WRITE[_FEW]: native CUDA write-round decode attention resolved only when set (an older image still loads)
+         if (try attn_wr.knob(env(attn_wr.name))) k.ops.attn_wr = try attn_wr.Set.resolve(m[7], optin);
++        if (try attn_wr.few.knob(env(attn_wr.few.name))) k.ops.attn_few = try attn_wr.few.Set.resolve(m[7], optin);
+         if (try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_WIDE", false)) {
+             k.ops.router_wide = try k.mods[11].function(ops.rg.wide_symbol);
+             std.log.scoped(.dsv41).info("router wide: launches of more than 16 rows take wide_kernel, the same bytes (TF_DSV41_ROUTER_WIDE=1)", .{});
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_rot.zig b/zig/src/families/deepseek_v41/kernels_attn_rot.zig
+index ba3b414bf..e1e70d621 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_rot.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_rot.zig
+@@ -69,6 +69,7 @@ pub fn launch(o: ops.Ops, a: attn.Args, ro: RotIn, kw: u32, rows: bool, has_hi:
+     const f = o.f.attn_rot orelse return error.RotFoldNotLoaded;
+     _ = try attn.instance(a, kw, rows, has_hi);
+     if (!admits(ro, a.H, kw, has_hi, split)) return error.Unsupported;
++    if (o.f.attn_few) |s| if (@import("kernels_attn_wr.zig").few.takes(a, kw, has_hi, split)) return s.launchRot(o, a, ro, rows);
+     if (o.f.attn_wr) |s| if (@import("kernels_attn_wr.zig").takes(a, kw, has_hi, split)) return s.launchRot(o, a, ro, rows);
+     var args: cuda.Args = .{};
+     args.add(a);
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_wr.zig b/zig/src/families/deepseek_v41/kernels_attn_wr.zig
+index c48cb8e89..3c8755af4 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_wr.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_wr.zig
+@@ -35,8 +35,12 @@ pub fn form(rows: c_int) Form {
+ }
+ 
+ /// The launches the kernel is built for: 32 heads, 4 bits of k, chosen keys, no window ends, q un-rotated, pow2 ring.
++fn fits(a: attn.Args, kw: u32, has_hi: bool, split: u32) bool {
++    return split > 0 and kw == 4 and !has_hi and a.H == 32 and a.has_comp != 0 and (a.qrope & 1) != 0 and a.ts <= 512 and a.ring > 0 and (a.ring & (a.ring - 1)) == 0;
++}
++
+ pub fn takes(a: attn.Args, kw: u32, has_hi: bool, split: u32) bool {
+-    return split > 0 and kw == 4 and !has_hi and a.H == 32 and a.has_comp != 0 and (a.qrope & 1) != 0 and a.ts <= 512 and a.ring > 0 and (a.ring & (a.ring - 1)) == 0 and form(a.R) != .split;
++    return fits(a, kw, has_hi, split) and form(a.R) != .split;
+ }
+ 
+ pub const Set = struct {
+@@ -79,3 +83,56 @@ pub const Set = struct {
+         };
+     }
+ };
++
++/// TF_DSV41_ATTN_WRITE_FEW: 1 to 4 rows on attn_wh.cuh, 16 heads a block, a row's blocks in clusters of five, the same bytes
++/// (plain and ROT_FOLD bit 1). Four clusters/row at 1-2 rows, two at 3-4 rows (8 clusters fit on GB10 at once).
++pub const few = struct {
++    pub const name: [:0]const u8 = "TF_DSV41_ATTN_WRITE_FEW";
++    pub const four_symbols = [2][:0]const u8{ "tf_dsv41_attn_wh_4", "tf_dsv41_attn_wh_4_rows" };
++    pub const two_symbols = [2][:0]const u8{ "tf_dsv41_attn_wh_2", "tf_dsv41_attn_wh_2_rows" };
++    pub const rot_four_symbols = [2][:0]const u8{ "tf_dsv41_attn_wh_rot_4", "tf_dsv41_attn_wh_rot_4_rows" };
++    pub const rot_two_symbols = [2][:0]const u8{ "tf_dsv41_attn_wh_rot_2", "tf_dsv41_attn_wh_rot_2_rows" };
++    pub const smem: u32 = 87680; // WH_SMEM of attn_wh.cuh
++    pub const max_rows = 4;
++
++    pub fn knob(raw: ?[]const u8) !bool {
++        return @import("sys").environment.value(bool, few.name, raw, false);
++    }
++
++    pub fn takes(a: attn.Args, kw: u32, has_hi: bool, split: u32) bool {
++        return fits(a, kw, has_hi, split) and a.R >= 1 and a.R <= max_rows;
++    }
++
++    pub const Set = struct {
++        four: [2]cuda.Function,
++        two: [2]cuda.Function,
++        rot_four: [2]cuda.Function,
++        rot_two: [2]cuda.Function,
++
++        pub fn resolve(m_attn: cuda.Module, optin: u32) !few.Set {
++            var s: few.Set = undefined;
++            inline for (.{ &s.four, &s.two, &s.rot_four, &s.rot_two }, .{ four_symbols, two_symbols, rot_four_symbols, rot_two_symbols }) |fs, names| for (fs, names) |*f, n| {
++                f.* = try m_attn.function(n);
++                if (!try fitShared(f.*, n, few.smem, optin)) return error.SharedMemoryTooSmall;
++            };
++            return s;
++        }
++
++        pub fn launch(s: few.Set, o: ops.Ops, a: attn.Args, rows: bool) !void {
++            var args: cuda.Args = .{};
++            args.add(a);
++            const i = @intFromBool(rows);
++            const clusters: usize = if (a.R <= 2) 4 else 2;
++            try o.go(if (clusters == 4) s.four[i] else s.two[i], .{ attn.NCH, clusters, @intCast(a.R) }, NT, few.smem, .{ .x = cluster }, &args);
++        }
++
++        pub fn launchRot(s: few.Set, o: ops.Ops, a: attn.Args, ro: attn_rot.RotIn, rows: bool) !void {
++            var args: cuda.Args = .{};
++            args.add(a);
++            args.add(ro);
++            const i = @intFromBool(rows);
++            const clusters: usize = if (a.R <= 2) 4 else 2;
++            try o.go(if (clusters == 4) s.rot_four[i] else s.rot_two[i], .{ attn.NCH, clusters, @intCast(a.R) }, NT, few.smem, .{ .x = cluster }, &args);
++        }
++    };
++};
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index a0421858e..e353584e1 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -27,6 +27,7 @@ pub const Functions = struct {
+     attn_part: ?@import("kernels_attn_part.zig").Set = null,
+     attn_rot: ?@import("kernels_attn_rot.zig").Rot = null, // TF_DSV41_ROT_FOLD bit 1 (Kernels.load, with the knob)
+     attn_wr: ?@import("kernels_attn_wr.zig").Set = null, // TF_DSV41_ATTN_WRITE (Kernels.load, with the knob)
++    attn_few: ?@import("kernels_attn_wr.zig").few.Set = null, // TF_DSV41_ATTN_WRITE_FEW (Kernels.load, with the knob)
+     topk: cuda.Function,
+     /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk) and its stream twin past MAXEPT
+     topk_b: cuda.Function,
+@@ -89,6 +90,7 @@ pub const Functions = struct {
+         var f: Functions = undefined;
+         f.attn_rot = null;
+         f.attn_wr = null;
++        f.attn_few = null;
+         f.pfd_fp8 = null;
+         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
+         inline for (f.attn, 0..) |fun, i| {
+@@ -327,6 +329,7 @@ pub const Ops = struct {
+     pub fn attention(o: Ops, a: attn.Args, kw: u32, rows: bool, has_hi: bool, split: u32) !void {
+         const i = try attn.instance(a, kw, rows, has_hi);
+         if (a.qrope != 0 and split == 0) return error.Unsupported; // "q's RoPE folds into the split kernel only"
++        if (o.f.attn_few) |s| if (@import("kernels_attn_wr.zig").few.takes(a, kw, has_hi, split)) return s.launch(o, a, rows);
+         if (o.f.attn_wr) |s| if (@import("kernels_attn_wr.zig").takes(a, kw, has_hi, split)) return s.launch(o, a, rows);
+         var args: cuda.Args = .{};
+         args.add(a);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 531bfb71c..f9824d5fd 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -117,6 +117,11 @@ pub fn attnWrite(get: Get) !bool {
+     return dk.attn_wr.knob(get(dk.attn_wr.name));
+ }
+ 
++/// TF_DSV41_ATTN_WRITE_FEW (0 / 1, default 0): the same for 1 to 4 rows on attn_wh.cuh.
++pub fn attnWriteFew(get: Get) !bool {
++    return dk.attn_wr.few.knob(get(dk.attn_wr.few.name));
++}
++
+ /// TF_DSV41_SEARCH_FIRST (unset / 0 off, 1 on; needs TF_DSV41_BRANCHES=1): block.Options.search_first.
+ pub fn searchFirst(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_SEARCH_FIRST", get("TF_DSV41_SEARCH_FIRST"), false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index c5eb3d6d4..4259096f7 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -106,6 +106,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.attn_pf_cuda = try pk.attnPfCuda(&env);
+     if (f.opts.attn_pf_cuda) std.log.scoped(.dsv41).info("attn: native CUDA CSA2/SWA prefill core (TF_DSV41_ATTN_PF_CUDA)", .{});
+     if (try pk.attnWrite(&env)) std.log.scoped(.dsv41).info("attn: a written round's attention on attn_wr.cuh (TF_DSV41_ATTN_WRITE)", .{});
++    if (try pk.attnWriteFew(&env)) std.log.scoped(.dsv41).info("attn: a written round of 1 to 4 rows on attn_wh.cuh (TF_DSV41_ATTN_WRITE_FEW)", .{});
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+         std.log.scoped(.dsv41).err("TF_DSV41_GM_GU2=1 needs TF_DSV41_GM_V2=1 (x3gm v2's one plan a block)", .{});
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8a27c2682..67db1c06b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -34,6 +34,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_PF_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_WRITE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_WRITE_FEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_FUSED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_PF_FP8_COMM", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.54.0 (Apple Git-157)
+

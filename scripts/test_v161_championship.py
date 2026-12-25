@@ -22,8 +22,9 @@ def _run_bash(script: str, env_extra: dict[str, str] | None = None) -> subproces
                          "PREFILL_", "ATTN_SPLIT_", "DRAFT_", "DEPTH_", "BRANCHES_",
                          "X3LD_EPI", "DENSE3_MINB4", "ROUTER_SK", "TAIL_JOIN", "CALIB",
                          "PLAN_DRAW", "ATTN_WRITE", "ROUTER_WIDE", "ROUTER_ROUND",
+                         "ROUTER_OWN", "SHORT_JOIN", "PIECE_RUNS", "REPLAY_RUNS",
                          "SEARCH_FIRST", "ENGRAM_CPU", "ENGRAM_SPIN_US", "ENDING_FIRST",
-                         "DEBT_BOUND", "FATE_THREADS", "TF_TP_")):
+                         "DEBT_BOUND", "FATE_THREADS", "MHC_PF_", "TF_TP_")):
             env.pop(k, None)
     if env_extra:
         env.update(env_extra)
@@ -75,18 +76,24 @@ class ChampionshipProfilesTest(unittest.TestCase):
                 self.assertEqual(env["TF_DSV41_ADMIT_READERS"], "16")
                 self.assertEqual(env["TF_TP_PLAN_DRAW"], "1")
                 self.assertEqual(env["TF_DSV41_ATTN_WRITE"], "1")
+                self.assertEqual(env["TF_DSV41_ATTN_WRITE_FEW"], "1")
                 self.assertEqual(env["TF_DSV41_ROUTER_WIDE"], "1")
                 self.assertEqual(env["TF_DSV41_ROUTER_ROUND"], "1")
+                self.assertEqual(env["TF_DSV41_ROUTER_OWN"], "1")
+                self.assertEqual(env["TF_DSV41_SHORT_JOIN"], "1")
+                self.assertEqual(env["TF_DSV41_PIECE_RUNS"], "0")
+                self.assertEqual(env["TF_DSV41_REPLAY_RUNS"], "0")
                 self.assertEqual(env["TF_DSV41_SEARCH_FIRST"], "1")
                 self.assertEqual(env["TF_DSV41_ENGRAM_CPU"], "auto")
                 self.assertEqual(env["TF_DSV41_ENGRAM_SPIN_US"], "5000")
-                self.assertEqual(env["TF_DSV41_ENDING_FIRST"], "1")
+                self.assertEqual(env["TF_DSV41_ENDING_FIRST"], "0")
                 self.assertEqual(env["TF_DSV41_DEBT_BOUND"], "1")
                 self.assertEqual(env["TF_TP_FATE_THREADS"], "1")
                 self.assertEqual(env["TF_DSV41_X3LD_EPI"], "1")
                 self.assertEqual(env["TF_DSV41_X3LD_EPI_PD_GU"], "2")
                 self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_WIDE"], "1")
                 self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_FILL"], "4")
+                self.assertEqual(env["TF_DSV41_X3LD_GU_SK"], "0")
                 self.assertNotIn("TF_DSV41_CALIB_FILE", env)
                 self.assertEqual(env["TF_DSV41_POOL_TOKENS"], "4194304")
                 self.assertEqual(env["TF_DSV41_KV_SPLIT"], "1")
@@ -241,13 +248,16 @@ class ChampionshipProfilesTest(unittest.TestCase):
         env = _engine_env({
             "PLAN_DRAW": "0",
             "ATTN_WRITE": "0",
+            "ATTN_WRITE_FEW": "0",
             "ROUTER_WIDE": "0",
             "ROUTER_ROUND": "0",
+            "ROUTER_OWN": "0",
+            "SHORT_JOIN": "0",
             "SEARCH_FIRST": "0",
             "ENGRAM_CPU": "off",
             "ENGRAM_SPIN_US": "5000",
-            "ENDING_FIRST": "0",
-            "DEBT_BOUND": "1",
+            "ENDING_FIRST": "1",
+            "DEBT_BOUND": "0",
             "FATE_THREADS": "0",
             "X3LD_EPI": "1",
             "X3LD_EPI_PD_GU": "2",
@@ -258,26 +268,38 @@ class ChampionshipProfilesTest(unittest.TestCase):
         })
         self.assertNotIn("TF_TP_PLAN_DRAW", env)
         self.assertEqual(env["TF_DSV41_ATTN_WRITE"], "0")
+        self.assertEqual(env["TF_DSV41_ATTN_WRITE_FEW"], "0")
         self.assertEqual(env["TF_DSV41_ROUTER_WIDE"], "0")
         self.assertEqual(env["TF_DSV41_ROUTER_ROUND"], "0")
+        self.assertEqual(env["TF_DSV41_ROUTER_OWN"], "0")
+        self.assertEqual(env["TF_DSV41_SHORT_JOIN"], "0")
+        self.assertEqual(env["TF_DSV41_PIECE_RUNS"], "1")
+        self.assertEqual(env["TF_DSV41_REPLAY_RUNS"], "1")
         self.assertEqual(env["TF_DSV41_SEARCH_FIRST"], "0")
         self.assertEqual(env["TF_DSV41_ENGRAM_CPU"], "off")
         self.assertNotIn("TF_DSV41_ENGRAM_SPIN_US", env)
-        self.assertEqual(env["TF_DSV41_ENDING_FIRST"], "0")
-        self.assertEqual(env["TF_DSV41_DEBT_BOUND"], "1")
+        self.assertEqual(env["TF_DSV41_ENDING_FIRST"], "1")
+        self.assertNotIn("TF_DSV41_DEBT_BOUND", env)
         self.assertEqual(env["TF_TP_FATE_THREADS"], "0")
         self.assertEqual(env["TF_DSV41_X3LD_EPI_PD_GU"], "2")
         self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_WIDE"], "1")
         self.assertEqual(env["TF_DSV41_X3LD_EPI_GU_FILL"], "4")
         self.assertEqual(env["TF_DSV41_CALIB"], "measure")
         self.assertEqual(env["TF_DSV41_CALIB_FILE"], "/cache/calib-zig/fixed.json")
-        # Setting PREFILL_OLDEST_PCT > 0 auto-disables ENDING_FIRST so kv/sched never raises BadSettings.
-        oldest = _engine_env({"PREFILL_OLDEST_PCT": "25"})
+        # Setting PREFILL_OLDEST_PCT > 0 forces ENDING_FIRST=0 even if ENDING_FIRST=1 was set.
+        oldest = _engine_env({"PREFILL_OLDEST_PCT": "25", "ENDING_FIRST": "1"})
         self.assertEqual(oldest["TF_DSV41_PREFILL_OLDEST_PCT"], "25")
         self.assertEqual(oldest["TF_DSV41_ENDING_FIRST"], "0")
-        # BRANCHES=0 suppresses SEARCH_FIRST cleanly.
-        no_br = _engine_env({"BRANCHES": "0"})
+        # BRANCHES=0 suppresses SEARCH_FIRST cleanly; MHC_PF_SPLIT=0 suppresses ROUTER_OWN cleanly.
+        no_br = _engine_env({"BRANCHES": "0", "MHC_PF_SPLIT": "0"})
         self.assertNotIn("TF_DSV41_SEARCH_FIRST", no_br)
+        self.assertNotIn("TF_DSV41_ROUTER_OWN", no_br)
+        # Explicit PIECE_RUNS=1 or KV_SPLIT=1 + KV_MIRROR=0 auto-disables SHORT_JOIN cleanly.
+        legacy_runs = _engine_env({"PIECE_RUNS": "1"})
+        self.assertEqual(legacy_runs["TF_DSV41_SHORT_JOIN"], "0")
+        self.assertEqual(legacy_runs["TF_DSV41_PIECE_RUNS"], "1")
+        no_mirror = _engine_env({"KV_SPLIT": "1", "KV_MIRROR": "0"})
+        self.assertEqual(no_mirror["TF_DSV41_SHORT_JOIN"], "0")
 
     def test_vision_on_worker_auto_and_sampling_flags_validation(self):
         # Invalid sampling flags must be refused cleanly by start.sh preflight.

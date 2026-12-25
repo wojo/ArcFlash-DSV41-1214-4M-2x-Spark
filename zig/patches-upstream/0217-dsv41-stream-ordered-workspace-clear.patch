@@ -1,0 +1,159 @@
+From eaaa9f8f7c6337e170ee923d4235034520ea3073 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Thu, 24 Dec 2026 19:45:45 -0500
+Subject: [PATCH] dsv41: stream-ordered buffer clears and Runner.bind sync
+
+Ported from PLI 0263 (forward_prefill_k4.zig already eliminated the
+redundant default-stream clear via patch 0170):
+- Order engram_x8.pack (bad counter), plain_blas.compareTwin (y),
+  dspark_dev.Chain.init, and cuda_kv.initDedup clears on their active
+  non-blocking CUDA streams instead of the legacy default stream.
+- Synchronize after Runner.bind's default-stream zeroing so subsequent
+  uploads on the non-blocking runner stream cannot race with the clear.
+- Add default_fills / filled_on / cuMemsetD8Async tracking in
+  load_mock.zig and Runner.bind sync test in review_workspace_test.zig.
+---
+ zig/src/families/deepseek_v41/cuda_kv.zig          |  2 +-
+ zig/src/families/deepseek_v41/dspark_dev.zig       |  2 +-
+ zig/src/families/deepseek_v41/engram_x8.zig        |  2 +-
+ zig/src/families/deepseek_v41/load_mock.zig        | 13 +++++++++++++
+ zig/src/families/deepseek_v41/plain_blas.zig       |  2 +-
+ .../deepseek_v41/review_workspace_test.zig         | 14 ++++++++++++++
+ zig/src/families/deepseek_v41/run.zig              |  2 ++
+ 7 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index ec98d1284..2135d4c64 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -273,7 +273,7 @@ pub const Kv = struct {
+         const bcnt = (entries + 255) / 256 * kv.split.max_world;
+         const buf = try cuda.DeviceBuffer.alloc(d, @intCast(4 * (map_rows + 2 * entries + bcnt)));
+         k.dedup = buf;
+-        try buf.fill32(std.math.maxInt(i32), null);
++        try buf.fill32(std.math.maxInt(i32), k.runner.stream.handle);
+         k.x.dedup = .{ .map = buf.ptr, .map_rows = map_rows, .first = buf.ptr + 4 * map_rows, .place = buf.ptr + 4 * (map_rows + entries), .bcnt = buf.ptr + 4 * (map_rows + 2 * entries), .entries = entries, .slots = @intCast(k.slots.len) };
+         if (k.rank == 0) std.log.info("[tensorfold] split KV dedup: {d} MiB (map {d} rows, {d} entries)", .{ buf.len >> 20, map_rows, entries });
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 9c18b8118..8752789c6 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -335,7 +335,7 @@ pub const Chain = struct {
+         errdefer for (bufs[0..made]) |*b| b.free();
+         for (&bufs, sizes) |*b, sz| {
+             b.* = try cuda.DeviceBuffer.alloc(r.d, @max(sz, 256));
+-            try b.fill8(0, null);
++            try b.fill8(0, r.stream.handle);
+             made += 1;
+         }
+         x.* = .{ .gpa = gpa, .d = r.d, .n = n, .slots = slots, .c = c, .hidden = hidden, .conf = conf, .bufs = bufs, .host = try cuda.HostBuffer.alloc(r.d, hostBytes(n, slots)), .arena = std.heap.ArenaAllocator.init(gpa) };
+diff --git a/zig/src/families/deepseek_v41/engram_x8.zig b/zig/src/families/deepseek_v41/engram_x8.zig
+index 4f90711c6..7612a8184 100644
+--- a/zig/src/families/deepseek_v41/engram_x8.zig
++++ b/zig/src/families/deepseek_v41/engram_x8.zig
+@@ -75,7 +75,7 @@ pub fn pack(d: *const cuda.Driver, f: Functions, s: cuda.Stream, w: u64, n: u64,
+     if (n == 0 or k == 0 or n % block != 0 or k % block != 0) return error.Shape;
+     var bad = try cuda.DeviceBuffer.allocVia(d, 256, null);
+     defer bad.free();
+-    try bad.fill8(0, null);
++    try bad.fill8(0, s.handle); // before the count on the same stream
+     var args: cuda.Args = .{};
+     args.add(PackArgs{ .src = w, .codes = codes, .fac = codes + n * k, .bad = bad.ptr, .n = @intCast(n), .k = @intCast(k) });
+     try cuda.launch.launch(f.pack, .{ .grid = .{ .x = @intCast(k / block), .y = @intCast(n / block) }, .block = .{ .x = 256 } }, s, &args);
+diff --git a/zig/src/families/deepseek_v41/load_mock.zig b/zig/src/families/deepseek_v41/load_mock.zig
+index 52dbb3a0a..118908bee 100644
+--- a/zig/src/families/deepseek_v41/load_mock.zig
++++ b/zig/src/families/deepseek_v41/load_mock.zig
+@@ -17,6 +17,9 @@ pub var fail_alloc = false;
+ pub var fail_copy = false;
+ pub var fail_sync = false;
+ pub var fail_record = false;
++/// fills on the default stream, which no engine stream waits for (cuda/stream.zig), and the stream of the last other one
++pub var default_fills: usize = 0;
++pub var filled_on: abi.Stream = null;
+ pub var live: [1024]bool = @splat(false);
+ pub var memory: [1024][1024]u8 = @splat(@splat(0));
+ pub var pinned: ?[]align(16) u8 = null;
+@@ -43,6 +46,8 @@ pub fn init() cuda.Driver {
+     fail_copy = false;
+     fail_sync = false;
+     fail_record = false;
++    default_fills = 0;
++    filled_on = null;
+     @memset(&live, false);
+     var d: cuda.Driver = undefined;
+     d.api.cuCtxGetDevice = contextDevice;
+@@ -52,6 +57,7 @@ pub fn init() cuda.Driver {
+     d.api.cuModuleGetFunction = moduleFunction;
+     d.api.cuMemAlloc_v2 = alloc;
+     d.api.cuMemsetD8_v2 = memset8;
++    d.api.cuMemsetD8Async = memset8On;
+     d.api.cuMemFree_v2 = free;
+     d.api.cuMemcpyHtoD_v2 = copy;
+     d.api.cuMemcpyDtoH_v2 = download;
+@@ -158,6 +164,13 @@ fn moduleFunction(out: *abi.Function, _: abi.Module, _: [*:0]const u8) callconv(
+ }
+ 
+ fn memset8(_: abi.DevicePtr, _: u8, _: usize) callconv(.c) abi.Result {
++    default_fills += 1;
++    pending = true;
++    return 0;
++}
++
++fn memset8On(_: abi.DevicePtr, _: u8, _: usize, stream: abi.Stream) callconv(.c) abi.Result {
++    filled_on = stream;
+     pending = true;
+     return 0;
+ }
+diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
+index 5c8087e49..9437d5020 100644
+--- a/zig/src/families/deepseek_v41/plain_blas.zig
++++ b/zig/src/families/deepseek_v41/plain_blas.zig
+@@ -118,7 +118,7 @@ pub const PlainBlas = struct {
+             const order: engram_x8.Order = try .of(try gemm.split(), k);
+             var from: usize = 0;
+             while (from < most) : (from += m) {
+-                try y.fill32(0x7fc1_7fc1, null);
++                try y.fill32(0x7fc1_7fc1, s.handle); // before the two products on the same stream
+                 const xp = x.ptr + 2 * from * k;
+                 try gemm.run(1.0, t.w, xp, 0.0, y.ptr, pb.ws[0].ptr, pb.ws[0].len, s.handle);
+                 try t.run(s, xp, y.ptr + 2 * most * n, m, k, n, order);
+diff --git a/zig/src/families/deepseek_v41/review_workspace_test.zig b/zig/src/families/deepseek_v41/review_workspace_test.zig
+index 449ef45cb..4658218f2 100644
+--- a/zig/src/families/deepseek_v41/review_workspace_test.zig
++++ b/zig/src/families/deepseek_v41/review_workspace_test.zig
+@@ -216,3 +216,17 @@ test "longpf.State.evenRows: pre-sizes to 32768 entries and keeps old buffer on
+     const p1 = try st.evenRows(t.allocator, &runner, 32769);
+     try t.expect(p1 != p0 and st.even_cap == 65536 and mock.early_free == 0);
+ }
++
++test "Completion ownership: the plan's buffers are zero before anything is uploaded into them" {
++    var d = mock.init();
++    var runner: run.Runner = .{ .gpa = t.allocator, .d = &d, .stream = .{ .d = &d, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
++    defer runner.deinit();
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    var plan: @import("buffers.zig").Plan = .{ .a = arena.allocator() };
++    try plan.sizes.put(arena.allocator(), "s.L0.gm.tg", 64);
++    try plan.sizes.put(arena.allocator(), "w.x", 64);
++    try runner.bind(&plan);
++    // the uploads that follow go on the runner's stream, which does not wait for the default stream's zeros
++    try t.expect(mock.default_fills == 2 and !mock.pending);
++}
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7a83097ee..be0704288 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -173,6 +173,8 @@ pub const Runner = struct {
+             at += std.mem.alignForward(u64, v, 256);
+         }
+         r.scratch = try cuda.DeviceBuffer.alloc(r.d, 64 << 20);
++        // the zeros above are on the default stream; what is uploaded next goes on the runner's, which does not wait for it
++        try r.d.synchronize();
+     }
+ 
+     /// A role's device address (state.zig and the glue write through it).
+-- 
+2.54.0 (Apple Git-157)
+

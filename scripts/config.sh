@@ -244,11 +244,13 @@ ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
 # 0199/0200: multi-threaded O_DIRECT prepared-weight reads & parallel codebook mark validation (-60% warm boot)
 PREPARED_READERS="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-4}}"
 ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
-# 0204..0212 (ArcFlash v1.2.0): bit-exact decode/prefill/scheduler/diagnostics wins (all individually toggleable for A/B)
+# 0204..0217 (ArcFlash v1.2.0): bit-exact decode/prefill/scheduler/diagnostics wins (all individually toggleable for A/B)
 PLAN_DRAW="${PLAN_DRAW:-${TF_TP_PLAN_DRAW:-1}}"
 ATTN_WRITE="${ATTN_WRITE:-${TF_DSV41_ATTN_WRITE:-1}}"
+ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-${TF_DSV41_ATTN_WRITE_FEW:-1}}"
 ROUTER_WIDE="${ROUTER_WIDE:-${TF_DSV41_ROUTER_WIDE:-1}}"
 ROUTER_ROUND="${ROUTER_ROUND:-${TF_DSV41_ROUTER_ROUND:-1}}"
+ROUTER_OWN="${ROUTER_OWN:-${TF_DSV41_ROUTER_OWN:-1}}"
 SEARCH_FIRST="${SEARCH_FIRST:-${TF_DSV41_SEARCH_FIRST:-1}}"
 ENGRAM_CPU="${ENGRAM_CPU:-${TF_DSV41_ENGRAM_CPU:-auto}}"
 ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-${TF_DSV41_ENGRAM_SPIN_US:-5000}}"
@@ -265,17 +267,41 @@ MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-}}"
 BRANCHES_PRIO="${BRANCHES_PRIO:-${TF_DSV41_BRANCHES_PRIO:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-4096}}"
+# 0216: short prompts (33..511 rows) of concurrent requests read in one bit-exact program; replaces legacy PIECE_RUNS/REPLAY_RUNS
+if [[ -z "${SHORT_JOIN+x}" ]]; then
+  if [[ -n "${TF_DSV41_SHORT_JOIN+x}" ]]; then
+    SHORT_JOIN="$TF_DSV41_SHORT_JOIN"
+  elif [[ "${PARALLEL:-8}" -ge 2 && "${PREFILL_PIECES:-1}" == "1" && ( "${KV_SPLIT:-1}" == "0" || "${KV_MIRROR:-16384}" != "0" ) && "${PIECE_RUNS:-0}" != "1" && "${REPLAY_RUNS:-0}" != "1" ]]; then
+    SHORT_JOIN=1
+  else
+    SHORT_JOIN=0
+  fi
+fi
+if [[ -z "${PIECE_RUNS+x}" ]]; then
+  if [[ -n "${TF_DSV41_PIECE_RUNS+x}" ]]; then
+    PIECE_RUNS="$TF_DSV41_PIECE_RUNS"
+  elif [[ "$SHORT_JOIN" == "1" ]]; then
+    PIECE_RUNS=0
+  else
+    PIECE_RUNS=1
+  fi
+fi
+if [[ -z "${REPLAY_RUNS+x}" ]]; then
+  if [[ -n "${TF_DSV41_REPLAY_RUNS+x}" ]]; then
+    REPLAY_RUNS="$TF_DSV41_REPLAY_RUNS"
+  elif [[ "$SHORT_JOIN" == "1" ]]; then
+    REPLAY_RUNS=0
+  else
+    REPLAY_RUNS=1
+  fi
+fi
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off, default)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT-${TF_DSV41_PREFILL_OLDEST_PCT-0}}"
-# 0211: short prompts that can finish within a round go before longer ones (4-turn starvation cap; refused if PREFILL_OLDEST_PCT > 0)
-if [[ -z "${ENDING_FIRST+x}" ]]; then
-  if [[ -n "${TF_DSV41_ENDING_FIRST+x}" ]]; then
-    ENDING_FIRST="$TF_DSV41_ENDING_FIRST"
-  elif [[ -z "${PREFILL_OLDEST_PCT:-}" || "${PREFILL_OLDEST_PCT}" == "0" ]]; then
-    ENDING_FIRST=1
-  else
-    ENDING_FIRST=0
-  fi
+# 0211: short prompts that can finish within a round go before longer ones (4-turn starvation cap; refused if PREFILL_OLDEST_PCT > 0).
+# Default 0 (toggleable): ENDING_FIRST=1 delayed req2 TTFT on C4 SparkModelBench (10.98s -> 13.18s).
+ENDING_FIRST="${ENDING_FIRST:-${TF_DSV41_ENDING_FIRST:-0}}"
+if [[ -n "${PREFILL_OLDEST_PCT:-}" && "${PREFILL_OLDEST_PCT}" != "0" ]]; then
+  ENDING_FIRST=0
 fi
 SSE_PACE="${SSE_PACE:-1}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
@@ -604,8 +630,9 @@ dsv41_engine_env() {
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
     "TF_DSV41_CUDA_FUSE_DEC=$CUDA_FUSE_DEC"
     "TF_DSV41_PREFILL_PIECES=${PREFILL_PIECES:-1}"
-    "TF_DSV41_PIECE_RUNS=${PIECE_RUNS:-1}"
-    "TF_DSV41_REPLAY_RUNS=${REPLAY_RUNS:-1}"
+    "TF_DSV41_SHORT_JOIN=${SHORT_JOIN:-1}"
+    "TF_DSV41_PIECE_RUNS=${PIECE_RUNS:-0}"
+    "TF_DSV41_REPLAY_RUNS=${REPLAY_RUNS:-0}"
     "TF_DSV41_TAIL_JOIN=${TAIL_JOIN:-1}"
     "TF_DSV41_JOIN_DRAFTS=${JOIN_DRAFTS:-1}"
     "TF_DSV41_ENGRAM_GATE=${ENGRAM_GATE:-1}"
@@ -760,11 +787,15 @@ dsv41_engine_env() {
   [[ "${ENGRAM_X8:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_X8=1")
   [[ -z "${PREPARED_READERS:-}" ]] || _out+=("TF_DSV41_PREPARED_READERS=$PREPARED_READERS")
   [[ -z "${ADMIT_READERS:-}" ]] || _out+=("TF_DSV41_ADMIT_READERS=$ADMIT_READERS")
-  # 0204..0212 (ArcFlash v1.2.0) knobs
+  # 0204..0217 (ArcFlash v1.2.0) knobs
   [[ "${PLAN_DRAW:-0}" != "1" ]] || _out+=("TF_TP_PLAN_DRAW=1")
   [[ -z "${ATTN_WRITE:-}" ]] || _out+=("TF_DSV41_ATTN_WRITE=$ATTN_WRITE")
+  [[ -z "${ATTN_WRITE_FEW:-}" ]] || _out+=("TF_DSV41_ATTN_WRITE_FEW=$ATTN_WRITE_FEW")
   [[ -z "${ROUTER_WIDE:-}" ]] || _out+=("TF_DSV41_ROUTER_WIDE=$ROUTER_WIDE")
   [[ -z "${ROUTER_ROUND:-}" ]] || _out+=("TF_DSV41_ROUTER_ROUND=$ROUTER_ROUND")
+  if [[ "${MHC_PF_SPLIT:-1}" != "0" && -n "${ROUTER_OWN:-}" ]]; then
+    _out+=("TF_DSV41_ROUTER_OWN=$ROUTER_OWN")
+  fi
   if [[ "${BRANCHES:-1}" != "0" && -n "${SEARCH_FIRST:-}" ]]; then
     _out+=("TF_DSV41_SEARCH_FIRST=$SEARCH_FIRST")
   fi
