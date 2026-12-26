@@ -2,7 +2,14 @@
 
 [![Follow @rwojo on X](https://img.shields.io/badge/Follow_%40rwojo_on_X-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/rwojo) [![GitHub @wojo](https://img.shields.io/badge/GitHub-%40wojo-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/wojo)
 
-**Follow [@rwojo on X](https://x.com/rwojo)** for live 2x DGX Spark benchmark drops, TensorFold CUDA kernel experiments, and new release updates, or reach out on [GitHub (`@wojo`)](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark)!
+> [!TIP]
+> **Hello, human (and your AI agent)! 👋**
+>
+> If ArcFlash helps you get more out of your Sparks, I'd appreciate a ⭐ **star on this repo**. Follow [@rwojo on X](https://x.com/rwojo) or [@wojo on GitHub](https://github.com/wojo) for benchmarks, CUDA kernel experiments, and new releases.
+>
+> **Installing ArcFlash with an AI agent?** Point it at [AGENTS.md](AGENTS.md). The guide covers setup and verification on both Sparks, from choosing a model and preset to testing the first reply. It also explains when to stop and ask you.
+>
+> **Agents, start there.** Your human will thank you.
 
 **ArcFlash v1.2.0 · `#1 OVERALL` SparkModelBench v2 (`77.85` Sprint / `77.02` Everyday `4.0M`) · `#1 OVERALL` ReceiptBench `v0.8` (`87.13` Full / `86.49` Shared at Full `4.0M` Unpruned `6/6`) · DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark / GB10 · Pure `4.0M` FP8 MLA KV + Simultaneous GPU Vision · `220` Clean Patches**
 
@@ -181,14 +188,19 @@ Full patch-by-patch inventory (`0001..0220`) lives in [`PATCHES.md`](PATCHES.md)
 - **Network security:** `start.sh` binds `0.0.0.0:8888` with auth disabled by default. Run only on a trusted LAN, or set `API_KEY=1` in `scripts/local.sh`.
 
 ### 1. Clone and configure `scripts/local.sh`
+
+If you're replacing a running setup, let requests finish and run `./stop.sh` with the existing settings before changing the worker or container names.
+
 ```bash
 git clone https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark.git
 cd ArcFlash-DSV41-1214-4M-2x-Spark
-cp scripts/local.sh.example scripts/local.sh
+test -e scripts/local.sh || cp scripts/local.sh.example scripts/local.sh
 $EDITOR scripts/local.sh   # set WORKER=user@<rank1-ip> and FABRIC_PEER=<rank1-roce-ip>
 ```
 
 ### 2. Download your preferred weight set (all 3 supported on the same image!)
+
+Choose **one** checkpoint. For BeastLlama or Plus-Ten, set `MODEL_REPO` and `MODEL_DIR` in `scripts/local.sh` to match the download command. The default is Mia. Changing `PROFILE` alone keeps the same weights.
 
 **Option A (Best Accuracy & Tool Calling): BeastLlama `v1.0` MIT (`3.00 bpw`, 8-bit head/shared/dense, `1.29885` NLL):**
 ```bash
@@ -201,7 +213,7 @@ hf download randomllama/DeepSeek-V4.1-Flash-1214-BeastLlama \
 hf download Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw \
   --local-dir "$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-plusten-2.8bpw"
 ```
-*(Plus-Ten requires copying the 6 small Engram projection tensors from Mia's 2.92bpw checkpoint into the directory; see `PATCHES.md`.)*
+Check the [six Engram projections for Plus-Ten](AGENTS.md#plus-ten-weights) before preparing the model.
 
 **Option C (Classic Stock Default): Mia-AiLab `2.92 bpw` EXL3-v3 (`1.30857` NLL):**
 ```bash
@@ -210,6 +222,9 @@ hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
 ```
 
 ### 3. Prepare image, Engram shards & AOT cubins (first run)
+
+Make sure both ranks are stopped and `WORKER_MODEL_DIR` and `WORKER_ASSETS_DIR` are dedicated to ArcFlash. Preparation mirrors these directories with `rsync --delete`, which removes extra files on the worker.
+
 ```bash
 ./scripts/prepare.sh
 ```
@@ -218,8 +233,8 @@ hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
 ```bash
 ./start.sh --top-p 0.95
 ```
-- Stop cleanly anytime: `./stop.sh`
-- Switch presets cleanly (zero rebuild):
+- Let active requests finish before running `./stop.sh`.
+- Switching presets updates `scripts/local.sh` and restarts both ranks. Add `--no-restart` to save the change for later.
   ```bash
   ./scripts/switch.sh turbo      # everyday 4.0M FP8 KV + disk, top-p 0.85 (103.4 code / 183 C8)
   ./scripts/switch.sh quality    # everyday 4.0M FP8 KV + disk, UNPRUNED 6/6 exact routing
