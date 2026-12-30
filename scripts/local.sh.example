@@ -65,6 +65,19 @@ FABRIC_PEER=10.0.0.2
 # VISION_ON_WORKER=auto
 # VISION_ADAPTIVE_TOKENS=1
 
+# Optional: memory-guard headroom for PROFILE=quality with VISION=1 on the worker and several long sessions.
+# Seen on 2x Spark (v1.6.1, PARALLEL=4, POOL_TOKENS=524288): four 153K-208K-token sessions plus a 2.86 GiB
+# vision worker held the worker's MemAvailable under MEMGUARD_GIB=1.5 for 4047 ms and memguard killed rank 1.
+# 16 shorter or shallower dips the same day recovered on their own. These trade a little cache for headroom:
+# MEMGUARD_GIB=1.5
+# MEMGUARD_HOLD_S=10          # default 4; MEMGUARD_HARD_GIB=0.65 still kills at once
+# FLOOR_HARD_GIB=1.8          # quality default 1.4
+# PF_WS_FLOOR_GIB=2.0         # quality default 1.4; long prompts run 2048-row segments when tighter
+# GRAPH_FLOOR_GIB=4.0         # derived default 3.5; new graph captures run eager below it
+# GRAPHS_MAX=32               # quality default
+# SESSION_RESIDENT_GIB=0.25   # use with SESSION_DISK=1; resumed sessions read from NVMe
+# VISION_IDLE_UNLOAD_S=5      # frees the vision worker sooner, reloads more often
+
 # Optional: disable unencrypted direct 10.0.0.x CX7 fabric sync (fall back to SSH rsync/docker load)
 # UNENCRYPTED_FABRIC_SYNC=0
 
