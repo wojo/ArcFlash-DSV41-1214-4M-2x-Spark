@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased (ArcFlash v1.7-dev)
+
+Unified candidate based on [ArcFlash-DSV41-1214-4M-2x-Spark `v1.6.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/36bad31b8f8447598755eded3dbd400ae613ef6d). Recipe `6445bea52ff4` includes the existing development trials, structured copy and long-context index controls plus the new ports. The sequence is `0001..0292` and `0294..0307`. Retain the gap.
+
+- Added `0302..0307` as optional serving trials. The additions cover target verification padding, paired index selection, paid draft reuse, member renames and concurrent prefill. The loop guard and all existing profile defaults stay unchanged. Hardware results are pending.
+
+- Adapted @volfco's [Mia #371](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/371) to the fixed 64-candidate DSpark path and keyed choice. `DRAFT_TOPK` defaults to 0 and `CHOOSE` defaults to `serial`.
+- Adapted @volfco's [Mia #370](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/370) for the two-pass mHC sites. `PF_MHC_STORES` defaults to 0.
+- Integrated @mbicz's [ArcFlash #1](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/pull/1) for automatic plain-WKV selection in `quality` and [#2](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/pull/2) for opt-in GB10 page sorting. `PAGE_SORT` defaults to 0.
+- Added startup agreement for the new controls and guards for unsupported hosts and failed cleanup. See [patches](PATCHES.md#unified-17-additions) and [credits](CREDITS.md#unified-17-ports).
+
+- Added `GRAMMAR_COPY` to check linear copy drafts after applying structured-output and answer-budget masks. Mode 2 also offers single-stream templates for structured requests.
+- Added `IDX_ROWS` to split full-history and candidate selection by decode query. The existing scorers and top-k implementations remain in use. Enabled modes get separate automatic calibration entries.
+
+### Earlier development work
+
+- Added `0292` and `0294..0296` over the unchanged `0001..0291` development stack. The new trial switches are `PACK12_L2PF_F`, `C1_TEMPLATE_DRAFT` and `VISION_CUT_IN`. Each defaults off with TP2 preflight checks. Also corrected the PACK12 two-warp diagnostic and checked the ID range in the standalone host tokenizer. See [scope and prerequisites](PATCHES.md#arcflash-single-stream-and-scheduling-trials) and [attribution](CREDITS.md#single-stream-and-scheduling-work-02920296).
+- @volfco [Mia #368](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/368) (`0285`). Exclude reserved CPUs from the threaded Engram reader pool within the saved Linux mask. The gate already uses its own guard. This pin has no separate NVMe keepalive worker.
+- @volfco [Mia #365](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/365) (`0286`). Overlap draft collection, safe keeps, pending-row warmup and eligible graph heads. Keep copy scoring and draft-depth returns. Compare scheduler settings before starting TP2.
+- @volfco [Mia #366](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/366) (`0287`). Share mHC sums and eligible Q/KV projections across two ranks through 16 rows. Carry the whole group split into sliced projections. Refuse double partitioning.
+- @volfco [Mia #367](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/367) (`0288`). Build exact packed mirrors at load and require device readback and rank agreement. Keep raw router logits, existing dispatch priority and fallback BF16 weights.
+- @npushkarev [Mia #354](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/354) (`0289`). Bound Linux io_uring and native AIO completion waits. The gate default is 60 seconds and the normal per-reap deadline is 45 seconds. Keep outstanding buffers owned after failure.
+- @npushkarev [Mia #362](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/362) (`0290`). Trial a different split-K plan for eligible six-bit R1 dense projections through 16 rows on 48 SMs. Separate parity gate required because accumulation order can change.
+- @volfco [Mia #364](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/364) (`0291`). Wire a site-specific X/xc prefetch cap into allocation and upload. Inherit the global cap when unset. Other prefetch sites retain their existing budgets.
+
+[Mia #356](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/356) (@npushkarev) adds `LOOP_GUARD_STOP`, disabled by default. [Mia #361](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/361) was excluded because the active EXL3 heads lack its BF16 path. See [CREDITS.md](CREDITS.md) for attribution and [PATCHES.md](PATCHES.md) for the per-patch controls.
+
 ## 2026-12-28 (`ArcFlash v1.6.1`)
 
 **Native `PARALLEL=1..16` support for `CED_DEVICE` warm replay (`0284-ced-all-slots`, `284` patches total, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-d02d492c92ef`).**

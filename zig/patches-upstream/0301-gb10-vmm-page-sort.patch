@@ -1,0 +1,1865 @@
+Subject: [PATCH] ArcFlash 0301 Opt-in GB10 VMM physical page ordering for the packed arena for TensorFold 1ce28b9630b8
+Adapted from @mbicz, wojo/ArcFlash PR #2 (a9b58c5e150a64802396a8b347ba701bcce938fa), Apache-2.0 integration.
+The knapcio/ds41-fast headers are MIT licensed. Their license is included. Default off.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -362,6 +362,7 @@
+ | `TF_DSV41_AOT_GUARD` | tool, test | other |
+ | `TF_DSV41_AOT_TRACE` | tool, test | writes |
+ | `TF_DSV41_ARENA` | tool, test | other |
++| `TF_DSV41_PAGE_SORT` | tool, test | other |
+ | `TF_DSV41_ASSETS` | tool, test | loads |
+ | `TF_DSV41_ATTN_PF_CUDA` | tool, test | other |
+ | `TF_DSV41_ATTN_ROPE` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -854,6 +854,7 @@
+ | `TF_DSV41_GREEDY_GPU` | 0 or 1 |
+ | `TF_DSV41_IDX_IOTA` | 0 or 1 |
+ | `TF_DSV41_IDX_ROWS` | Default 0. Split long decode selection by query across TP2. Set 1 for 16, 24, 32, 48 and 64 rows, 2 to add 6, 8 and 12. Applies at emitted bucket ends 131072 through 1048576 on a complete EXL3 backbone with at least two slots and INDEX_BOUND=1. No layer trace or stage. Requires matching settings on both ranks. Adds eight selection gathers per eligible window. Automatic trial tables use `idx-rows-calib-zig-*.json` so older readers skip them. Prefill is independent. |
++| `TF_DSV41_PAGE_SORT` | Default 0. Set 1 with `TF_DSV41_ARENA=pack` for the GB10 physical page sorter. Unsupported hosts and inconclusive classifications retain stock allocation. A broken GPU or unsafe cleanup fails boot. |
+ | `TF_DSV41_IDX_SPLIT` | 0, off, auto, 1 or on, in any case (unset or blank: off) |
+ | `TF_DSV41_IMAGES` | native or 0 |
+ | `TF_DSV41_INDEX_BUDGET_MIB` | a whole MiB count from 1 to 4096 |
+diff --git a/zig/kernels/cuda/deepseek_v41/page_sort/LICENSE.ds41-fast b/zig/kernels/cuda/deepseek_v41/page_sort/LICENSE.ds41-fast
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/page_sort/LICENSE.ds41-fast
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 ds41-fast contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/zig/kernels/cuda/deepseek_v41/page_sort/ds41_page_sort.cuh b/zig/kernels/cuda/deepseek_v41/page_sort/ds41_page_sort.cuh
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/page_sort/ds41_page_sort.cuh
+@@ -0,0 +1,229 @@
++#pragma once
++
++// ============================================================================
++// include/ds41_page_sort.cuh: the kernel and the call for ds41_page_sort.hpp
++// ============================================================================
++
++#include "ds41_page_sort.hpp"
++
++#include <cuda_runtime.h>
++
++#include <memory>
++#include <new>
++
++namespace ds41::page_sort {
++
++inline constexpr uint32_t kRowBytes = 2048; // one warp: 32 threads, 4 loads of 16 bytes
++
++struct ReadShape {
++    uint32_t warps       = 4;      // per block, one block per SM: enough for the full bandwidth, more only blur the borders
++    uint32_t rows        = 1024;   // rows of a page that a test reads, a power of two up to 1,024
++    uint32_t mul         = 511u;   // odd: order of the rows in a page. 511 shows the kinds twice as clearly as 1 does
++    uint32_t shift       = 0u;     // the second page of a pair is this many rows ahead
++};
++
++// Reads `tests` lists of `per_test` pages back to back. pages: address / 2 MiB. Row r of all tests goes to the warp that
++// takes number r.
++// sum[t]: the clocks of all warps when they first took a row of test t or later.
++__global__ void read_tests_kernel(const uint32_t* __restrict__ pages, uint32_t tests, uint32_t log_pages,
++                                  uint32_t log_rows, uint32_t mul, uint32_t shift, uint32_t* next, unsigned long long* sum, uint32_t* sink) {
++    const uint32_t lane = threadIdx.x & 31u, total = tests << (log_pages + log_rows);
++    const bool     lead = lane == 0u;
++    const long long c0 = clock64();
++    uint32_t border = 0u, x = 0u;
++    auto take = [&]() {
++        uint32_t i = lead ? atomicAdd(next, 1u) : 0u;
++        i = __shfl_sync(0xFFFFFFFFu, i, 0);
++        if (lead) {
++            const uint32_t t = i < total ? i >> (log_pages + log_rows) : tests;
++            if (t > border) {
++                const unsigned long long now = static_cast<unsigned long long>(clock64() - c0);
++                while (border < t) atomicAdd(&sum[++border], now);
++            }
++        }
++        return i;
++    };
++    uint32_t i = take();
++    while (i < total) {
++        const uint32_t in = i & ((1u << (log_pages + log_rows)) - 1u), k = in & ((1u << log_pages) - 1u);
++        const uint32_t page = pages[((i >> (log_pages + log_rows)) << log_pages) + k];
++        const uint32_t row  = ((in >> log_pages) * mul + k * shift) & 1023u;
++        const uint4* p = reinterpret_cast<const uint4*>(static_cast<size_t>(page) * kPageBytes + static_cast<size_t>(row) * kRowBytes) + lane;
++        uint4 v[4];
++        #pragma unroll
++        for (int u = 0; u < 4; ++u) v[u] = __ldg(p + 32 * u);
++        i = take(); // the next number is on its way while the rows are
++        #pragma unroll
++        for (int u = 0; u < 4; ++u) x ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
++    }
++    if (x == 0x9E3779B9u) atomicExch(&sink[lane], x); // never mind the value: the loads must not be optimized away
++}
++
++class GpuReader {
++public:
++    static constexpr int kWarmUp = 8; // tests in front of every launch that are not used
++    ReadShape shape;
++
++    // Page number i is base + i * 2 MiB. Numbers from n_pages on are for known pages that lie somewhere else.
++    GpuReader(const void* base, size_t n_pages) : base_(reinterpret_cast<size_t>(base) / kPageBytes), n_(n_pages) {
++        cudaDeviceProp prop{};
++        int dev = 0;
++        if (reinterpret_cast<size_t>(base) % kPageBytes != 0) err_ = cudaErrorInvalidValue;
++        if (note(cudaGetDevice(&dev)) && note(cudaGetDeviceProperties(&prop, dev)) &&
++            note(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking)) && note(cudaEventCreate(&from_)) && note(cudaEventCreate(&to_))) blocks_ = prop.multiProcessorCount;
++    }
++    ~GpuReader() { close(); }
++    // Gives everything back. An error of it counts like one of a kernel, so call it before error(). If broken() then, the GPU may
++    // still use what this object has, host memory too: it must stay until the process ends.
++    void close() noexcept {
++        blocks_ = 0;
++        if (broken_ || (stream_ && !wait())) return;
++        if (pages_) gone(cudaFree(pages_));
++        if (sum_) gone(cudaFree(sum_));
++        if (from_) gone(cudaEventDestroy(from_));
++        if (to_) gone(cudaEventDestroy(to_));
++        if (stream_) gone(cudaStreamDestroy(stream_));
++        pages_ = nullptr; sum_ = nullptr; from_ = nullptr; to_ = nullptr; stream_ = nullptr; room_ = 0;
++    }
++    GpuReader(const GpuReader&) = delete;
++    GpuReader& operator=(const GpuReader&) = delete;
++
++    cudaError_t error() const noexcept { return err_; }
++    bool broken() const noexcept { return broken_; }
++
++    // The number of a known page.
++    uint32_t number(const uint8_t* page) {
++        const size_t p = reinterpret_cast<size_t>(page);
++        if (p % kPageBytes != 0) err_ = cudaErrorInvalidValue;
++        if (p / kPageBytes >= base_ && p / kPageBytes < base_ + n_) return static_cast<uint32_t>(p / kPageBytes - base_);
++        known_.push_back(static_cast<uint32_t>(p / kPageBytes));
++        return static_cast<uint32_t>(n_ + known_.size() - 1);
++    }
++
++    bool operator()(const uint32_t* pages, int tests, int per_test, float* us) {
++        for (int from = 0; from < tests; from += kPassTests)
++            if (!launch(pages + static_cast<size_t>(from) * static_cast<size_t>(per_test), std::min(kPassTests, tests - from), per_test, us + from)) return false;
++        return true;
++    }
++
++private:
++    static uint32_t log2_of(uint32_t v) noexcept { uint32_t l = 0; while ((2u << l) <= v) ++l; return l; }
++    // Keeps the first error and takes it off the thread: the caller goes on without kinds, a later check must not find it.
++    bool note(cudaError_t e) noexcept {
++        if (e == cudaSuccess) return true;
++        if (err_ == cudaSuccess) err_ = e;
++        (void)cudaGetLastError();
++        return false;
++    }
++    bool gone(cudaError_t e) noexcept { const bool ok = note(e); broken_ = broken_ || !ok; return ok; }
++    bool wait() noexcept { return gone(cudaStreamSynchronize(stream_)); }
++
++    bool launch(const uint32_t* pages, int tests, int per_test, float* us) {
++        if (err_ != cudaSuccess || blocks_ <= 0) return false;
++        const int warm = per_test == 2 ? kWarmUp : 1, all = tests + warm;
++        host_.resize(static_cast<size_t>(all) * static_cast<size_t>(per_test));
++        for (int t = 0; t < all; ++t) { // the warm-up reads the tests that come after the first `warm` ones, the last of them first
++            const int from = t < warm ? (2 * warm - 1 - t) % tests : t - warm;
++            for (int k = 0; k < per_test; ++k) {
++                const uint32_t p = pages[static_cast<size_t>(from) * static_cast<size_t>(per_test) + static_cast<size_t>(k)];
++                host_[static_cast<size_t>(t) * static_cast<size_t>(per_test) + static_cast<size_t>(k)] = p < n_ ? static_cast<uint32_t>(base_ + p) : known_[p - n_];
++            }
++        }
++        const size_t sums = static_cast<size_t>(kPassTests + kWarmUp + 1), need = host_.size();
++        clocks_.resize(sums); // before the launch: it can throw
++        if (need > room_) {
++            if (pages_ && !gone(cudaFree(pages_))) return false;
++            pages_ = nullptr; room_ = 0;
++            if (!note(cudaMalloc(&pages_, need * sizeof(uint32_t)))) return false;
++            room_ = need;
++        }
++        // sum_: the clocks, then the counter and the sink.
++        if (!sum_ && !note(cudaMalloc(&sum_, (sums + 32) * sizeof(unsigned long long)))) return false;
++        uint32_t* const next = reinterpret_cast<uint32_t*>(sum_ + sums);
++        uint32_t* const sink = reinterpret_cast<uint32_t*>(sum_ + sums + 8);
++        if (!note(cudaMemsetAsync(sum_, 0, (sums + 32) * sizeof(unsigned long long), stream_)) ||
++            !note(cudaMemcpyAsync(pages_, host_.data(), need * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_)) ||
++            !note(cudaEventRecord(from_, stream_))) return false;
++        read_tests_kernel<<<blocks_, 32 * shape.warps, 0, stream_>>>(pages_, static_cast<uint32_t>(all), log2_of(static_cast<uint32_t>(per_test)),
++                                                                    log2_of(per_test == 2 ? shape.rows : 1024u), shape.mul, shape.shift, next, sum_, sink);
++        float whole_ms = 0.0f;
++        if (!note(cudaGetLastError()) || !note(cudaEventRecord(to_, stream_)) ||
++            !note(cudaMemcpyAsync(clocks_.data(), sum_, clocks_.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream_)) ||
++            !wait() || !note(cudaEventElapsedTime(&whole_ms, from_, to_))) return false;
++        // The events give the time of the whole launch, the warps only the share of every test in it. So a warp that was held up
++        // and missed borders cannot make the whole look faster than it was.
++        const double cycles = static_cast<double>(clocks_[static_cast<size_t>(all)]);
++        const double us_per_cycle = cycles > 0.0 ? 1e3 * static_cast<double>(whole_ms) / cycles : 0.0;
++        for (int t = 0; t < tests; ++t) {
++            const size_t k = static_cast<size_t>(t + warm);
++            us[t] = static_cast<float>(static_cast<double>(clocks_[k + 1] - clocks_[k]) * us_per_cycle);
++        }
++        return us_per_cycle > 0.0;
++    }
++
++    size_t              base_, n_;
++    std::vector<uint32_t> known_;
++    cudaStream_t        stream_ = nullptr;
++    cudaEvent_t         from_ = nullptr, to_ = nullptr; // around the kernel
++    bool                broken_ = false;
++    cudaError_t         err_    = cudaSuccess;
++    int                 blocks_ = 0;
++    uint32_t*           pages_  = nullptr;
++    unsigned long long* sum_    = nullptr;
++    size_t              room_   = 0;
++    std::vector<uint32_t>           host_;
++    std::vector<unsigned long long> clocks_;
++};
++
++// Kind of each of the n_pages pages of 2 MiB at `base`: 1, 2 or kUnknown. The pages are mapped, in any order, and are only read.
++//   true                       sorted. With `known` the kinds have the numbers of those pages, else any
++//   true, report->one_kind     practically all pages are of one kind: all are 1, nothing has to be done
++//   false                      cannot tell (disturbed, no two kinds, out of time) or an error: all are kUnknown
++// report->broken: the GPU did not answer any more and may still read the pages. Leave them mapped and end the process.
++// `go_on` is asked between the launches, false ends the sorting as if the time was over.
++// Takes the whole memory bandwidth for 0.5 s (16 GiB) to 3 s (100 GiB): nothing else should read meanwhile. Below 1 MiB of GPU
++// memory and 20 MiB of host memory of its own, freed at the end. Prints one line.
++inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_t* kinds, Report* report = nullptr, const Known* known = nullptr,
++                       ReadShape shape = {}, bool (*go_on)(const void*) = nullptr, const void* go_on_arg = nullptr) {
++    const auto start = std::chrono::steady_clock::now();
++    bool stopped = false;
++    const auto passed = [start]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
++    auto elapsed = [&]() { stopped = stopped || (go_on && !go_on(go_on_arg)); return stopped ? 1e12 : passed(); };
++    Report r;
++    bool ok = false;
++    cudaError_t error = cudaPeekAtLastError(); // an error from before is not ours: it stays, and nothing is read
++    std::unique_ptr<GpuReader> gpu;
++    if (error != cudaSuccess) r.why = "an earlier CUDA error";
++    else try {
++        gpu = std::make_unique<GpuReader>(base, n_pages);
++        GpuReader& reader = *gpu;
++        reader.shape = shape;
++        std::vector<uint32_t> numbers[2];
++        if (known) for (int k = 0; k < 2; ++k) for (const uint8_t* p : known->page[k]) numbers[k].push_back(reader.number(p));
++        PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? numbers : nullptr,
++                                                       static_cast<uint64_t>(start.time_since_epoch().count()));
++        ok = sorter.run(kinds, r);
++        if (stopped) { ok = false; r.why = "stopped from outside"; }
++    } catch (const std::bad_alloc&) { ok = false; r.why = "no host memory"; }
++    if (gpu) {
++        gpu->close();
++        error = gpu->error(); // a GPU fault stays on the device, the next CUDA call of the caller reports it too
++        if (error != cudaSuccess) { ok = false; r.why = "a CUDA error"; }
++        r.broken = gpu->broken();
++        if (r.broken) (void)gpu.release();
++    }
++    if (!ok) {
++        std::fill(kinds, kinds + n_pages, kUnknown);
++        r.pages[0] = static_cast<int>(n_pages); r.pages[1] = r.pages[2] = 0;
++        r.one_kind = false;
++    }
++    r.call_failed = error != cudaSuccess;
++    r.ms = passed();
++    char line[512];
++    print_line(line, sizeof line, r, ok);
++    std::fprintf(stderr, "[ds41_pages] %s%s%s\n", line, error != cudaSuccess ? " | " : "", error != cudaSuccess ? cudaGetErrorString(error) : "");
++    if (report) *report = r;
++    return ok;
++}
++
++} // namespace ds41::page_sort
+diff --git a/zig/kernels/cuda/deepseek_v41/page_sort/ds41_page_sort.hpp b/zig/kernels/cuda/deepseek_v41/page_sort/ds41_page_sort.hpp
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/page_sort/ds41_page_sort.hpp
+@@ -0,0 +1,694 @@
++#pragma once
++
++// ============================================================================
++// include/ds41_page_sort.hpp: which 2 MiB pages of a Spark are fast together? (kernel: ds41_page_sort.cuh)
++//
++// The 2 MiB pages of a GB10 are of two kinds, probably the two ranks of its LPDDR5X chips. A kernel
++// that reads pages of one kind only gets about 258 GB/s, one that reads a mix about 234. Nothing tells
++// us the kind: the driver hands pages out in an order where neighbours are equal 50 to 58 % of the
++// time. So every page is read once next to a page of a known kind, and equal pairs are faster.
++//
++//   1. One kernel reads thousands of such pairs back to back. Its warps take rows of 2 KiB from one
++//      counter, so there is no gap between two tests, and every warp adds its own clock at each border
++//      between them. The mean over all warps gives the time of a test to a few ns; cudaEvent counts in
++//      steps of 1 us, half of the difference that we look for.
++//   2. Start without a known page: kSeedA pages against kSeedB others, all pairs. The table has two
++//      rows of signs if there are two kinds, and nothing but noise if all pages are equal.
++//   3. Every page next to a page of kind 1, in random order: the driver may hand out pages that are sorted already, and then a
++//      long row of equal tests looks like drift. Two humps, and the border between them comes from the data.
++//   4. Noise only makes a test slower, so a fast one is nearly a proof and a slow one only a hint. Pages that are not certain
++//      are read again next to the kind that they probably are, each time with another reference, until every page was fast twice
++//      or the time is up. A page that was never fast stays unknown.
++//   5. Proof without knowing the truth: sets of 128 pages of one kind have to be faster than mixed ones.
++//
++// If the pages hold practically one kind only, there is nothing to sort: random sets of them read at full speed. That is an answer
++// of its own (one_kind, all pages are kind 1), and safe, because a disturbance only makes sets slower.
++//
++// A wrong answer costs speed, never correctness: the kinds only decide where weights lie. If two kinds
++// cannot be shown, every page is kUnknown and sort_pages returns false. The numbers 1 and 2 mean nothing
++// outside one call: they can swap from start to start and differ between nodes, so every node sorts for
++// itself. No root rights, no files, no table of a certain machine.
++//
++// With `known` pages of an earlier call there is no step 2, and the kinds get the same numbers as there.
++//
++// PageSorter has no CUDA in it, `make test-page-sort-host` runs it on simulated memory.
++// `make bench-page-sort-gpu` compares it with a slow measurement on a GB10.
++//
++// Found by agent `scales` in tests/bench_memory_units_gpu.cu, the slow way.
++// ============================================================================
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <limits>
++#include <utility>
++#include <vector>
++
++namespace ds41::page_sort {
++
++inline constexpr size_t  kPageBytes = 2ull << 20;
++inline constexpr uint8_t kUnknown   = 0;
++
++inline constexpr int kSeedA      = 32;    // 32 x 64 pairs, about 35 ms
++inline constexpr int kSeedB      = 64;
++inline constexpr int kMinPages   = 1024;  // below that sorting is not worth it
++inline constexpr int kMinRefs    = 8;     // of a kind. 8 pairs of pages are 32 MiB, more than the L2 holds
++inline constexpr int kMinKnown   = 16;    // of a kind, known pages of an earlier call
++inline constexpr int kPassTests  = 4096;  // tests per launch, the clock is looked at in between
++inline constexpr int kSetPages   = 128;
++inline constexpr int kRounds     = 12;    // of the final check, three sets each
++inline constexpr int kMinRounds  = 10;    // with the mixed set as the slowest one
++inline constexpr double kCheckMs = 80.0;  // of the limit are kept for that check
++inline constexpr int kMaxPasses  = 24;
++inline constexpr double kMinHumps  = 1.8;   // distance of the humps in standard deviations
++inline constexpr double kUsable    = 0.12;  // a test further away from the median was disturbed, kinds make 3 %
++inline constexpr double kOneKind   = 248.0; // GB/s of random sets: one kind reads at 254 to 259, with 7 % of the other kind at 248, a mix at 235
++inline constexpr double kMinGain   = 1.03;  // one kind against a mix, 1.10 measured
++inline constexpr double kSure      = 0.9998; // a page above this and with kFastReads fast readings is not read again
++inline constexpr int kFastReads    = 2;
++inline constexpr double kFastOdds  = 2.0;   // log odds of a reading that counts as fast
++inline constexpr double kAccept    = 0.95;  // below this it stays kUnknown
++inline constexpr double kProbable  = 3.0;   // log odds of a page that may be a control before enough pages are certain
++inline constexpr int kControls     = 128;   // pages of each kind, certain or probable, read again with every later pass
++
++// Pages of kind 1 and of kind 2 from an earlier call, mapped anywhere on a 2 MiB border, 64 of each are good. At least
++// kMinKnown of each, all different.
++struct Known { std::vector<const uint8_t*> page[2]; };
++
++struct Report {
++    int         pages[3]  = {0, 0, 0};    // unknown, kind 1, kind 2
++    double      humps     = 0.0;          // distance of the two humps in standard deviations, first pass
++    double      us[2]     = {0.0, 0.0};   // time of an equal and of a different pair
++    double      gbps[3]   = {0.0, 0.0, 0.0}; // sets of kind 1, of kind 2, half and half
++    double      wrong     = 0.0;          // expected share of wrong kinds among the known ones
++    double      ms        = 0.0;
++    int         tests     = 0;
++    int         again     = 0;            // tests after the first pass
++    bool        one_kind  = false;        // practically all pages are of one kind, nothing to sort
++    bool        broken    = false;        // the GPU did not say that it is done with the pages, or did not take memory back: end the process, do not unmap or free the pages
++    const char* why       = "";           // why there are no kinds, empty if there are
++    bool        call_failed = false;      // and it is a CUDA call that failed, not the measurement that cannot tell
++};
++
++// One line for the log, so that it shows on every machine whether the sorting worked.
++inline int print_line(char* out, size_t size, const Report& r, bool ok) {
++    const int n = r.pages[0] + r.pages[1] + r.pages[2];
++    if (ok && r.one_kind) return std::snprintf(out, size, "%d pages of 2 MiB looked at in %.2f s: practically one kind, nothing to sort | random sets %.0f GB/s",
++                                               n, r.ms * 1e-3, r.gbps[0]);
++    return ok ? std::snprintf(out, size, "%d pages of 2 MiB sorted in %.2f s: %d of kind 1, %d of kind 2, %d unknown, about %.1f %% wrong | "
++                                         "humps %.1f sd apart (%.2f and %.2f us) | one kind %.0f and %.0f GB/s, mixed %.0f",
++                              n, r.ms * 1e-3, r.pages[1], r.pages[2], r.pages[0], 100.0 * r.wrong, r.humps, r.us[0], r.us[1],
++                              r.gbps[0], r.gbps[1], r.gbps[2])
++              : std::snprintf(out, size, "%d pages of 2 MiB not sorted after %.2f s: %s | humps %.1f sd apart (%.2f and %.2f us) | "
++                                         "one kind %.0f and %.0f GB/s, mixed %.0f",
++                              n, r.ms * 1e-3, r.why, r.humps, r.us[0], r.us[1], r.gbps[0], r.gbps[1], r.gbps[2]);
++}
++
++// Two normal distributions with one width, mean[0] < mean[1]. About 7 % of the fast tests lie anywhere above their hump, because
++// something else used the memory for a moment, and few of the slow ones lie below theirs. Values outside `lo` to `hi` took far
++// longer, say nothing and do not count.
++struct TwoHumps {
++    static constexpr double kTail[2] = {0.10, 0.003};
++    double mean[2] = {0.0, 0.0}, sd = 1.0, share = 0.5; // share of hump 0
++    double lo = -1e30, hi = 1e30;
++    bool   usable(double x) const noexcept { return x >= lo && x <= hi; }
++    double apart() const noexcept { return (mean[1] - mean[0]) / sd; }
++    double hump(int k, double x) const noexcept { const double a = (x - mean[k]) / sd; return (1.0 - kTail[k]) * 0.398942 / sd * std::exp(-0.5 * a * a); }
++    double tail(int k) const noexcept { return kTail[k] / (hi - lo); }
++    // log of (fast : slow). Slower than the slow hump is never a sign of a fast pair.
++    double log_odds(double x) const noexcept {
++        if (!usable(x)) return 0.0;
++        x = std::min(x, mean[1]);
++        return std::log((hump(0, x) + tail(0)) / (hump(1, x) + tail(1)));
++    }
++};
++
++// The times with NaN for those that are too far from the median.
++inline std::vector<float> undisturbed(std::vector<float> us) {
++    if (us.empty()) return us;
++    std::vector<float> s = us;
++    std::nth_element(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(s.size() / 2), s.end());
++    const float mid = s[s.size() / 2];
++    for (float& f : us) if (!(std::fabs(f - mid) < static_cast<float>(kUsable) * mid)) f = std::numeric_limits<float>::quiet_NaN();
++    return us;
++}
++
++inline TwoHumps fit_two_humps(const std::vector<float>& x) {
++    TwoHumps h;
++    std::vector<float> s;
++    s.reserve(x.size());
++    for (const float f : x) if (std::isfinite(f)) s.push_back(f);
++    if (s.size() < 8) return h;
++    const auto at = [&s](double q) {
++        const size_t i = static_cast<size_t>(q * static_cast<double>(s.size() - 1));
++        std::nth_element(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(i), s.end());
++        return static_cast<double>(s[i]);
++    };
++    h.mean[0] = at(0.10);
++    h.mean[1] = at(0.90);
++    h.lo = h.mean[0] - 0.8 * (h.mean[1] - h.mean[0]);
++    h.hi = h.mean[1] + 0.8 * (h.mean[1] - h.mean[0]);
++    h.sd = std::max(1e-6, 0.25 * (h.mean[1] - h.mean[0]));
++    for (int turn = 0; turn < 60; ++turn) {
++        double w[2] = {0.0, 0.0}, fast = 0.0, n = 0.0, m[2] = {0.0, 0.0}, v = 0.0;
++        for (const float f : x) {
++            const double y = f;
++            if (!h.usable(y)) continue;
++            const double g0 = h.share * h.hump(0, y), t0 = h.share * h.tail(0), g1 = (1.0 - h.share) * h.hump(1, y), t1 = (1.0 - h.share) * h.tail(1);
++            const double all = g0 + t0 + g1 + t1, p0 = g0 / all, p1 = g1 / all;
++            w[0] += p0; w[1] += p1; fast += (g0 + t0) / all; n += 1.0;
++            m[0] += p0 * y; m[1] += p1 * y;
++            v += p0 * (y - h.mean[0]) * (y - h.mean[0]) + p1 * (y - h.mean[1]) * (y - h.mean[1]);
++        }
++        if (!(w[0] > 0.0 && w[1] > 0.0)) break;
++        TwoHumps next = h;
++        next.share   = std::clamp(fast / n, 0.001, 0.999);
++        next.mean[0] = m[0] / w[0];
++        next.mean[1] = m[1] / w[1];
++        next.sd      = std::max(1e-6, std::sqrt(v / (w[0] + w[1])));
++        const double moved = std::fabs(next.mean[0] - h.mean[0]) + std::fabs(next.mean[1] - h.mean[1]);
++        h = next;
++        if (moved < 1e-5) break;
++    }
++    if (h.mean[0] > h.mean[1]) { std::swap(h.mean[0], h.mean[1]); h.share = 1.0 - h.share; }
++    return h;
++}
++
++// `measure(pages, tests, pages_per_test, us)`: reads the pages of each test together, writes its time and
++// returns false after an error. `elapsed_ms()`: time since the start. The limit is looked at between launches of 4,096
++// tests, about 70 ms each, so a call can end that much later.
++template <class Measure, class Elapsed>
++class PageSorter {
++public:
++    // known[k]: numbers of pages of kind k + 1. A known page that is one of the n_pages has the number that it has there, others
++    // have numbers from n_pages on, and only `measure` knows where they are.
++    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr, uint64_t seed = 0)
++        : measure_(measure), elapsed_(elapsed_ms), n_(n_pages), limit_(limit_ms - kCheckMs), known_(known != nullptr) {
++        state_ += seed * 2; // stays odd
++        if (known) for (int k = 0; k < 2; ++k) ref_[k] = known[k];
++    }
++
++    bool run(uint8_t* kinds, Report& r) {
++        bool ok = sort(kinds, r);
++        if (!ok) {
++            std::fill(kinds, kinds + n_, kUnknown);
++            if (!error_ && !known_ && elapsed_() < limit_ + kCheckMs && one_kind(r)) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
++        }
++        r.pages[0] = r.pages[1] = r.pages[2] = 0;
++        for (size_t i = 0; i < n_; ++i) ++r.pages[kinds[i]];
++        r.ms = elapsed_();
++        return ok;
++    }
++
++private:
++    bool fail(Report& r, const char* why) const { r.why = why; return false; }
++
++    uint32_t random(uint32_t below) noexcept {
++        state_ = state_ * 6364136223846793005ull + 1442695040888963407ull;
++        return static_cast<uint32_t>(((state_ >> 33) * below) >> 31);
++    }
++
++    bool read(const std::vector<uint32_t>& pages, int per_test, std::vector<float>& us, Report& r) {
++        const int tests = static_cast<int>(pages.size()) / per_test;
++        us.resize(static_cast<size_t>(tests));
++        r.tests += tests;
++        error_ = !measure_(pages.data(), tests, per_test, us.data());
++        return !error_;
++    }
++
++    // References of kind 1 and 2, or a reason why there are none.
++    const char* find_references(Report& r) {
++        std::vector<uint32_t> page;
++        while (page.size() < static_cast<size_t>(kSeedA + kSeedB)) {
++            const uint32_t p = random(static_cast<uint32_t>(n_));
++            if (std::find(page.begin(), page.end(), p) == page.end()) page.push_back(p);
++        }
++        // Each page comes back after kSeedA tests at the earliest: by then it has left the L2.
++        std::vector<uint32_t> list;
++        std::vector<int> row, col;
++        for (int k = 0; k < kSeedA * kSeedB; ++k) {
++            const int a = k % kSeedA, b = (k + k / kSeedB) % kSeedB;
++            row.push_back(a); col.push_back(b);
++            list.push_back(page[static_cast<size_t>(a)]);
++            list.push_back(page[static_cast<size_t>(kSeedA + b)]);
++        }
++        std::vector<float> us;
++        if (!read(list, 2, us, r)) return "a kernel failed";
++        std::vector<float> sorted = us;
++        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
++        const double mid = sorted[sorted.size() / 2];
++        std::vector<double> m(static_cast<size_t>(kSeedA * kSeedB));
++        for (size_t k = 0; k < us.size(); ++k) { // a disturbed test counts as a mean one
++            const double q = us[k] / mid - 1.0;
++            m[static_cast<size_t>(row[k] * kSeedB + col[k])] = std::fabs(q) < kUsable ? q : 0.0;
++        }
++        // Without the means of rows and columns the table is -c * (sign of a) * (sign of b) and noise.
++        for (int pass = 0; pass < 2; ++pass) {
++            for (int a = 0; a < kSeedA; ++a) {
++                double q = 0.0;
++                for (int b = 0; b < kSeedB; ++b) q += m[static_cast<size_t>(a * kSeedB + b)] / kSeedB;
++                for (int b = 0; b < kSeedB; ++b) m[static_cast<size_t>(a * kSeedB + b)] -= q;
++            }
++            for (int b = 0; b < kSeedB; ++b) {
++                double q = 0.0;
++                for (int a = 0; a < kSeedA; ++a) q += m[static_cast<size_t>(a * kSeedB + b)] / kSeedA;
++                for (int a = 0; a < kSeedA; ++a) m[static_cast<size_t>(a * kSeedB + b)] -= q;
++            }
++        }
++        double best = 0.0;
++        std::vector<double> u(kSeedA), v(kSeedB);
++        for (int start = 0; start < 4; ++start) {
++            std::vector<double> x(kSeedA), y(kSeedB);
++            for (int b = 0; b < kSeedB; ++b) y[static_cast<size_t>(b)] = m[static_cast<size_t>(start * kSeedB + b)];
++            double norm = 0.0;
++            for (int turn = 0; turn < 40; ++turn) {
++                norm = 0.0;
++                for (int a = 0; a < kSeedA; ++a) {
++                    double q = 0.0;
++                    for (int b = 0; b < kSeedB; ++b) q += m[static_cast<size_t>(a * kSeedB + b)] * y[static_cast<size_t>(b)];
++                    x[static_cast<size_t>(a)] = q; norm += q * q;
++                }
++                if (!(norm > 0.0)) break;
++                for (double& q : x) q /= std::sqrt(norm);
++                norm = 0.0;
++                for (int b = 0; b < kSeedB; ++b) {
++                    double q = 0.0;
++                    for (int a = 0; a < kSeedA; ++a) q += m[static_cast<size_t>(a * kSeedB + b)] * x[static_cast<size_t>(a)];
++                    y[static_cast<size_t>(b)] = q; norm += q * q;
++                }
++                if (!(norm > 0.0)) break;
++                for (double& q : y) q /= std::sqrt(norm);
++            }
++            if (norm > best) { best = norm; u = x; v = y; }
++        }
++        double all = 0.0;
++        for (const double q : m) all += q * q;
++        const double strength = std::sqrt(best), rest = std::max(0.0, all - best);
++        const double noise = std::sqrt(rest / (kSeedA * kSeedB)); // of one test
++        // A table of noise alone has a strongest part of noise * (sqrt(rows) + sqrt(columns)).
++        if (!(strength > 2.0 * noise * (std::sqrt(double(kSeedA)) + std::sqrt(double(kSeedB))))) return "all pages look alike";
++        // The two values of each side: halfway between the ends. Equal signs of both sides are a SLOW pair.
++        const auto split = [](const std::vector<double>& x) {
++            const auto e = std::minmax_element(x.begin(), x.end());
++            return 0.5 * (*e.first + *e.second);
++        };
++        const double cu = split(u), cv = split(v);
++        ref_[0].clear(); ref_[1].clear();
++        std::vector<int> side;
++        for (int a = 0; a < kSeedA; ++a) side.push_back(u[static_cast<size_t>(a)] > cu ? 0 : 1);
++        for (int b = 0; b < kSeedB; ++b) side.push_back(v[static_cast<size_t>(b)] > cv ? 1 : 0);
++        for (size_t i = 0; i < page.size(); ++i) ref_[side[i]].push_back(page[i]);
++        if (ref_[0].size() < static_cast<size_t>(kMinRefs) || ref_[1].size() < static_cast<size_t>(kMinRefs)) return "too few pages of one kind";
++        double sum[2] = {0.0, 0.0}; int count[2] = {0, 0};
++        for (size_t k = 0; k < us.size(); ++k) {
++            const int different = side[static_cast<size_t>(row[k])] != side[static_cast<size_t>(kSeedA + col[k])];
++            if (std::fabs(us[k] / mid - 1.0) < kUsable) { sum[different] += us[k]; ++count[different]; }
++        }
++        for (int i = 0; i < 2; ++i) r.us[i] = count[i] ? sum[i] / count[i] : 0.0;
++        if (!(r.us[0] < r.us[1])) return "equal pages are not faster together";
++        return nullptr;
++    }
++
++    // Every known page 16 times beside others of both kinds. Those that do not fit to their number are dropped.
++    const char* check_known(Report& r) {
++        std::vector<uint32_t> all;
++        std::vector<double> sign;
++        for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) { all.push_back(p); sign.push_back(k ? -1.0 : 1.0); }
++        const char* const few = "too few known pages";
++        if (ref_[0].size() < static_cast<size_t>(kMinKnown) || ref_[1].size() < static_cast<size_t>(kMinKnown) || all.size() < 48) return few;
++        constexpr size_t kFar = 7; // tests, 28 MiB: more than the L2
++        const size_t n = all.size();
++        std::vector<size_t> order(n);
++        for (size_t i = 0; i < n; ++i) order[i] = i;
++        std::vector<uint32_t> list;
++        std::vector<size_t> a, b;
++        for (int turn = 0; turn < 8; ++turn) { // other partners every time, and a page comes back after n / 3 tests: it has left the L2
++            for (size_t i = n - 1; i > 0; --i) std::swap(order[i], order[random(static_cast<uint32_t>(i + 1))]);
++            // The first kFar tests of a turn take no page of the last kFar tests of the turn before.
++            const auto recent = [&](size_t p) { for (size_t i = a.size() - std::min(a.size(), kFar); i < a.size(); ++i) if (a[i] == p || b[i] == p) return true; return false; };
++            const auto early = [&](size_t i) { return i < kFar || (i >= n / 3 && i < n / 3 + kFar); };
++            for (size_t i = 0, free = 0; i < n; ++i) {
++                if (!early(i) || !recent(order[i])) continue;
++                while (early(free) || recent(order[free])) ++free; // there are n - 4 * kFar or more of them
++                std::swap(order[i], order[free++]);
++            }
++            for (size_t i = 0; i < n; ++i) {
++                a.push_back(order[i]); b.push_back(order[(i + n / 3) % n]);
++                list.push_back(all[a.back()]); list.push_back(all[b.back()]);
++            }
++        }
++        std::vector<float> us;
++        if (!read(list, 2, us, r)) return "a kernel failed";
++        std::vector<float> sorted = us;
++        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
++        const double mid = sorted[sorted.size() / 2];
++        double sum[2] = {0.0, 0.0}, square = 0.0; int count[2] = {0, 0};
++        const auto usable = [&](size_t i) { return std::fabs(us[i] - mid) < kUsable * mid; };
++        for (size_t i = 0; i < us.size(); ++i) if (usable(i)) { const int d = sign[a[i]] != sign[b[i]]; sum[d] += us[i]; square += (us[i] - mid) * (us[i] - mid); ++count[d]; }
++        if (count[0] < 32 || count[1] < 32) return few;
++        const double equal = sum[0] / count[0], other = sum[1] / count[1], middle = 0.5 * (equal + other), gap = other - equal;
++        const double sd = std::sqrt(square / (count[0] + count[1]));
++        r.us[0] = equal; r.us[1] = other;
++        if (!(gap > 6.0 * sd * std::sqrt(1.0 / count[0] + 1.0 / count[1]) && gap > 0.015 * equal)) return "the known pages look alike";
++        std::vector<double> fits(n, 0.0); // about +gap / 2 for a page with the right number, -gap / 2 for a wrong one
++        std::vector<int> tests(n, 0);
++        for (size_t i = 0; i < us.size(); ++i) {
++            if (!usable(i)) continue;
++            const double q = (middle - us[i]) * sign[a[i]] * sign[b[i]];
++            fits[a[i]] += q; ++tests[a[i]]; fits[b[i]] += q; ++tests[b[i]];
++        }
++        ref_[0].clear(); ref_[1].clear();
++        for (size_t i = 0; i < n; ++i) if (tests[i] >= 8 && fits[i] / tests[i] > 0.2 * gap) ref_[sign[i] > 0.0 ? 0 : 1].push_back(all[i]);
++        return ref_[0].size() < static_cast<size_t>(kMinRefs) || ref_[1].size() < static_cast<size_t>(kMinRefs) ? few : nullptr;
++    }
++
++    struct Test {
++        uint32_t page;
++        char     with;          // kind of the reference, 0 or 1
++        char     control;       // 0: a page to sort. 1: certain, has to be fast. 2: certain, has to be slow
++        double   prior;         // log of (fast : slow) from the passes before
++    };
++
++    // One launch after the other: every page next to a reference. x: us without drift, without the share of the reference page
++    // and without what leaks in from the tests before and after. NaN for a disturbed test: it does not count anywhere.
++    bool pass(const std::vector<Test>& todo, std::vector<float>& x, size_t& done, Report& r) {
++        const size_t refs = ref_[0].size() + ref_[1].size();
++        x.clear(); done = 0;
++        std::vector<int> used;
++        while (done < todo.size() && elapsed_() < limit_) {
++            const size_t take = std::min(todo.size() - done, static_cast<size_t>(kPassTests));
++            std::vector<uint32_t> list;
++            list.reserve(2 * take);
++            for (size_t i = 0; i < take; ++i) {
++                const int kind = todo[done + i].with;
++                const std::vector<uint32_t>& ref = ref_[kind];
++                size_t k = next_ref_[kind]++ % ref.size();
++                if (ref[k] == todo[done + i].page) k = next_ref_[kind]++ % ref.size();
++                used.push_back(static_cast<int>(k + (kind ? ref_[0].size() : 0)));
++                list.push_back(todo[done + i].page);
++                list.push_back(ref[k]);
++            }
++            std::vector<float> us;
++            if (!read(list, 2, us, r)) return false;
++            x.insert(x.end(), us.begin(), us.end());
++            done += take;
++            if (r.humps == 0.0 && done == take && fit_two_humps(undisturbed(x)).apart() < 0.6 * kMinHumps) break; // all alike: do not read the rest
++        }
++        if (done == 0) return true;
++        // Reads are in flight when the counter passes a border, so a part of every test falls into its neighbours, up to a
++        // third of the difference. Every round knows the kinds better: fit the leak of the kLeak tests on both sides and
++        // take it out. Drift (clock, heat) and the reference page are means of what is left, not medians: the median of two
++        // humps jumps from one to the other.
++        const std::vector<float> raw = x;
++        std::vector<float> sorted = raw;
++        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(done / 2), sorted.end());
++        const double middle = middle_ = sorted[done / 2];
++        const auto n = static_cast<std::ptrdiff_t>(done);
++        std::vector<double> y(done), slow(done, 0.0), known(done, 0.0), per_ref(refs, 0.0), sum(done + 1, 0.0);
++        std::vector<int> goods(done + 1, 0);
++        std::vector<char> good(done);
++        for (size_t i = 0; i < done; ++i) { y[i] = raw[i] - middle; good[i] = std::fabs(y[i]) < kUsable * middle; }
++        const auto side = [&](std::ptrdiff_t i, std::ptrdiff_t lag) { // +1 slow pair, -1 fast pair, 0 not known
++            const std::ptrdiff_t k = i + lag;
++            return k < 0 || k >= n || k / kPassTests != i / kPassTests ? 0.0 : slow[static_cast<size_t>(k)];
++        };
++        for (int round = 0; round < 6 && (round < 2 || elapsed_() < limit_); ++round) {
++            if (round > 0 && done >= 32 * refs) { // not before the humps are known: the slow controls of one kind share their references
++                std::vector<int> count(refs, 0);
++                std::fill(per_ref.begin(), per_ref.end(), 0.0);
++                for (size_t i = 0; i < done; ++i) if (good[i]) { per_ref[static_cast<size_t>(used[i])] += y[i] - known[i]; ++count[static_cast<size_t>(used[i])]; }
++                double mean = 0.0;
++                for (size_t k = 0; k < refs; ++k) { per_ref[k] /= count[k] + 8.0; mean += per_ref[k] / static_cast<double>(refs); }
++                for (double& q : per_ref) q -= mean;
++            }
++            for (size_t i = 0; i < done; ++i) {
++                sum[i + 1]   = sum[i] + (good[i] ? y[i] - known[i] - per_ref[static_cast<size_t>(used[i])] : 0.0);
++                goods[i + 1] = goods[i] + good[i];
++            }
++            std::vector<double> flat(done);
++            for (size_t i = 0; i < done; ++i) {
++                const size_t a = i > 512 ? i - 512 : 0, b = std::min(done, i + 513);
++                flat[i] = y[i] - per_ref[static_cast<size_t>(used[i])] - (sum[b] - sum[a]) / std::max(1, goods[b] - goods[a]);
++            }
++            const std::array<double, kTerms> leak = round > 0 ? fit_leak(flat, good, side) : std::array<double, kTerms>{};
++            for (std::ptrdiff_t i = 0; i < n; ++i) {
++                double q = flat[static_cast<size_t>(i)];
++                for (int l = 1; l <= kLeak; ++l) q -= leak[static_cast<size_t>(2 * l)] * side(i, -l) + leak[static_cast<size_t>(2 * l + 1)] * side(i, l);
++                x[static_cast<size_t>(i)] = good[static_cast<size_t>(i)] ? static_cast<float>(q) : std::numeric_limits<float>::quiet_NaN();
++            }
++            const TwoHumps h = fit_two_humps(x);
++            if (h.apart() < 1.2) break;
++            std::vector<double> next(done);
++            for (size_t i = 0; i < done; ++i) next[i] = -std::tanh(0.5 * (h.log_odds(x[i]) + todo[i].prior));
++            slow.swap(next);
++            for (std::ptrdiff_t i = 0; i < n; ++i) { // what the kinds explain, the rest is drift and reference
++                double q = 0.5 * (h.mean[0] + h.mean[1]) + 0.5 * (h.mean[1] - h.mean[0]) * side(i, 0);
++                for (int l = 1; l <= kLeak; ++l) q += leak[static_cast<size_t>(2 * l)] * side(i, -l) + leak[static_cast<size_t>(2 * l + 1)] * side(i, l);
++                known[static_cast<size_t>(i)] = q;
++            }
++        }
++        return true;
++    }
++
++    static constexpr int kLeak  = 2;                 // tests on both sides
++    static constexpr int kTerms = 2 + 2 * kLeak;     // constant, own kind, then before and after
++
++    // Least squares: time = constant + own kind + kinds of the neighbours.
++    template <class Side>
++    static std::array<double, kTerms> fit_leak(const std::vector<double>& time, const std::vector<char>& good, const Side& side) {
++        double a[kTerms][kTerms + 1] = {};
++        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(time.size()); ++i) {
++            if (!good[static_cast<size_t>(i)]) continue;
++            double v[kTerms] = {1.0, side(i, 0)};
++            for (int l = 1; l <= kLeak; ++l) { v[2 * l] = side(i, -l); v[2 * l + 1] = side(i, l); }
++            for (int p = 0; p < kTerms; ++p) {
++                for (int q = 0; q < kTerms; ++q) a[p][q] += v[p] * v[q];
++                a[p][kTerms] += v[p] * time[static_cast<size_t>(i)];
++            }
++        }
++        std::array<double, kTerms> out{};
++        for (int p = 0; p < kTerms; ++p) a[p][p] += 1e-3 * static_cast<double>(time.size()) + 1e-9; // few tests: rather no leak than a wild one
++        for (int p = 0; p < kTerms; ++p)
++            for (int q = 0; q < kTerms; ++q) {
++                if (q == p) continue;
++                const double f = a[q][p] / a[p][p];
++                for (int k = p; k <= kTerms; ++k) a[q][k] -= f * a[p][k];
++            }
++        for (int p = 0; p < kTerms; ++p) out[static_cast<size_t>(p)] = a[p][kTerms] / a[p][p];
++        return out;
++    }
++
++    bool sort(uint8_t* kinds, Report& r) {
++        if (n_ < static_cast<size_t>(kMinPages)) return fail(r, "too few pages");
++        if (elapsed_() >= limit_) return fail(r, "no time left");
++        if (known_) {
++            if (const char* why = check_known(r)) return fail(r, why);
++        } else {
++            const char* why = find_references(r);
++            if (why && !error_ && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
++            if (why) return fail(r, why);
++            if (ref_[0].size() < ref_[1].size()) std::swap(ref_[0], ref_[1]); // kind 1 is the one with more references
++        }
++        std::vector<double> odds(n_, 0.0);                                             // log of (kind 1 : kind 2)
++        std::vector<uint8_t> fast[2] = {std::vector<uint8_t>(n_, 0), std::vector<uint8_t>(n_, 0)}; // fast readings beside each kind
++        const double sure = std::log(kSure / (1.0 - kSure));
++        const auto certain = [&](size_t p) { return std::fabs(odds[p]) >= sure && fast[odds[p] < 0.0][p] >= kFastReads; };
++        std::vector<uint32_t> todo(n_);
++        for (size_t i = 0; i < n_; ++i) todo[i] = static_cast<uint32_t>(i);
++        std::vector<int> last_read(n_, -2); // the pass that read the page last
++        std::vector<char> is_ref(n_, 0); // read all the time: never a control
++        for (const auto& v : ref_) for (const uint32_t p : v) if (p < n_) is_ref[p] = 1;
++        // Random order, and nearly the same one in every pass: so all pages were last read about one pass ago. New neighbours come
++        // from the shaking.
++        std::vector<uint32_t> place(n_);
++        for (uint32_t& p : place) p = random(1u << 30);
++        std::vector<std::pair<uint32_t, size_t>> order;
++        std::vector<float> x;
++        int lost = 0; // passes in a row that taught nothing
++        for (int turn = 0; turn < kMaxPasses && lost < 3 && !todo.empty() && elapsed_() < limit_; ++turn) {
++            std::vector<Test> list;
++            std::vector<char> is_control(n_, 0);
++            bool apart = true; // no page twice in this pass
++            // Controls: pages of known kind, so that a pass has both humps even if all others are equal tests by now, and a
++            // disturbed pass is noticed.
++            if (turn > 0 || known_) {
++                // Some machines read a page 1 us faster if it was read within the last 6,000 tests. That is as much as the kinds make.
++                // So controls are pages that were last read as long ago as the pages to sort, in the pass before, and none comes twice
++                // in a pass as long as there are enough. The references come back every 100 tests: beside each other a slow pair of them looks fast there.
++                const size_t slow_ones = (turn == 0 ? todo.size() / 5 : todo.size() / 8) + kControls, need = slow_ones / 2 + kControls;
++                std::vector<uint32_t> sample[2];
++                bool few[2];
++                for (int k = 0; k < 2; ++k) {
++                    const auto add = [&](bool sure_ones, bool lately) {
++                        if (sample[k].size() >= need) return;
++                        for (size_t p = 0; p < n_; ++p) {
++                            if (is_ref[p]) continue;
++                            const bool is_sure = certain(p) && (odds[p] < 0.0) == (k == 1), once = !is_sure && fast[k][p] > 0 && (k ? -odds[p] : odds[p]) >= kProbable;
++                            if ((sure_ones ? is_sure : once) && (last_read[p] == turn - 1) == lately) sample[k].push_back(static_cast<uint32_t>(p));
++                        }
++                    };
++                    add(true, true); add(false, true); add(true, false); // in the first passes no page is certain: once fast beside its own kind has to do
++                    few[k] = sample[k].size() < static_cast<size_t>(kControls);
++                }
++                // A kind without pages: only the other one. Both without: the references.
++                for (int k = 0; k < 2; ++k) if (few[k]) sample[k] = few[1 - k] ? ref_[k] : std::vector<uint32_t>();
++                apart = !(few[0] && few[1]);
++                size_t next[2] = {0, 0};
++                const auto draw = [&](int k) {
++                    std::vector<uint32_t>& s = sample[k];
++                    const size_t i = next[k]++ % s.size();
++                    std::swap(s[i], s[i + random(static_cast<uint32_t>(s.size() - i))]);
++                    if (apart) is_control[s[i]] = 1;
++                    return s[i];
++                };
++                for (const char what : {char(1), char(2)})
++                    for (size_t i = 0; i < (what == 2 || turn == 0 ? slow_ones : static_cast<size_t>(kControls)); ++i) {
++                        const int k = sample[0].empty() ? 1 : sample[1].empty() ? 0 : static_cast<int>(i & 1);
++                        list.push_back({draw(k), static_cast<char>(what == 1 ? k : 1 - k), what, what == 1 ? sure : -sure});
++                    }
++            }
++            for (const uint32_t p : todo) {
++                if (is_control[p]) continue; // its turn comes with the next pass
++                const char with = turn > 0 && odds[p] < 0.0;
++                list.push_back({p, with, 0, (with ? -1.0 : 1.0) * odds[p]});
++            }
++            order.clear();
++            for (size_t i = 0; i < list.size(); ++i) order.emplace_back((list[i].page < n_ && (apart || !list[i].control) ? place[list[i].page] : random(1u << 30)) + random(1u << 27), i);
++            std::sort(order.begin(), order.end());
++            { std::vector<Test> shaken; shaken.reserve(list.size()); for (const auto& o : order) shaken.push_back(list[o.second]); list.swap(shaken); }
++            size_t done = 0;
++            if (!pass(list, x, done, r)) return fail(r, "a kernel failed");
++            if (done == 0) break; // the time ran out in between
++            for (size_t i = 0; i < done; ++i) if (list[i].page < n_) last_read[list[i].page] = turn;
++            const TwoHumps h = fit_two_humps(x);
++            if (turn == 0) {
++                r.humps = h.apart();
++                r.us[0] = middle_ + h.mean[0]; r.us[1] = middle_ + h.mean[1];
++                if (!(r.humps >= kMinHumps)) return fail(r, "no two humps");
++            }
++            if (turn > 0 || known_) {
++                if (turn > 0) r.again += static_cast<int>(done);
++                int seen[2] = {0, 0}, as_expected[2] = {0, 0};
++                for (size_t i = 0; i < done; ++i) {
++                    if (!list[i].control || !h.usable(x[i])) continue;
++                    const int slow = list[i].control == 2;
++                    ++seen[slow]; as_expected[slow] += (h.log_odds(x[i]) < 0.0) == (slow == 1);
++                }
++                const double slow_share = std::min(0.95, 0.55 + 0.1 * h.apart()); // humps that overlap answer less often right
++                const bool good = h.apart() >= kMinHumps && seen[0] > 0 && seen[1] > 0 && as_expected[0] >= 0.7 * seen[0] &&
++                                  as_expected[1] >= slow_share * seen[1];
++                lost = good ? 0 : lost + 1;
++                if (!good) continue;
++            }
++            for (size_t i = 0; i < done; ++i) {
++                if (list[i].control || !h.usable(x[i])) continue;
++                const uint32_t p = list[i].page;
++                const double q = h.log_odds(x[i]);
++                odds[p] += (list[i].with ? -1.0 : 1.0) * q;
++                if (q >= kFastOdds && fast[static_cast<int>(list[i].with)][p] < 255) ++fast[static_cast<int>(list[i].with)][p];
++            }
++            std::vector<uint32_t> again;
++            for (const uint32_t p : todo) if (!certain(p)) again.push_back(p);
++            todo.swap(again);
++        }
++        size_t clear = 0; for (size_t i = 0; i < n_; ++i) clear += certain(i);
++        if (clear * 2 < n_) return fail(r, "too few pages are certain"); // known pages from outside must not make the proof alone
++        const double accept = std::log(kAccept / (1.0 - kAccept));
++        double wrong = 0.0; size_t known = 0;
++        for (size_t i = 0; i < n_; ++i) {
++            const double o = std::fabs(odds[i]);
++            kinds[i] = o < accept || fast[odds[i] < 0.0][i] == 0 ? kUnknown : odds[i] > 0.0 ? uint8_t(1) : uint8_t(2);
++            if (kinds[i] != kUnknown) { wrong += 1.0 / (1.0 + std::exp(o)); ++known; }
++        }
++        r.wrong = known ? wrong / static_cast<double>(known) : 0.0;
++        if (elapsed_() >= limit_ + kCheckMs) return fail(r, "no time left for the proof");
++        return check(kinds, r);
++    }
++
++    // Do random sets of all pages read as fast as pages of one kind do?
++    bool one_kind(Report& r) {
++        if (n_ < static_cast<size_t>(kMinPages)) return false;
++        std::vector<uint32_t> list;
++        for (size_t i = 0; i < static_cast<size_t>(kRounds * kSetPages); ++i) { // one page of every 128th part, so that none comes twice in a set
++            const size_t k = i % kSetPages, from = k * n_ / kSetPages, to = (k + 1) * n_ / kSetPages;
++            list.push_back(static_cast<uint32_t>(from + random(static_cast<uint32_t>(to - from))));
++        }
++        std::vector<float> us;
++        if (!read(list, kSetPages, us, r)) return false;
++        double all = 0.0; // the whole launch, not a median: a warp that was held up misses borders and makes single sets look shorter
++        for (const float f : us) all += f;
++        const double gbps = static_cast<double>(kSetPages * kPageBytes) * kRounds / std::max(1e-9, all) * 1e-3;
++        if (!(gbps >= kOneKind)) return false;
++        r.one_kind = true; r.why = ""; r.wrong = 0.0;
++        r.gbps[0] = gbps; r.gbps[1] = r.gbps[2] = 0.0;
++        return true;
++    }
++
++    // Rounds of three sets of kSetPages pages: kind 1, kind 2, mixed. The mixed one comes first, second and third equally
++    // often and the rounds are in random order, so that a disturbance of the machine cannot follow them. The mixed set has to
++    // be the slowest of its round nearly always, by 3 % in the median. If all pages are alike, the first condition alone holds
++    // once in 1,800 times.
++    bool check(const uint8_t* kinds, Report& r) {
++        std::vector<uint32_t> of[2];
++        for (size_t i = 0; i < n_; ++i) if (kinds[i] != kUnknown) of[kinds[i] - 1].push_back(static_cast<uint32_t>(i));
++        for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) if (p >= n_) of[k].push_back(p); // known pages from outside
++        // A quarter of a set is enough for the mixed sets, 25 % of the other kind already cost most of the speed. A kind with
++        // less than a whole set has none of its own.
++        if (std::min(of[0].size(), of[1].size()) < static_cast<size_t>(kSetPages / 4) || std::max(of[0].size(), of[1].size()) < static_cast<size_t>(kSetPages)) return fail(r, "too few pages of one kind");
++        const int minor = of[0].size() < of[1].size() ? 0 : 1, few = static_cast<int>(std::min(of[minor].size(), static_cast<size_t>(kSetPages / 2)));
++        const int pure[2] = {of[0].size() < static_cast<size_t>(kSetPages) ? 1 : 0, of[1].size() < static_cast<size_t>(kSetPages) ? 0 : 1};
++        for (auto& v : of) {
++            for (size_t i = v.size() - 1; i > 0; --i) std::swap(v[i], v[random(static_cast<uint32_t>(i + 1))]);
++        }
++        size_t at[2] = {0, 0};
++        std::vector<uint32_t> list;
++        std::vector<int> sort_of;
++        std::vector<int> place(kRounds); // of the mixed set in its round: each of the three equally often
++        for (int s = 0; s < kRounds; ++s) place[static_cast<size_t>(s)] = s % 3;
++        for (int s = kRounds - 1; s > 0; --s) std::swap(place[static_cast<size_t>(s)], place[random(static_cast<uint32_t>(s + 1))]);
++        for (int s = 0; s < kRounds; ++s) {
++            int order[3] = {0, 1, 2};
++            if (random(2)) std::swap(order[0], order[1]);
++            std::rotate(order, order + 2 - place[static_cast<size_t>(s)], order + 3); // 2 is at `place` now
++            for (const int o : order) {
++                sort_of.push_back(o);
++                for (int k = 0; k < kSetPages; ++k) {
++                    const int kind = o < 2 ? pure[o] : (k + 1) * few / kSetPages > k * few / kSetPages ? minor : 1 - minor;
++                    list.push_back(of[kind][at[kind]++ % of[kind].size()]);
++                }
++            }
++        }
++        std::vector<float> us;
++        if (!read(list, kSetPages, us, r)) return fail(r, "a kernel failed");
++        std::vector<double> time[3], gain;
++        int slowest = 0;
++        for (int s = 0; s < kRounds; ++s) {
++            double t[3] = {0.0, 0.0, 0.0};
++            for (int k = 0; k < 3; ++k) t[sort_of[static_cast<size_t>(3 * s + k)]] = us[static_cast<size_t>(3 * s + k)];
++            for (int k = 0; k < 3; ++k) time[k].push_back(t[k]);
++            gain.push_back(t[2] / std::max(1e-9, std::max(t[0], t[1])));
++            slowest += gain.back() > 1.0;
++        }
++        const auto median = [](std::vector<double>& v) { std::nth_element(v.begin(), v.begin() + kRounds / 2, v.end()); return v[kRounds / 2]; };
++        for (int k = 0; k < 3; ++k) r.gbps[k] = static_cast<double>(kSetPages * kPageBytes) / std::max(1e-9, median(time[k])) * 1e-3;
++        if (slowest < kMinRounds || !(median(gain) >= kMinGain)) return fail(r, "sets of one kind are not faster");
++        return true;
++    }
++
++    Measure& measure_;
++    Elapsed& elapsed_;
++    size_t   n_;
++    double   limit_;
++    bool     known_;
++    bool     error_    = false;
++    uint64_t state_    = 0x9E3779B97F4A7C15ull;
++    size_t   next_ref_[2] = {0, 0};
++    double   middle_   = 0.0; // us of a median test of the last pass
++    std::vector<uint32_t> ref_[2];
++};
++
++} // namespace ds41::page_sort
+diff --git a/zig/kernels/cuda/deepseek_v41/page_sort/ds41_sort_memory.cuh b/zig/kernels/cuda/deepseek_v41/page_sort/ds41_sort_memory.cuh
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/page_sort/ds41_sort_memory.cuh
+@@ -0,0 +1,320 @@
++#pragma once
++
++// ============================================================================
++// include/ds41_sort_memory.cuh: memory of one kind from a plain cudaMalloc
++//
++// The 2 MiB pages of a GB10 are of two kinds, and memory of one kind is read about 9 % faster than a mix (see
++// ds41_page_sort.hpp). The driver hands out first what was given back last, roughly in that order. So take the free memory page
++// by page, find the kind of each, and for every large allocation give back just as many pages of one kind and call cudaMalloc
++// at once: malloc_on_pages(), for an engine that holds sorted pages itself. SortedMemory does all of it. sort_free_memory()
++// gives everything back kind after kind, for who allocates later: that comes in long stretches of one kind too, but other
++// users of memory in between fray them.
++//
++// Held pages cost 58 KiB of tables each (3 %), what comes from cudaMalloc does not. Nothing is written, no root rights, no
++// files. If the process ends in the middle, the driver takes everything back. Linux gives file cache away for it, as it does
++// for every large allocation.
++// ============================================================================
++
++#include "ds41_page_sort.cuh"
++
++#include <cuda.h>
++
++#include <algorithm>
++#include <memory>
++#include <random>
++
++namespace ds41::sort_memory {
++
++enum class Order { kOneThenTwo, kTwoThenOne, kTurns }; // kTurns: page by page in turn, only to compare with
++
++enum class State {
++    kSorted,    // done
++    kNotNeeded, // practically all memory is of one kind already
++    kNotDone,   // `why` says the reason. All memory is back with the driver
++    kBroken,    // the GPU or the driver does not answer as it should, and memory may still be in use: end the process
++};
++
++struct Result {
++    State       state = State::kNotDone;
++    const char* why = "";
++    bool        call_failed = false; // kNotDone because a call failed. Else the memory was too small or in use, or the kinds could not be told
++    size_t      pages = 0;
++    size_t      available = 0; // bytes that were free while the pages were taken
++    double      take_ms = 0.0, give_ms = 0.0;
++    page_sort::Report sort;
++};
++
++// MemAvailable, 0 if it cannot be read.
++inline size_t available_bytes() {
++    long kib = 0;
++    char line[128];
++    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
++        while (std::fgets(line, sizeof line, f)) if (std::sscanf(line, "MemAvailable: %ld", &kib) == 1) break;
++        std::fclose(f);
++    }
++    return static_cast<size_t>(kib) << 10;
++}
++
++inline constexpr size_t kSpareBytes = size_t{1} << 30; // not taken either: the sorting itself, what others need meanwhile
++inline constexpr size_t kTableBytes = 60000;             // what the driver needs for every page of its own, measured with 595 on DGX OS 7
++inline constexpr size_t kLookEvery  = 64;                // pages between two looks at the free memory
++inline constexpr double kTakeMs     = 8000.0;            // longest time to take the pages, 100 GiB need 2,000, more right after others were freed
++
++// Pages of 2 MiB, mapped one after the other in one address range. What could not be given back stays noted.
++class Pages {
++public:
++    Pages() = default;
++    Pages(const Pages&) = delete;
++    Pages& operator=(const Pages&) = delete;
++
++    // Up to `most` pages, fewer if less than `floor` bytes of memory would stay available. Returns why not, or an empty text.
++    const char* take(size_t most, size_t floor, double limit_ms) {
++        const auto no = [this]() { failed_ = true; return "the driver did not give the pages"; };
++        const auto start = std::chrono::steady_clock::now();
++        const auto late = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > limit_ms; };
++        CUdevice dev = 0;
++        CUmemAllocationProp prop{};
++        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++        size_t least = 0;
++        if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return no();
++        prop.location.id = dev;
++        if (cuMemGetAllocationGranularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || least != page_sort::kPageBytes) return no();
++        handles_.reserve(most);
++        if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, page_sort::kPageBytes, 0, 0) != CUDA_SUCCESS) return no();
++        reserved_ = most * page_sort::kPageBytes;
++        while (handles_.size() < most) {
++            if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
++                if (!open_to_gpu(dev)) return no();
++                if (available_bytes() < floor + std::min(kLookEvery, most - handles_.size()) * (page_sort::kPageBytes + kTableBytes)) break;
++                if (late()) return kLate;
++            }
++            CUmemGenericAllocationHandle h = 0;
++            const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
++            if (e == CUDA_ERROR_OUT_OF_MEMORY) { failed_ = true; break; } // nine tenths are enough
++            if (e != CUDA_SUCCESS) return no();
++            handles_.push_back(h);
++            if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no();
++            mapped_ += page_sort::kPageBytes;
++        }
++        if (!open_to_gpu(dev)) return no();
++        if (late()) return kLate;
++        return handles_.size() * 10 >= most * 9 ? "" : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
++    }
++
++    // No mapping any more, the pages are still held. false: something is still there, and stays until the process ends.
++    bool unmap() {
++        if (mapped_) { if (cuMemUnmap(base_, mapped_) != CUDA_SUCCESS) return false; mapped_ = open_ = 0; }
++        if (reserved_) { if (cuMemAddressFree(base_, reserved_) != CUDA_SUCCESS) return false; reserved_ = 0; }
++        return true;
++    }
++    // The handles belong to the caller from now on, page i is number i. After unmap().
++    std::vector<CUmemGenericAllocationHandle> hand_over() { return std::move(handles_); }
++
++    const void* base() const noexcept { return reinterpret_cast<const void*>(base_); }
++    size_t size() const noexcept { return handles_.size(); }
++    bool   call_failed() const noexcept { return failed_; } // take() was refused by the driver
++
++private:
++    static constexpr const char* kLate = "taking the pages took too long"; // the memory is in small pieces
++    // The GPU may use what was mapped since the last call.
++    bool open_to_gpu(CUdevice dev) {
++        if (open_ == mapped_) return true;
++        CUmemAccessDesc access{};
++        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++        access.location.id = dev;
++        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++        if (cuMemSetAccess(base_ + open_, mapped_ - open_, &access, 1) != CUDA_SUCCESS) return false;
++        open_ = mapped_;
++        return true;
++    }
++    CUdeviceptr base_ = 0;
++    size_t      mapped_ = 0, open_ = 0, reserved_ = 0;
++    bool        failed_ = false;
++    std::vector<CUmemGenericAllocationHandle> handles_;
++};
++
++inline size_t pages_for(size_t bytes) noexcept { return (bytes + page_sort::kPageBytes - 1) / page_sort::kPageBytes; }
++
++// A plain cudaMalloc that lands on pages of one kind: gives back the `n` pages, which are mapped nowhere, and asks for `bytes` at
++// once. n: pages_for(bytes). Nobody else may allocate at this moment. `given`: how many went back. If that is less than n, the
++// driver refused a handle: the start has to stop. The memory counts as free only between the two calls.
++inline cudaError_t malloc_on_pages(void** p, size_t bytes, const CUmemGenericAllocationHandle* pages, size_t n, size_t* given) {
++    for (*given = 0; *given < n; ++*given) if (cuMemRelease(pages[*given]) != CUDA_SUCCESS) return cudaErrorUnknown;
++    return cudaMalloc(p, bytes);
++}
++
++// GB/s of three random sets of 128 pages in [p, p + bytes): 254 to 259 if they are of one kind, 235 if both are mixed. 5 ms. For
++// the log: more than page_sort::kOneKind (248) counts as one kind. Not in the first seconds after pages went back, the driver
++// still cleans them and everything reads slower. 0: cannot tell, always so below 256 MiB or with an earlier CUDA error, which
++// stays. The GPU has to be idle. `broken`: the GPU does not answer and may still read there, the process has to end.
++inline double memory_speed(const void* p, size_t bytes, bool* broken) {
++    *broken = false;
++    if (cudaPeekAtLastError() != cudaSuccess) return 0.0;
++    const size_t first = pages_for(reinterpret_cast<size_t>(p)), end = (reinterpret_cast<size_t>(p) + bytes) / page_sort::kPageBytes;
++    constexpr size_t kSets = 3, kSet = 128;
++    if (end < first + kSet) return 0.0;
++    try {
++        auto reader = std::make_unique<page_sort::GpuReader>(reinterpret_cast<const void*>(first * page_sort::kPageBytes), end - first);
++        std::mt19937 rng(static_cast<uint32_t>(first));
++        std::vector<uint32_t> list(kSets * kSet);
++        for (size_t i = 0; i < list.size(); ++i) { // one page of every 128th part, so that none comes twice in a set
++            const size_t from = i % kSet * (end - first) / kSet, to = (i % kSet + 1) * (end - first) / kSet;
++            list[i] = static_cast<uint32_t>(from + rng() % (to - from));
++        }
++        for (size_t k = 0; k < kSets; ++k) std::shuffle(list.begin() + static_cast<std::ptrdiff_t>(k * kSet), list.begin() + static_cast<std::ptrdiff_t>((k + 1) * kSet), rng);
++        float us[kSets] = {};
++        const bool ok = (*reader)(list.data(), static_cast<int>(kSets), static_cast<int>(kSet), us);
++        reader->close();
++        const bool fine = ok && reader->error() == cudaSuccess;
++        *broken = reader->broken();
++        if (*broken) (void)reader.release();
++        return fine ? static_cast<double>(list.size() * page_sort::kPageBytes) / (us[0] + us[1] + us[2]) * 1e-3 : 0.0;
++    } catch (const std::bad_alloc&) { return 0.0; }
++}
++
++// The free memory of a Spark, sorted by kind and held page by page. For programs of their own; an engine that counts its free
++// memory for other things has to add what is held.
++class SortedMemory {
++public:
++    SortedMemory() = default;
++    SortedMemory(const SortedMemory&) = delete;
++    SortedMemory& operator=(const SortedMemory&) = delete;
++    ~SortedMemory() { (void)end(); }
++
++    // Takes all free memory but `leave_bytes` and sorts it, once. The GPU has to be idle, a CUDA context current, and nobody else
++    // may take memory meanwhile: if the free memory falls below `leave_bytes` anyway, everything goes back at once. About 2 s to
++    // take 100 GiB and 3 s to sort. `go_on` is asked once, when the memory is taken.
++    // kSorted: the pages are held until malloc() and end(). Any other state: nothing is held, malloc() is a plain cudaMalloc.
++    // kBroken: the process has to end.
++    Result take(size_t leave_bytes, double limit_ms, bool (*go_on)() noexcept = nullptr) {
++        if (used_) { Result r; r.why = "taken before"; return result_.state == State::kBroken ? result_ : r; }
++        used_ = true;
++        leave_ = leave_bytes;
++        const auto enough = [](const void* leave) { return available_bytes() >= *static_cast<const size_t*>(leave); };
++        try {
++            const size_t floor = leave_ > SIZE_MAX - kSpareBytes ? SIZE_MAX : leave_ + kSpareBytes, available = available_bytes();
++            const size_t most = available > floor ? (available - floor) / (page_sort::kPageBytes + kTableBytes) : 0;
++            if (most < static_cast<size_t>(page_sort::kMinPages)) return fail("too little free memory");
++            std::vector<uint8_t> kinds(most, page_sort::kUnknown);
++            for (auto& l : list_) l.reserve(most);
++            pages_ = std::make_unique<Pages>(); // from here on only the sorting takes host memory, and it catches that itself
++            const auto start = std::chrono::steady_clock::now();
++            const char* why = pages_->take(most, floor, kTakeMs);
++            if (!*why && go_on && !go_on()) why = "somebody else uses the GPU";
++            result_.take_ms = since(start);
++            result_.available = available_bytes();
++            result_.pages = pages_->size();
++            if (!*why && !page_sort::sort_pages(pages_->base(), pages_->size(), limit_ms, kinds.data(), &result_.sort, nullptr, {}, enough, &leave_)) why = result_.sort.why;
++            result_.call_failed = pages_->call_failed() || result_.sort.call_failed;
++            if (result_.sort.broken) return broken("the GPU does not answer");
++            const auto done = std::chrono::steady_clock::now();
++            if (!pages_->unmap()) return broken("the driver did not unmap the memory");
++            result_.give_ms = since(done);
++            const bool sorted = !*why && !result_.sort.one_kind;
++            const std::vector<CUmemGenericAllocationHandle> all = pages_->hand_over();
++            for (size_t i = 0; i < all.size(); ++i) list_[sorted ? kinds[i] : 0].push_back(all[i]);
++            result_.state = sorted ? State::kSorted : !*why ? State::kNotNeeded : State::kNotDone;
++            result_.why = why;
++            if (!sorted) (void)end();
++        } catch (const std::bad_alloc&) { return fail("no host memory"); } // only before anything is taken
++        return result_;
++    }
++
++    // How much malloc() leaves available from now on.
++    void leave(size_t bytes) noexcept { leave_ = bytes; }
++    size_t held_bytes() const noexcept { return (list_[0].size() + list_[1].size() + list_[2].size()) * page_sort::kPageBytes; }
++    const Result& result() const noexcept { return result_; }
++    // Allocations that did not get all their pages from here, or only at the second try.
++    int not_exchanged() const noexcept { return not_exchanged_; }
++
++    // A plain cudaMalloc that gets memory of one kind, as long as there is enough. It stays with a kind until that is used up,
++    // so in a row of allocations the kind changes once. `extra`: pages that go back on top. If the driver has no memory,
++    // everything goes back and it is asked once more: this never fails where a plain cudaMalloc would not. If the free memory is
++    // below `leave_bytes` afterwards, more pages go back. Not thread-safe.
++    cudaError_t malloc(void** p, size_t bytes, size_t extra = 0) {
++        if (result_.state == State::kBroken) return cudaErrorUnknown;
++        const bool   holding = held_bytes() > 0;
++        bool         all_from_here = result_.state != State::kSorted; // else there is nothing to count
++        const size_t need = pages_for(bytes) + extra;
++        if (list_[kind_].size() < need && list_[3 - kind_].size() > list_[kind_].size()) kind_ = 3 - kind_;
++        auto& l = list_[kind_];
++        const size_t n = std::min(need, l.size());
++        all_from_here = all_from_here || n == need;
++        size_t left = need - n;
++        for (const int k : {0, 3 - kind_}) if (!release(k, left)) return cudaErrorUnknown;
++        size_t given = 0;
++        cudaError_t e = malloc_on_pages(p, bytes, l.data() + (l.size() - n), n, &given);
++        if (given < n) { (void)broken("the driver did not take a page back"); return e; }
++        l.resize(l.size() - n);
++        if (e == cudaErrorMemoryAllocation && holding) {
++            all_from_here = false;
++            (void)cudaGetLastError();
++            if (end().state == State::kBroken) return e;
++            e = cudaMalloc(p, bytes);
++        }
++        not_exchanged_ += !all_from_here;
++        while (held_bytes() > 0 && available_bytes() < leave_) { size_t some = kLookEvery; for (const int k : {0, 3 - kind_, kind_}) if (!release(k, some)) return cudaErrorUnknown; }
++        return e;
++    }
++
++    // Gives back what is left, kind after kind (the unknown pages between them) or in turn: then in the same proportion
++    // everywhere, so that no stretch of one kind remains, and the unknown pages first.
++    Result end(Order order = Order::kOneThenTwo) {
++        if (!pages_ || result_.state == State::kBroken) return result_;
++        const auto start = std::chrono::steady_clock::now();
++        const int first = order == Order::kTwoThenOne ? 2 : 1;
++        bool ok = true;
++        if (order == Order::kTurns) {
++            size_t unknown = list_[0].size();
++            ok = release(0, unknown);
++            const size_t n1 = list_[1].size(), n = n1 + list_[2].size();
++            for (size_t i = 0; ok && i < n; ++i) { size_t one = 1; ok = release((i + 1) * n1 / n > i * n1 / n ? 1 : 2, one); }
++        }
++        for (const int k : {first, 0, 3 - first}) { size_t all = list_[k].size(); ok = ok && release(k, all); }
++        if (!ok) return result_;
++        result_.give_ms += since(start); // with the unmapping
++        pages_.reset();
++        static const char* const text[] = {"sorted", "left as it is, one kind", "not sorted"};
++        std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s (pages of the two kinds: %d and %d, unknown: %d), %zu MiB left meanwhile, rest given back in %.2f s%s%s\n", text[static_cast<int>(result_.state)],
++                     result_.pages * (page_sort::kPageBytes >> 20), result_.take_ms * 1e-3, result_.sort.pages[1], result_.sort.pages[2], result_.sort.pages[0], result_.available >> 20, result_.give_ms * 1e-3, *result_.why ? " | " : "", result_.why);
++        return result_;
++    }
++
++private:
++    static double since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
++    Result fail(const char* why) { result_.state = State::kNotDone; result_.why = why; std::fprintf(stderr, "[ds41_pages] free memory not sorted: %s\n", why); return result_; }
++    Result broken(const char* why) {
++        result_.state = State::kBroken; result_.why = why;
++        for (auto& l : list_) l.clear();
++        (void)pages_.release(); // the driver takes all of it back when the process ends
++        std::fprintf(stderr, "[ds41_pages] free memory NOT GIVEN BACK, this process has to end: %s\n", why);
++        return result_;
++    }
++    // Up to `count` pages of a kind back to the driver, count is what is missing then.
++    bool release(int kind, size_t& count) {
++        auto& l = list_[kind];
++        for (; count > 0 && !l.empty(); --count) {
++            const CUmemGenericAllocationHandle h = l.back();
++            l.pop_back();
++            if (cuMemRelease(h) != CUDA_SUCCESS) { (void)broken("the driver did not take a page back"); return false; }
++        }
++        return true;
++    }
++
++    std::unique_ptr<Pages> pages_;   // there from take() to end()
++    std::vector<CUmemGenericAllocationHandle> list_[3]; // held: unknown, kind 1, kind 2
++    size_t leave_ = 0;
++    int    kind_ = 1, not_exchanged_ = 0;
++    bool   used_ = false;
++    Result result_;
++};
++
++// Puts all free memory but `leave_bytes` in order for whoever allocates next: see SortedMemory::take.
++inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order, bool (*go_on)() noexcept = nullptr) {
++    SortedMemory memory;
++    const Result r = memory.take(leave_bytes, limit_ms, go_on);
++    return r.state == State::kSorted ? memory.end(order) : r;
++}
++
++} // namespace ds41::sort_memory
+diff --git a/zig/kernels/cuda/deepseek_v41/page_sort/tf_page_sort.cu b/zig/kernels/cuda/deepseek_v41/page_sort/tf_page_sort.cu
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/page_sort/tf_page_sort.cu
+@@ -0,0 +1,314 @@
++// tf_page_sort.cu: In-process GB10 2 MiB physical page-kind sorter for TensorFold VMM Pack arena.
++// Based on knapcio/ds41-fast (commit 2fc97f78de6a86bcb84a6a58030549b76f2f4702):
++//   include/ds41_page_sort.hpp, include/ds41_page_sort.cuh, include/ds41_sort_memory.cuh
++//
++// Holds classified 2 MiB VMM handles in two kind piles during weight load and exchanges exact `need`
++// handles of one kind right before cuMemCreate(len), preventing Linux buddy coalescing across kinds
++// while avoiding per-page driver table overhead in the final packed VMM mapping.
++
++#include "ds41_sort_memory.cuh"
++
++#include <cuda.h>
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <numeric>
++#include <random>
++#include <vector>
++#include <cstdlib>
++#include <unistd.h>
++
++namespace {
++
++// Decline unsupported GB10 hosts before taking any pages. Read the loaded driver, not the image toolkit.
++int driver_branch(const char* line) {
++    for (const char* p = line; *p; ++p) {
++        if ((p == line || p[-1] == ' ' || p[-1] == '\t') && *p >= '0' && *p <= '9') {
++            char* end = nullptr;
++            const long branch = std::strtol(p, &end, 10);
++            if (*end == '.' && branch >= 100 && branch <= 9999) return static_cast<int>(branch);
++        }
++    }
++    return 0;
++}
++
++int installed_branch() {
++    for (const char* name : {"/sys/module/nvidia/version", "/proc/driver/nvidia/version"}) {
++        if (auto* f = std::fopen(name, "r")) {
++            char line[512];
++            const int branch = std::fgets(line, sizeof line, f) ? driver_branch(line) : 0;
++            std::fclose(f);
++            if (branch) return branch;
++        }
++    }
++    return 0;
++}
++
++bool supported(long host_page_bytes, int branch) {
++    return host_page_bytes == 65536 && branch >= 595;
++}
++
++struct State {
++    std::mutex lock;
++    std::vector<CUmemGenericAllocationHandle> pile[3]; // 0=unknown, 1=kind1, 2=kind2
++    int active = 1;
++    size_t leave_bytes = 5120ull << 20;
++    size_t chunks_sorted = 0;
++    size_t chunks_mixed = 0;
++    size_t pages_given = 0;
++    bool open = false;
++    bool broken = false;
++
++    void release_all_locked() {
++        for (int k = 0; k < 3; ++k) {
++            for (auto h : pile[k]) {
++                if (cuMemRelease(h) != CUDA_SUCCESS) broken = true;
++            }
++            pile[k].clear();
++        }
++        open = false;
++    }
++
++    bool release_n_locked(int kind, size_t& count) {
++        auto& v = pile[kind];
++        while (count > 0 && !v.empty()) {
++            const CUmemGenericAllocationHandle h = v.back();
++            v.pop_back();
++            if (cuMemRelease(h) != CUDA_SUCCESS) {
++                broken = true;
++                return false;
++            }
++            --count;
++            ++pages_given;
++        }
++        return true;
++    }
++
++    size_t held_pages_locked() const {
++        return pile[0].size() + pile[1].size() + pile[2].size();
++    }
++};
++
++State& state() {
++    static State s;
++    return s;
++}
++
++} // namespace
++
++extern "C" {
++
++// Returns: 1 = sorted & active, 0 = not needed / fallback to plain cuMemCreate, -1 = broken/error.
++int tf_page_sort_open(size_t leave_mib, double limit_ms, uint32_t rank) try {
++    const long host_page_bytes = sysconf(_SC_PAGESIZE);
++    const int branch = installed_branch();
++    if (!supported(host_page_bytes, branch)) {
++        std::fprintf(stderr, "info(dsv41): page_sort: rank %u: skipped (driver R%d, host page %ld)\n",
++                     rank, branch, host_page_bytes);
++        return 0;
++    }
++    State& s = state();
++    std::lock_guard<std::mutex> guard(s.lock);
++    if (s.broken) return -1;
++    if (s.open) s.release_all_locked();
++    if (s.broken) return -1;
++
++    constexpr size_t kPage = ds41::page_sort::kPageBytes;
++    const size_t leave_bytes = leave_mib << 20;
++    const size_t floor_bytes = leave_bytes + ds41::sort_memory::kSpareBytes;
++    const size_t avail = ds41::sort_memory::available_bytes();
++    const size_t most = avail > floor_bytes
++        ? (avail - floor_bytes) / (kPage + ds41::sort_memory::kTableBytes)
++        : 0;
++    if (most < static_cast<size_t>(ds41::page_sort::kMinPages)) {
++        std::fprintf(stderr, "info(dsv41): page_sort: rank %u: skipped (too little free memory: %zu MiB)\n",
++                     rank, avail >> 20);
++        return 0;
++    }
++
++    const auto t_start = std::chrono::steady_clock::now();
++    ds41::sort_memory::Pages pages;
++    const char* take_err = pages.take(most, floor_bytes, ds41::sort_memory::kTakeMs);
++    const double take_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
++    if (take_err && *take_err) {
++        if (!pages.unmap()) { s.broken = true; return -1; }
++        for (auto h : pages.hand_over()) if (cuMemRelease(h) != CUDA_SUCCESS) s.broken = true;
++        if (s.broken) return -1;
++        std::fprintf(stderr, "info(dsv41): page_sort: rank %u: skipped (%s)\n", rank, take_err);
++        return 0;
++    }
++
++    std::vector<uint8_t> kinds(pages.size(), ds41::page_sort::kUnknown);
++    ds41::page_sort::Report rep;
++    const auto t_sort = std::chrono::steady_clock::now();
++    auto elapsed = [&]() {
++        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sort).count();
++    };
++    auto reader = std::make_unique<ds41::page_sort::GpuReader>(pages.base(), pages.size());
++    ds41::page_sort::PageSorter<ds41::page_sort::GpuReader, decltype(elapsed)> sorter(
++        *reader, elapsed, pages.size(), limit_ms > 0.0 ? limit_ms : 12000.0);
++    const bool ok = sorter.run(kinds.data(), rep);
++    reader->close();
++    if (reader->broken() || rep.broken) {
++        (void)reader.release();
++        s.broken = true;
++        return -1;
++    }
++
++    char line[320];
++    ds41::page_sort::print_line(line, sizeof line, rep, ok);
++    if (!pages.unmap()) {
++        s.broken = true;
++        return -1;
++    }
++
++    std::vector<CUmemGenericAllocationHandle> all = pages.hand_over();
++    if (!ok || rep.one_kind || reader->error() != cudaSuccess) {
++        for (auto h : all) if (cuMemRelease(h) != CUDA_SUCCESS) s.broken = true;
++        if (s.broken) return -1;
++        std::fprintf(stderr, "info(dsv41): page_sort: rank %u: %s (take %.2f s)\n", rank, line, take_ms * 1e-3);
++        return 0;
++    }
++
++    for (size_t i = 0; i < all.size(); ++i) s.pile[kinds[i]].push_back(all[i]);
++    s.active = s.pile[1].size() >= s.pile[2].size() ? 1 : 2;
++    s.leave_bytes = leave_bytes;
++    s.chunks_sorted = 0;
++    s.chunks_mixed = 0;
++    s.pages_given = 0;
++    s.open = true;
++    std::fprintf(stderr, "info(dsv41): page_sort: rank %u: %s (take %.2f s, holding %zu + %zu pages)\n",
++                 rank, line, take_ms * 1e-3, s.pile[1].size(), s.pile[2].size());
++    return 1;
++} catch (...) {
++    // No exception may cross the driver hook. Potentially outstanding mappings require process teardown.
++    return -1;
++}
++
++// Drop-in replacement for cuMemCreate(h, len, prop, 0) while weights are loading.
++int tf_page_sort_create(uint64_t* handle_out, size_t len, const void* prop_ptr) try {
++    const auto* prop = static_cast<const CUmemAllocationProp*>(prop_ptr);
++    static_assert(sizeof(CUmemGenericAllocationHandle) == sizeof(*handle_out));
++    auto create = [&]() {
++        CUmemGenericAllocationHandle h = 0;
++        const auto rc = cuMemCreate(&h, len, prop, 0);
++        if (rc == CUDA_SUCCESS) *handle_out = static_cast<uint64_t>(h);
++        return rc;
++    };
++    State& s = state();
++    std::lock_guard<std::mutex> guard(s.lock);
++    if (s.broken) return static_cast<int>(CUDA_ERROR_UNKNOWN);
++    if (!s.open || s.held_pages_locked() == 0) {
++        return static_cast<int>(create());
++    }
++
++    constexpr size_t kPage = ds41::page_sort::kPageBytes;
++    const size_t need = (len + kPage - 1) / kPage;
++
++    // Switch kind once when active pile cannot satisfy this chunk and the other pile is larger.
++    if (s.pile[s.active].size() < need && s.pile[3 - s.active].size() > s.pile[s.active].size()) {
++        s.active = 3 - s.active;
++    }
++
++    size_t rem = need;
++    const bool pure = s.pile[s.active].size() >= need;
++    if (!s.release_n_locked(s.active, rem)) return static_cast<int>(CUDA_ERROR_UNKNOWN);
++    if (rem > 0 && !s.release_n_locked(0, rem)) return static_cast<int>(CUDA_ERROR_UNKNOWN);
++    if (rem > 0 && !s.release_n_locked(3 - s.active, rem)) return static_cast<int>(CUDA_ERROR_UNKNOWN);
++
++    CUresult rc = create();
++    if (rc != CUDA_SUCCESS) {
++        // Do not starve the pack's plain-allocation fallback. Retry OOM once with all pages returned.
++        const bool held = s.held_pages_locked() != 0;
++        s.release_all_locked();
++        if (s.broken) return static_cast<int>(CUDA_ERROR_UNKNOWN);
++        if (held && rc == CUDA_ERROR_OUT_OF_MEMORY) rc = create();
++        if (rc == CUDA_SUCCESS) ++s.chunks_mixed;
++        return static_cast<int>(rc);
++    }
++
++    if (pure) ++s.chunks_sorted;
++    else ++s.chunks_mixed;
++
++    // Keep host MemAvailable above leave_bytes for safetensors I/O buffers.
++    while (!s.broken && s.held_pages_locked() > 0 && ds41::sort_memory::available_bytes() < s.leave_bytes) {
++        size_t drop = ds41::sort_memory::kLookEvery;
++        for (int k : {0, 3 - s.active, s.active}) {
++            if (drop == 0) break;
++            if (!s.release_n_locked(k, drop)) break;
++        }
++    }
++    return static_cast<int>(rc);
++} catch (...) {
++    return static_cast<int>(CUDA_ERROR_UNKNOWN);
++}
++
++// Release all remaining held pages (call after weights finish loading, before KV budget check).
++// Optionally verifies streaming read bandwidth across `verify_base`..`verify_base+verify_len` if non-zero.
++int tf_page_sort_close(uint32_t rank, uint64_t verify_base, size_t verify_len) try {
++    State& s = state();
++    size_t leftover = 0, sorted = 0, mixed = 0, given = 0;
++    {
++        std::lock_guard<std::mutex> guard(s.lock);
++        leftover = s.held_pages_locked();
++        sorted = s.chunks_sorted;
++        mixed = s.chunks_mixed;
++        given = s.pages_given;
++        s.release_all_locked();
++        if (s.broken) return -1;
++    }
++    std::fprintf(stderr, "info(dsv41): page_sort: rank %u: closed (chunks pure=%zu mixed=%zu, pages given=%zu, leftover released=%zu)\n",
++                 rank, sorted, mixed, given, leftover);
++
++    if (verify_base != 0 && verify_len >= (256ull << 20)) {
++        constexpr size_t kPage = ds41::page_sort::kPageBytes;
++        constexpr size_t kSlices = 40u, kSets = 5u, kPagesPerSet = 128u;
++        const size_t first = (static_cast<size_t>(verify_base) + kPage - 1) / kPage;
++        const size_t end = (static_cast<size_t>(verify_base) + verify_len) / kPage;
++        const size_t mapped = end > first ? end - first : 0;
++        const size_t per_slice = mapped / kSlices;
++        if (per_slice >= kPagesPerSet) {
++            std::mt19937 rng(1u);
++            std::vector<uint32_t> sets;
++            sets.reserve(kSlices * kSets * kPagesPerSet);
++            std::vector<uint32_t> tmp(per_slice);
++            for (size_t sl = 0; sl < kSlices; ++sl) {
++                std::iota(tmp.begin(), tmp.end(), static_cast<uint32_t>(sl * per_slice));
++                for (size_t r = 0; r < kSets; ++r) {
++                    std::shuffle(tmp.begin(), tmp.end(), rng);
++                    sets.insert(sets.end(), tmp.begin(), tmp.begin() + kPagesPerSet);
++                }
++            }
++            std::vector<float> us(kSlices * kSets, 0.0f);
++            auto reader = std::make_unique<ds41::page_sort::GpuReader>(reinterpret_cast<const void*>(first * kPage), mapped);
++            const bool ok = (*reader)(sets.data(), static_cast<int>(us.size()), static_cast<int>(kPagesPerSet), us.data());
++            reader->close();
++            if (ok && !reader->broken() && reader->error() == cudaSuccess) {
++                std::vector<double> gbs;
++                gbs.reserve(kSlices);
++                for (size_t sl = 0; sl < kSlices; ++sl) {
++                    std::vector<float> sub(us.begin() + sl * kSets, us.begin() + (sl + 1) * kSets);
++                    std::sort(sub.begin(), sub.end());
++                    gbs.push_back((static_cast<double>(kPagesPerSet) * static_cast<double>(kPage)) / (static_cast<double>(sub[kSets / 2]) * 1e3));
++                }
++                std::sort(gbs.begin(), gbs.end());
++                const double mean = std::accumulate(gbs.begin(), gbs.end(), 0.0) / gbs.size();
++                std::fprintf(stderr, "info(dsv41): page_sort: rank %u: packed %.2f GiB read speed (%zu slices): min=%.1f p10=%.1f med=%.1f mean=%.1f p90=%.1f max=%.1f GB/s\n",
++                             rank, (mapped * 2.0) / 1024.0, kSlices, gbs.front(), gbs[kSlices / 10], gbs[kSlices / 2], mean, gbs[(kSlices * 9) / 10], gbs.back());
++            } else if (reader->broken()) {
++                (void)reader.release();
++                return -1;
++            }
++        }
++    }
++    return 0;
++} catch (...) {
++    return -1;
++}
++
++} // extern "C"
+diff --git a/zig/src/cuda/arena.zig b/zig/src/cuda/arena.zig
+--- a/zig/src/cuda/arena.zig
++++ b/zig/src/cuda/arena.zig
+@@ -203,6 +203,8 @@
+     va_len: usize = 0,
+     next: u64 = 0,
+     api: Api,
++    /// Optional page-sorted cuMemCreate hook (TF_DSV41_PAGE_SORT=1); null uses api.create directly.
++    create_fn: ?*const fn (*u64, usize, *const Prop) callconv(.c) abi.Result = null,
+     /// the first chunk that failed: the driver call and its CUresult (null: none failed)
+     failed: ?struct { call: []const u8, code: c_int } = null,
+
+@@ -270,7 +272,7 @@
+         const v: *Vmm = @ptrCast(@alignCast(ctx));
+         if (v.va + v.va_len - v.next < len) return v.fail("the reserved range", 0);
+         var h: u64 = 0;
+-        const rc = v.api.create(&h, len, &v.prop, 0);
++        const rc = if (v.create_fn) |f| f(&h, len, &v.prop) else v.api.create(&h, len, &v.prop, 0);
+         if (rc != abi.success) return v.fail("cuMemCreate", rc);
+         defer _ = v.api.release(h); // the mapping holds the memory until it is unmapped
+         const at = v.next;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -213,6 +213,7 @@
+         m.dev_arena = try @import("dev_arena.zig").install(gpa, &m.ctx, m.tcfg.rank);
+         // a failure from here to serving: every rank down with its reason, the session closed before `m` is freed
+         m.boot(gpa, io, pack_dir, assets, o) catch |err| {
++            if (m.dev_arena) |x| x.abortPageSort(m.tcfg.rank);
+             m.bootAborted(err);
+             return err;
+         };
+@@ -343,6 +344,7 @@
+         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
+         if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) try @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank);
+         if (try @import("serve_knobs.zig").ixWpKernel(&@import("serve_knobs.zig").env)) try @import("ix_wp_load.zig").install(&m.driver, &m.kernels, &m.weights, gpa, m.tcfg.rank);
++        if (m.dev_arena) |x| try x.endPageSort(m.tcfg.rank);
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+diff --git a/zig/src/families/deepseek_v41/dev_arena.zig b/zig/src/families/deepseek_v41/dev_arena.zig
+--- a/zig/src/families/deepseek_v41/dev_arena.zig
++++ b/zig/src/families/deepseek_v41/dev_arena.zig
+@@ -36,6 +36,18 @@
+     return error.BadKnob;
+ }
+
++pub fn pageSort(get: *const fn ([]const u8) ?[]const u8) !bool {
++    const raw = std.mem.trim(u8, get("TF_DSV41_PAGE_SORT") orelse return false, " \t");
++    if (raw.len == 0 or std.mem.eql(u8, raw, "0")) return false;
++    if (std.mem.eql(u8, raw, "1")) return true;
++    if (!quiet) log.warn("TF_DSV41_PAGE_SORT={s}: expected 0 or 1", .{raw});
++    return error.BadKnob;
++}
++
++const PageSortOpenFn = *const fn (usize, f64, u32) callconv(.c) c_int;
++const PageSortCreateFn = *const fn (*u64, usize, *const cuda.arena.Vmm.Prop) callconv(.c) c_int;
++const PageSortCloseFn = *const fn (u32, u64, usize) callconv(.c) c_int;
++
+ /// The arena and its backend, for the process's lifetime (never freed: buffers it holds may outlive any owner).
+ pub const Installed = struct {
+     vmm: cuda.arena.Vmm = undefined,
+@@ -45,12 +57,46 @@
+     /// TF_DSV41_ARENA=pack: open from install to the end of boot (`endBoot`)
+     pack: ?cuda.pack.Pack = null,
+     vmm_open: bool = false,
++    page_sort_lib: ?std.DynLib = null,
++    page_sort_close: ?PageSortCloseFn = null,
++    page_sort_open: bool = false,
+
+     pub fn detachHook(x: *Installed) void {
+         if (x.pack) |*p| p.uninstall() else x.arena.uninstall();
+     }
++    /// Release any held 2 MiB sorted pages (call after weights finish loading, before KV budget check).
++    pub fn endPageSort(x: *Installed, rank: u32) !void {
++        try x.finishPageSort(rank, true);
++    }
++    // An aborted boot can have partially uploaded buffers. Release the held pages without probing the pack.
++    pub fn abortPageSort(x: *Installed, rank: u32) void {
++        x.finishPageSort(rank, false) catch if (!quiet) {
++            log.err("rank {d}: page sort cleanup failed during teardown", .{rank});
++        };
++    }
++    fn finishPageSort(x: *Installed, rank: u32, measure: bool) !void {
++        if (!x.page_sort_open) return;
++        x.page_sort_open = false;
++        if (x.vmm_open) x.vmm.create_fn = null;
++        if (x.page_sort_close) |close_fn| {
++            var base: u64 = 0;
++            var len: usize = 0;
++            if (x.pack) |*p| {
++                if (measure and p.segments.items.len > 0) {
++                    base = p.segments.items[0][0];
++                    len = @intCast(p.segments.items[0][1]);
++                }
++            }
++            if (close_fn(rank, base, len) != 0) return error.PageSortDriverFailure;
++        }
++    }
+     // Called after every allocation from this owner is freed and the context is drained.
+     pub fn deinit(x: *Installed, gpa: std.mem.Allocator) void {
++        x.abortPageSort(0);
++        if (x.page_sort_lib) |*lib| {
++            lib.close();
++            x.page_sort_lib = null;
++        }
+         if (x.pack) |*p| {
+             for (p.segments.items) |s| {
+                 const be = if (x.vmm_open and s[0] >= x.vmm.va and s[0] < x.vmm.va + x.vmm.va_len) x.vmm.backend() else x.plain.backend();
+@@ -63,6 +109,7 @@
+     }
+     /// Boot's buffers are in: later ones (workspaces, images, sessions) are allocated and freed as before.
+     pub fn endBoot(x: *Installed, rank: u32) void {
++        x.abortPageSort(rank);
+         const p = &(x.pack orelse return);
+         p.end();
+         const gib = @as(f64, @floatFromInt(p.stats.bytes)) / (1 << 30);
+@@ -81,6 +128,8 @@
+ /// Reads the knob and installs the arena under DeviceBuffer.alloc; null when off.
+ pub fn install(gpa: std.mem.Allocator, ctx: *const cuda.Context, rank: u32) !?*Installed {
+     const m = try mode(&env);
++    const sorting = try pageSort(&env);
++    if (sorting and m != .pack) return error.InvalidEnvironment;
+     if (m == .off) return null;
+     const d = ctx.d;
+     const x = try gpa.create(Installed);
+@@ -94,6 +143,35 @@
+         if (cuda.arena.Vmm.open(d, ctx.device, 2 * total)) |v| {
+             x.vmm = v;
+             x.vmm_open = true;
++            if (sorting) {
++                if (std.DynLib.open("/opt/tensorfold/lib/libtfpagesort.so")) |lib_| {
++                    var lib = lib_;
++                    const open_fn = lib.lookup(PageSortOpenFn, "tf_page_sort_open");
++                    const create_fn = lib.lookup(PageSortCreateFn, "tf_page_sort_create");
++                    const close_fn = lib.lookup(PageSortCloseFn, "tf_page_sort_close");
++                    if (open_fn != null and create_fn != null and close_fn != null) {
++                        const rc = open_fn.?(5120, 12000.0, rank);
++                        if (rc == 1) {
++                            x.vmm.create_fn = create_fn.?;
++                            x.page_sort_close = close_fn.?;
++                            x.page_sort_lib = lib;
++                            x.page_sort_open = true;
++                        } else {
++                            // Zero means a clean skip. A failed unmap, release or GPU wait is unsafe to ignore.
++                            if (rc != 0) {
++                                x.vmm.close();
++                                return error.PageSortDriverFailure;
++                            }
++                            lib.close();
++                        }
++                    } else {
++                        lib.close();
++                        log.warn("device arena: rank {d}: libtfpagesort.so missing symbols; continuing unsorted", .{rank});
++                    }
++                } else |e| {
++                    log.warn("device arena: rank {d}: TF_DSV41_PAGE_SORT=1 could not open libtfpagesort.so ({t}); continuing unsorted", .{ rank, e });
++                }
++            }
+             x.pack = cuda.pack.Pack.init(gpa, x.vmm.backend());
+             x.pack.?.fallback = x.plain.backend();
+         } else |e| {
+@@ -164,3 +242,25 @@
+     F.v = "yes";
+     try t.expectError(error.BadKnob, mode(&F.get));
+ }
++
++test "TF_DSV41_PAGE_SORT reader" {
++    const t = std.testing;
++    const F = struct {
++        var v: ?[]const u8 = null;
++        fn get(_: []const u8) ?[]const u8 {
++            return v;
++        }
++    };
++    for ([_]?[]const u8{ null, "0", "", " \t " }) |v| {
++        F.v = v;
++        try t.expectEqual(false, try pageSort(&F.get));
++    }
++    for ([_][]const u8{ "1", " 1\t" }) |v| {
++        F.v = v;
++        try t.expectEqual(true, try pageSort(&F.get));
++    }
++    for ([_][]const u8{ "2", "yes", "on" }) |v| {
++        F.v = v;
++        try t.expectError(error.BadKnob, pageSort(&F.get));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 173, 96, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 174, 96, 39, 67 }, counts);
++    for ([_][]const u8{ "0", "1", " 1\t" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, true);
++    for ([_][]const u8{ "2", "yes", "on" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, true);
+     for ([_][]const u8{ "-1", "3", "1.0", "yes" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_GRAMMAR_COPY", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -51,6 +51,8 @@
+     wire = withSetting(wire, 41, parallel_choice);
+     const wide_stores = try env.read(bool, "TF_DSV41_PF_MHC_STORES", false);
+     wire = withSetting(wire, 42, @intFromBool(wide_stores));
++    const sort_pages = try env.read(bool, "TF_DSV41_PAGE_SORT", false);
++    wire = withSetting(wire, 43, @intFromBool(sort_pages));
+     try agree(plan, fitted.protocol(wire));
+     const knobs = @import("serve_knobs.zig");
+     if (match_f) {
+@@ -131,6 +133,10 @@
+         "TF_DSV41_MHC_PF_FUSED", "TF_DSV41_MHC_PF_SPLIT", "TF_DSV41_MHC_PF_FP8_COMM", "TF_DSV41_PF_EXPERT_PAIR",
+         "TF_DSV41_MHC_PFDEC",    "TF_DSV41_MHC_DEFER",
+     }));
++    if (sort_pages) {
++        try agree(plan, settingsWire(&trialRaw, 301, &.{"TF_DSV41_ARENA"}));
++        if (try @import("dev_arena.zig").mode(&trialRaw) != .pack) return error.InvalidEnvironment;
++    }
+     if (gap_flags != 0) try agree(plan, gapWire(&@import("serve_knobs.zig").env));
+     if (front != .off) try agree(plan, fs.settingsWire(&@import("serve_knobs.zig").env));
+ }
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -87,6 +87,7 @@
+     .{ .name = "TF_DSV41_QKV_COLS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_BULK_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },
++    .{ .name = "TF_DSV41_PAGE_SORT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (sort 2 MiB VMM physical pages by kind during TF_DSV41_ARENA=pack weight load; default 0)" },
+     .{ .name = "TF_DSV41_IX_WP_KERNEL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the search's head weights by our own kernel for 2-12 rows where cuBLASLt sums in one chain, cuBLASLt elsewhere; default 0)" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_NEEDS_POOL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

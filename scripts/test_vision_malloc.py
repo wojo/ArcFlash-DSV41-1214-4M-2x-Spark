@@ -166,6 +166,45 @@ class VisionMalloc(unittest.TestCase):
         for pair in TUNING:
             self.assertNotIn(pair, p.stdout + p.stderr)
 
+    def test_plus_trial_both_ranks(self):
+        keys = "VERIFY40 IDX_BLK8 IDX_DIRECT COPY_CHAIN COPY_DOT PREFILL_LONG_512 PREFILL_PACE2".split()
+        for raw in ("", "TF_DSV41_"):
+            for value in ("0", "1"):
+                settings = {raw+k: value for k in keys}
+                if value == "1":
+                    settings[raw+"IDX_BLK8"] = "2"
+                p, calls = self.launch(PROFILE="rb-quality", VISION="0", PARALLEL="8", **settings)
+                self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+                self.assertEqual(len(calls), 2)
+                for cmd in calls:
+                    envs = [cmd[i+1] for i, arg in enumerate(cmd) if arg == "-e"]
+                    for k in keys:
+                        prefix = "TF_DSV41_" + k + "="
+                        self.assertEqual([e for e in envs if e.startswith(prefix)],
+                                         [] if value == "0" else [prefix + settings[raw+k]])
+        p, calls = self.launch(VISION="0", IDX_BLK8="3")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_page_sort_opt_in_and_validation(self):
+        p, calls = self.launch(VISION="0")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            self.assertFalse(any(e.startswith("TF_DSV41_PAGE_SORT=") for e in envs))
+
+        p, calls = self.launch(VISION="0", PAGE_SORT="1")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        self.assertEqual(len(calls), 2)
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            self.assertIn("TF_DSV41_PAGE_SORT=1", envs)
+
+        p, calls = self.launch(VISION="0", PAGE_SORT="2")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("PAGE_SORT must be 0 or 1", p.stderr)
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

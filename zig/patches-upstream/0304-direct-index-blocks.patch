@@ -1,0 +1,128 @@
+Subject: [PATCH] ArcFlash 0304 Select directly from existing budgeted score tiles for TensorFold 1ce28b9630b8
+Keep bounded row-mode scoring, use native topK on each tile and preserve the gather and final recount. Default off.
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -131,6 +131,7 @@
+     stream_layout: u8 = 0,
+     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
+     index_bound: bool = false,
++    idx_direct: bool = false, // Select from the existing bounded row blocks without materializing sort keys.
+     /// TF_DSV41_INDEX_TP_SHARD: shard streamed prefill index selection across TP ranks, then all-gather (world > 1)
+     index_tp_shard: bool = false,
+     /// TF_DSV41_RG_TC: prefill router logits and ix_wp of rg_tc_min_rows+ rows on bf16 mma.sync (fp32 sums)
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -224,6 +224,16 @@
+     });
+ }
+
++/// The native bounded path consumes the same _scores_b output. Only remove _keys/_block_keys and
++/// their glue calls. The standard asset set is a superset, so AOT enumeration stays at the off path.
++fn directTile(e: *const Emitter, L: u32, nk: i64, rows: i64) bool {
++    const o = e.o;
++    return o.idx_direct and o.index_bound and o.rows and !o.trace and !o.front_stage and o.format == .exl3 and
++        o.world == 2 and o.rank < 2 and e.row0 == 0 and e.cnt0 == 0 and e.n <= 64 and rows > 0 and rows <= 64 and
++        e.cfg.mode(L) != .reindex and e.cfg.index_topk == 512 and e.cfg.candidate_block_size == 8 and
++        e.cfg.candidate_blocks == 2048 and nk > 16384 and nk <= 1048576 and topkPlan(nk, null)[1] <= topk_stream_ept;
++}
++
+ /// Row-blocked selection past the index budget: per block `_scores`, `_keys`, top positions; then counts.
+ pub fn blocked(e: *Emitter, L: u32, qi: Arg, iw: Arg, src: u32, ratio: i64, nvis: i64) !void {
+     const n = e.n;
+@@ -248,6 +258,17 @@
+         const nk = if (st >= n or e.o.rows) nvis else @max(@divFloor(e.start + a + rows, ratio), 1);
+         const sc = try e.buf("L.scores", .{}, .f32, &.{ rows, nk });
+         try e.scoreRows(qi, iw, src, ratio, a, rows, p, nk, sc, null);
++        if (directTile(e, L, nk, rows)) {
++            // Keep the exact score tile, position slice, local ownership, collective and final recount.
++            // The original counts span can have a nonzero offset. No tile issues a count write.
++            const local: [2]Arg = .{
++                try e.view(sel[0].t.role, .i32, &.{ rows, k }, &.{ k, 1 }, a * k * 4),
++                try e.empty(.i32),
++            };
++            const groups = if (cand_src) try e.view(cand.t.role, .i32, &.{ rows, cb }, &.{ cb, 1 }, a * cb * 4) else cand;
++            try topkRange(e, L, sc, groups, nk, ratio, true, rows, local, p);
++            continue;
++        }
+         const keys = try e.buf("L.ix.keys", .{}, .i64, &.{ rows, nk });
+         try e.triton("_keys", .{ rows, std.math.divCeil(i64, nk, 1024) catch unreachable, 1 }, &.{
+             .{ .name = "S", .arg = sc },                   .{ .name = "s_stride", .arg = .{ .i = nk } },
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,11 +50,13 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 175, 97, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 176, 97, 39, 67 }, counts);
+     try check("TF_DSV41_IDX_BLK8", "2", true);
+     try check("TF_DSV41_IDX_BLK8", "3", false);
+     try check("TF_DSV41_VERIFY40", "1", true);
+     try check("TF_DSV41_VERIFY40", "2", false);
++    try check("TF_DSV41_IDX_DIRECT", "1", true);
++    try check("TF_DSV41_IDX_DIRECT", "2", false);
+     for ([_][]const u8{ "0", "1", " 1\t" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, true);
+     for ([_][]const u8{ "2", "yes", "on" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, true);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -86,6 +86,12 @@
+     f.opts.pf_tbo = try pfTbo(&env);
+     f.opts.stream_rb = try streamRb(&env);
+     f.opts.index_bound = try indexBound(&env);
++    f.opts.idx_direct = try @import("sys").environment.read(bool, "TF_DSV41_IDX_DIRECT", false);
++    if (f.opts.idx_direct) {
++        if (f.opts.world != 2 or f.opts.front_stage or f.opts.trace or !f.opts.index_bound or f.opts.format != .exl3)
++            return error.UnsupportedIndexDirect;
++        try f.cfg.validateRelease();
++    }
+     f.opts.index_tp_shard = try pk.indexTpShardFor(&env, f.opts.world);
+     // TF_DSV41_IDX_SPLIT: the ranks agreed on it at the TP bootstrap (cuda_model.zig: tp.Config.family)
+     f.opts.idx_split = try idx_split.mode(&env);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -57,7 +57,27 @@
+     wire = withSetting(wire, 44, @intFromBool(verify40));
+     const idx_blk8 = try env.read(u32, "TF_DSV41_IDX_BLK8", 0);
+     wire = withSetting(wire, 45, @intCast(idx_blk8)); // bits 45 and 46
++    const idx_direct = try env.read(bool, "TF_DSV41_IDX_DIRECT", false);
++    wire = withSetting(wire, 47, @intFromBool(idx_direct));
+     try agree(plan, fitted.protocol(wire));
++    if (idx_direct) try agree(plan, settingsWire(&trialRaw, 304, &.{
++        "TF_DSV41_INDEX_BOUND",
++        "TF_DSV41_INDEX_BUDGET_MIB",
++        "TF_DSV41_IDX_ROWS",
++        "TF_DSV41_IDX_IOTA",
++        "TF_DSV41_INDEX_TP_SHARD",
++        "TF_DSV41_IDX_SPLIT",
++        "TF_DSV41_IDX_BLK8",
++        "TF_DSV41_CONTEXT",
++        "TF_DSV41_SLOTS",
++        "TF_DSV41_ROWS_CAP",
++        "TF_DSV41_GRAPH_BUCKET",
++        "TF_DSV41_GRAPH_BUCKET_GROW",
++        "TF_DSV41_GRAPH_ROWS_MAX",
++        "TF_DSV41_SEARCH_FIRST",
++        "TF_DSV41_BRANCHES",
++        "TF_DSV41_LAYER_HASH",
++    }));
+     if (idx_blk8 != 0) try agree(plan, settingsWire(&trialRaw, 303, &.{
+         "TF_DSV41_INDEX_BOUND",
+         "TF_DSV41_INDEX_BUDGET_MIB",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -88,6 +88,7 @@
+     .{ .name = "TF_DSV41_KV_BULK_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },
+     .{ .name = "TF_DSV41_VERIFY40", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (compact target windows with 33 to 40 live rows, TP2 LIN3, default 0)" },
++    .{ .name = "TF_DSV41_IDX_DIRECT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (native selection on bounded decode tiles over the index budget, default 0)" },
+     .{ .name = "TF_DSV41_PAGE_SORT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (sort 2 MiB VMM physical pages by kind during TF_DSV41_ARENA=pack weight load; default 0)" },
+     .{ .name = "TF_DSV41_IX_WP_KERNEL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the search's head weights by our own kernel for 2-12 rows where cuBLASLt sums in one chain, cuBLASLt elsewhere; default 0)" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

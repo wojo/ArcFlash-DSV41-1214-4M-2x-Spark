@@ -1,8 +1,8 @@
-# Patch Inventory (`zig/patches-upstream/0001..0284`)
+# Patch inventory for `zig/patches-upstream`
 
-All **284 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. Patches `0001..0283` preserve the `v1.6.0` series verbatim; patch `0284` adds native `PARALLEL=1..16` `CED_DEVICE` warm replay support (`v1.6.1`).
+ArcFlash `v1.7-dev` carries **306 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0284` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.6.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/36bad31b8f8447598755eded3dbd400ae613ef6d) byte for byte. Apply `0001..0292` and `0294..0307` in filename order. The intentional gap keeps shipped test identifiers stable.
 
-The default `v1.6.1` `image_hash()` is `d02d492c92ef`.
+Build input hashes are `6445bea52ff4` for the default recipe and `3ce569823475` with `CUDA_135=1`. The release reference is `d02d492c92ef`. The launcher enables the checkpoint-dependent quality preset described below. All trial switches remain opt-in.
 
 ---
 
@@ -184,7 +184,70 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0283-ced-plain-chat.patch` | ArcFlash | `v1.6.0` | `CED_CHAT=2` (all 6 presets): safe `/v1/chat/completions` admission (`0`=off, `1`=salted, `2`=salted + isolated public chat, `0` cross-salt leakage; `6.1x-6.2x` faster isolated 16K/64K warm chat, `61-73 ms` SMB Warm 256K). |
 | `0284-ced-all-slots.patch` | ArcFlash | `v1.6.1` | Native `PARALLEL=1..16` `CED_DEVICE` support (slot IDs `0..15`, ring base & slot-set verification, wrong-slot veto before decoder DMA, rank slot-count agreement). |
 
+### ArcFlash 1.7 development ports
+
+| Patch | Source | Trial or default | Behavior |
+|---|---|---|---|
+| `0285-engram-off-plan.patch` | @volfco [Mia #368](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/368) | `ENGRAM_OFF_PLAN=1` | Exclude reserved CPUs from the threaded Engram reader pool within the saved Linux mask. The gate already uses its own guard. This pin has no separate NVMe keepalive worker. |
+| `0286-gap.patch` | @volfco [Mia #365](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/365) | `GAP=1` | Overlap draft collection, safe keeps, pending-row warmup and eligible graph heads. Keep copy scoring and draft-depth returns. Compare scheduler settings before starting TP2. |
+| `0287-front-split.patch` | @volfco [Mia #366](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/366) | `FRONT_SPLIT=mhc,wkv` | Share mHC sums and eligible Q/KV projections across two ranks through 16 rows. Carry the whole group split into sliced projections. Refuse double partitioning. |
+| `0288-pack12.patch` | @volfco [Mia #367](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/367) | `PACK12=both` | Build exact packed mirrors at load and require device readback and rank agreement. Keep raw router logits, existing dispatch priority and fallback BF16 weights. |
+| `0289-engram-reap.patch` | @npushkarev [Mia #354](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/354) | `TF_DSV41_ENGRAM_WAIT_S` | Bound Linux io_uring and native AIO completion waits. The gate default is 60 seconds and the normal per-reap deadline is 45 seconds. Keep outstanding buffers owned after failure. |
+| `0290-dense-k12-w8.patch` | @npushkarev [Mia #362](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/362) | `DENSE_K12_W8=1` | Trial a different split-K plan for eligible six-bit R1 dense projections through 16 rows on 48 SMs. Separate parity gate required because accumulation order can change. |
+| `0291-l2pf-x-budget.patch` | @volfco [Mia #364](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/364) | `L2PF_X_MB=9` | Wire a site-specific X/xc prefetch cap into allocation and upload. Inherit the global cap when unset. Other prefetch sites retain their existing budgets. |
+
+### ArcFlash single-stream and scheduling trials
+
+The first 291 patches match the `cebd0122bfb7` development series byte for byte. Each performance switch defaults to 0. One build includes these changes. Set a switch on both ranks at process start. The launcher also accepts the `TF_DSV41_` spelling. The table gives the original ArcFlash implementation and its inspiration.
+
+| Patch | Origin | Enable | Scope |
+|---|---|---|---|
+| `0292-pack12-router-prefetch.patch` | ArcFlash, following the Mia #367 port | `PACK12_L2PF_F=1` with `PACK12=router` or `both` and `L2PF=1` | Keep packed prefetch for narrow consumers and select an alternate BF16 gate span for the other windows. Includes the two-warp PACK12 diagnostic correction. |
+| `0294-c1-template-draft.patch` | Cohorra and SmallTide, idea only | `C1_TEMPLATE_DRAFT=1` | Offer a short numeric or structural continuation after three complete reply records. Needs drafts, copy drafter, lookup and room for at least five rows. Bypass shared and grammar-constrained rounds. |
+| `0295-host-tokenizer-bounds.patch` | ArcFlash following the TensorFold core ID ceiling | Always checked | Bound vocabulary and added IDs in the separate host reader before dense table allocation. |
+| `0296-vision-cut-in.patch` | BeastLlama, idea only | `VISION_CUT_IN=1` | Use the existing shortest-first finish rule for an admitted image with up to 2,048 rows remaining that fits the round. Needs multiple slots, owned pieces, a verify tail and zero oldest percentage. Global `ENDING_FIRST=1` already covers this case. |
+
+No new plain GEMM or graph-cache policy is included. The original graph floor defaults to `hold` and already supports `shed`. Test each change with its prerequisites held constant. Check target outputs, accepted tokens, C4/C8 wall time and memory before enabling any combination in a preset.
+
+Launcher support for [Mia #356](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/356) (@npushkarev) adds `LOOP_GUARD_STOP=1`. [Mia #361](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/361) is excluded because the BF16 head path cannot serve the current EXL3 checkpoints. For the exact diff hashes and carried commits see [credits](CREDITS.md).
+
 The `prefill-phase-profile` line reports main-stream milliseconds, including waits for overlapping work. For two ranks, `removable_cqsp64_est` divides half the replicated projection time through RMS2 plus the attention swap time by the number of measured layers. This estimate excludes head-sharded projections, core attention, mHC computation and any new communication cost. It is not a measured speedup.
+
+---
+
+### Unified 1.7 additions
+
+| Patch or launcher | Selection | Scope |
+|---|---|---|
+| Community PR #1 | `PROFILE=quality` | Resolve Engram X8 and own-row prefill from the plain WKV index. Enable TP sharding with X8 unless explicitly overridden. |
+| `0299-draft-topk-choose.patch` | `DRAFT_TOPK=1` or `CHOOSE=par` | Independent controls for tile selection before DSpark gathering and parallel sample choice. Both require TP2, `DRAFTS=1` and draft graphs. |
+| `0300-prefill-mhc-stores.patch` | `PF_MHC_STORES=1` | Preserve all partials and padding for the two-pass mHC site. Use scalar writes on unaligned views. |
+| `0301-gb10-vmm-page-sort.patch` | `PAGE_SORT=1` | Optional `libtfpagesort.so` for `ARENA=pack`, built with the image. The sorter requires R595 or newer, 64 KiB host pages and 2 MiB CUDA allocation granularity. |
+| `0302-target-verify40.patch` | `VERIFY40=1` | Only 33 to 40 live target rows from the 48-row bucket on TP2 R1 EXL3 with LIN3 and a cap of at least 48. Draft depth and head thresholds stay fixed. |
+| `0303-index-blk8.patch` | `IDX_BLK8=1,2` | For paired L20 bounded selection, 1 uses cooperative maxima, 2 shares the dense load. Keep the score producer unchanged. Compare both ordered ID lists. |
+| `0304-direct-index-blocks.patch` | `IDX_DIRECT=1` | Use native selection on budgeted score tiles in row mode with INDEX_BOUND=1. Compare each tiled merge with the original path. |
+| `0305-copy-chain.patch` | `COPY_CHAIN=1` | Extend a priced copy with a matching paid DSpark chain when the planner has room. Never schedule a second draft pass. |
+| `0306-copy-dot.patch` | `COPY_DOT=1` | With COPY_REWRITE=4, project a consistent rename to one verified dot-prefixed spelling. Missing request codecs or split IDs use the parent offer. |
+| `0307-concurrent-prefill.patch` | `PREFILL_LONG_512=1 or PREFILL_PACE2=1` | Independently widen eligible concurrent long text reads to 512 rows or require two decode steps under a real queue with multiple decoders. Both retain the time debt. |
+
+The draft selector keeps the full 64 candidates per rank at widths 64 through 65536, with 16 KiB of extra scratch per capacity row. Target verification, template proposals and grammar mask checks keep their existing code paths. A host-deferred choice still goes to the host. For the mHC control check multi-slot decode with `MHC_PFDEC=17`. The fused encoder skips these writes.
+
+The page sorter attempts classification only during weight loading. Missing support, insufficient memory or an inconclusive classification preserves normal packing. Unsafe release or GPU failures stop startup. Check both rank logs and compare boot time, available KV memory and repeated throughput separately.
+
+### Structured copy and index trials
+
+The controls default to zero, work independently in a single build and accept the equivalent `TF_DSV41_` names. Set them directly on both ranks, outside `EXTRA_TF_ENV`. Each change needs a restart, fresh rank agreement and graph capture. Automatic calibration distinguishes each `IDX_ROWS` mode. Trial tables use `idx-rows-calib-zig-*.json` so older versions skip them on rollback. An explicit `CALIB_FILE` still pins a table.
+
+| Patch | Control | Scope |
+|---|---|---|
+| `0297-grammar-copy.patch` | `GRAMMAR_COPY=1` or `2` | Check a priced linear copy, including any enabled rewrite, against each parent mask after applying the answer budget. Mode 2 also permits single-stream templates while the grammar is active. |
+| `0298-index-rows.patch` | `IDX_ROWS=1` or `2` | Split long decode scoring by query. Each rank exchanges selected IDs and recomputes visible counts. Layer 20 candidates remain on their owner's rank across four rescans. |
+
+For `GRAMMAR_COPY` use TP2, `GRAMMAR=1 DRAFTS=1 LOOKUP=1 COPY_DRAFTER=1`. Mode 2 requires at least five lookup rows and a text codec. `C1_TEMPLATE_DRAFT` remains independent for unconstrained replies. The target still checks every position. Forced text, trees and history proposals keep their existing paths. When a rejected suffix is replaced by grammar drafts, only the checked copy prefix contributes to rewrite and template statistics.
+
+For `IDX_ROWS` use a complete TP2 EXL3 backbone with `PARALLEL>=2 INDEX_BOUND=1` and no layer trace. Mode 1 covers row buckets 16, 24, 32, 48 and 64 at emitted context ends 131072 through 1048576. Mode 2 adds buckets 6, 8 and 12. Six rows use two overlapping four-row slices. Padding and odd block boundaries can reduce the savings. Other cases retain the original selection path. Prefill and key storage are unchanged. Each eligible round adds eight gathers. Require identical long-context selections, counts, output and accepted-path state plus a measured speed win before adoption.
+
+See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This series includes no `DRAFT_TREE` control.
 
 ---
 

@@ -1,0 +1,384 @@
+Subject: [PATCH] ArcFlash 0305 Use a matching held proposal to finish short copies for TensorFold 1ce28b9630b8
+Original integration on the TensorFold lane path. RAD v0.102.0 inspired the audit. Default off.
+
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -169,6 +169,8 @@
+         prepare_features: ?*const fn (ptr: *anyopaque, taps: []const u32) anyerror!void = null,
+         /// Cache rows [start, start + count) of the prepared taps, within what `Features` says is held (null: none).
+         features: ?*const fn (ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!Features = null,
++        /// A matching, already drafted chain. Borrowed until the next backend call.
++        copy_chain: ?*const fn (ptr: *anyopaque, s: *Stream, prefix: []const u32, paid: u32, total: u32, alone: bool, limit: usize) []const u32 = null,
+         /// The first prompt position whose taps the target keeps for the stream's first draft, past its last chunk's.
+         prompt_held: ?*const fn (ptr: *anyopaque, s: *Stream) ?u64 = null,
+         /// The prompt pass handing `sink` each chunk's tapped rows as it makes them (null: features() after the pass).
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -232,6 +232,7 @@
+         const round_ctx = ctx.ofStream(s);
+         var plans = [_]Plan{try win.plan(e, s, copied)};
+         if (plans[0].kind == .head and (e.cfg.node_probabilities or e.trim != null or lone_costs.enabled(e, plans[0]))) try win.allocate(e, &plans);
++        try win.extendPaid(e, &plans);
+         try win.constrain(e, &plans[0]);
+         const plan = plans[0];
+         const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null and s.grammar == null;
+@@ -322,7 +323,7 @@
+                 s.drafted += rows - 1;
+                 s.accepted += kept;
+                 // the proposal's own rows: the grammar's drafts after them are neither the proposer's nor the head's
+-                const own_end = if (p.grammar_from > 0) p.grammar_from else if (p.hint_from > 0) p.hint_from else rows;
++                const own_end = if (p.chained) @min(rows, p.checked_copy.? + 1) else if (p.grammar_from > 0) p.grammar_from else if (p.hint_from > 0) p.hint_from else rows;
+                 var own_kept: usize = 0;
+                 for (path[1..]) |r| own_kept += @intFromBool(r < own_end);
+                 const own: usize = own_end - 1;
+@@ -380,7 +381,7 @@
+             const chain = parents.len == 0 or accept.isChain(parents);
+             try t.commit(.{ .stream = s, .drafted = p.kind == .head, .rows = @intCast(rows), .parents = if (chain) null else parents, .path = path, .bonus = sampled[path[path.len - 1]] });
+         };
+-        if (e.cfg.root_copies) s.root_copy_miss = p.kind == .copy and path.len < rows;
++        if (e.cfg.root_copies) s.root_copy_miss = p.kind == .copy and path.len < (if (p.chained) p.checked_copy.? + 1 else rows);
+         const budget_cut = s.thinkCut(committed.items);
+         const loop_cut = sm.loopCut(s, committed.items);
+         const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
+diff --git a/zig/src/core/lanes/grammar_window.zig b/zig/src/core/lanes/grammar_window.zig
+--- a/zig/src/core/lanes/grammar_window.zig
++++ b/zig/src/core/lanes/grammar_window.zig
+@@ -54,7 +54,7 @@
+ pub fn apply(e: anytype, p: anytype, prepared: Prepared, w: grammar.Window) !void {
+     const a = e.arena.allocator();
+     p.masks = w.masks;
+-    if (prepared.check_copy) p.checked_copy = @intCast(w.rows.len - 1);
++    if (prepared.check_copy) p.checked_copy = @intCast(@min(p.checked_copy orelse std.math.maxInt(u32), w.rows.len - 1));
+     if (!prepared.history and w.rows.len == prepared.rows.len and w.extra.len == 0) return;
+     if (w.rows.len < prepared.rows.len) p.lanes = null; // the tree shape no longer matches the rows
+     const kept = try a.alloc(u32, w.rows.len - 1 + w.extra.len);
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -21,6 +21,7 @@
+     solo_copy: ?*const fn (*anyopaque, []const u32, i64, []const u32) []const u32 = null,
+     /// Priced copies can request validation under each parent mask, including completion budgets.
+     check_grammar_copy: bool = false,
++    reuse_chain: bool = false,
+     grammar_solo_copy: ?*const fn (*anyopaque, []const u32, i64, []const u32) []const u32 = null,
+
+     pub const VTable = struct {
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -68,7 +68,10 @@
+     const calibration = independent and try @import("shared_price.zig").calibrate(e, plans);
+     if (calibration) {
+         for (plans) |*p| try @import("window_cut.zig").prefix(a, p, 0);
+-    } else try win.allocate(e, plans);
++    } else {
++        try win.allocate(e, plans);
++        try win.extendPaid(e, plans);
++    }
+     try @import("grammar_parallel.zig").run(e, plans, calibration);
+     var windows = try a.alloc(be.Window, plans.len);
+     var out = try a.alloc(be.Verified, plans.len);
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -38,6 +38,8 @@
+     tried: bool = false, // the planner read the head's chain back to graft branches
+     lanes: ?*const shape.Shape = null, // the held drafts' tree shape (each lane's depth and rank)
+     masks: []const u32 = &.{}, // structured output: the rows' allowed-token bits (constrain)
++    paid_depth: u32 = 0,
++    chained: bool = false,
+     checked_copy: ?u32 = null, // valid copy drafts, excluding any extensions from the grammar
+     grammar_from: u32 = 0, // the first row the grammar drafted itself (0: none)
+     hint_from: u32 = 0, // the first row a non-binding draft hint proposed (0: none)
+@@ -95,6 +97,12 @@
+             p.kind = .copy;
+             p.recalled = copy.recalled;
+             p.tokens = try a.dupe(u32, copy.tokens);
++            // The backend retains its own chain even after the engine releases the host snapshot.
++            if (queued) |q| if (q.parents == null and q.count > copy.tokens.len and !copy.recalled and
++                s.proposer != null and s.proposer.?.reuse_chain)
++            {
++                p.paid_depth = q.count;
++            };
+         } else if (s.drafts and queued != null) {
+             const q = queued.?;
+             if (q.tokens) |t| {
+@@ -422,6 +430,37 @@
+             p.parents = if (accept.isChain(try accept.rowParents(a, 1 + sub.tokens.len, sub.parents))) null else sub.parents;
+         } else try cut.prefix(a, p, c.count);
+         if (p.count() == 0) p.kind = .none;
++    }
++}
++
++/// Spend only unassigned rows after every original width has been chosen.
++pub fn extendPaid(e: *Engine, plans: []Plan) !void {
++    const offer = e.backend.vtable.copy_chain orelse return;
++    var eligible = false;
++    var total: usize = plans.len;
++    for (plans) |p| {
++        eligible = eligible or p.paid_depth > 0;
++        total += p.count();
++    }
++    if (!eligible or total >= e.cfg.batch_rows) return;
++    for (plans) |*p| {
++        if (p.paid_depth == 0 or p.kind != .copy or p.held != 0 or p.parents != null or
++            p.branch_from != 0 or p.tokens.len == 0 or p.hint_from != 0 or p.probe_rows != null or
++            p.cost_probe_rows != null or p.lanes != null or p.recalled or p.checked_copy != null) continue;
++        const s = p.stream;
++        if (!s.drafts or s.pending == null or s.force.items.len != 0 or s.draft_hint != null or
++            s.lanes != null or s.logprobs != null or s.proposer == null or
++            (s.grammar != null and !s.proposer.?.check_grammar_copy)) continue;
++        const room: usize = @intCast(@max(0, s.draftRoom() - 1));
++        const budget = @min(room, e.cfg.family_width -| 1, e.cfg.max_copy, e.cfg.copy_cap orelse e.cfg.max_copy);
++        const limit = @min(budget, p.tokens.len + (e.cfg.batch_rows - total), p.paid_depth);
++        if (limit <= p.tokens.len) continue;
++        const chain = offer(e.backend.ptr, s, p.tokens, p.paid_depth, @intCast(total), e.alone and plans.len == 1, limit);
++        if (chain.len <= p.tokens.len or chain.len > limit or !std.mem.startsWith(u32, chain, p.tokens)) continue;
++        total += chain.len - p.tokens.len;
++        p.checked_copy = @intCast(p.tokens.len);
++        p.chained = true;
++        p.tokens = try e.arena.allocator().dupe(u32, chain);
+     }
+ }
+
+diff --git a/zig/src/families/deepseek_v41/draft/lane_chain.zig b/zig/src/families/deepseek_v41/draft/lane_chain.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/lane_chain.zig
+@@ -0,0 +1,112 @@
++//! Reuse only a real DSpark chain under its exact pending token and matched prefix.
++//! This hook never issues a pass. The ordinary target verifier still draws every row.
++const std = @import("std");
++const lanes = @import("lanes");
++const ln = @import("lanes.zig");
++const lk = @import("lookup.zig");
++const rowtab = @import("../rowtab.zig");
++const Costs = @import("costs.zig").Costs;
++const Calibration = @import("calib.zig").Calibration;
++
++pub const Stats = struct {
++    eligible: u64 = 0,
++    matching: u64 = 0,
++    offered: u64 = 0,
++    extra: u64 = 0,
++
++    pub fn report(s: Stats) void {
++        if (s.eligible != 0) std.log.scoped(.dsv41).info("copy chain eligible={d} match={d} offered={d} extra_rows={d} before grammar", .{ s.eligible, s.matching, s.offered, s.extra });
++    }
++};
++
++/// Leave the shared planner's original depth and forward bucket intact.
++/// Preserve the 40-row boundary even if VERIFY40 is off. A new row still costs
++/// routed work, so require positive evidence for every extension.
++fn depth(cost: Costs, cal: *const Calibration, conf: []const f64, prefix: usize, total: u32, solo: bool, cap: u32) usize {
++    if (total >= cap or prefix == 0 or prefix >= conf.len or cal.kept.len == 0 or total <= prefix) return prefix;
++    const boundary = if (solo) cap else blk: {
++        const b = rowtab.bucketRows(total, cap) orelse return prefix;
++        break :blk if (total <= 40) @min(b, 40) else b;
++    };
++    const end = @min(conf.len, prefix + (boundary -| total));
++    const base = cost.rowsMs(total);
++    if (end <= prefix or !(base > 0) or !std.math.isFinite(base)) return prefix;
++    var survival: f64 = 1.0;
++    var best = prefix;
++    var gain: f64 = 0;
++    var best_gain: f64 = 0;
++    for (conf[0..end], 0..) |p, j| {
++        if (!std.math.isFinite(p) or !(p > 0 and p <= 1)) break;
++        const q = cal.q(j, p);
++        if (!std.math.isFinite(q)) break;
++        survival *= q;
++        if (j < prefix) continue;
++        if (q < 0.60 or survival < 0.10) break;
++        gain += survival;
++        // Conservative baseline assumes the whole original copy would have landed.
++        const expanded = cost.rowsMs(total + @as(u32, @intCast(j + 1 - prefix)));
++        if (!(expanded > 0) or !std.math.isFinite(expanded)) break;
++        const value = gain - @as(f64, @floatFromInt(total)) * @max(0, expanded / base - 1.0);
++        if (value > best_gain) {
++            best = j + 1;
++            best_gain = value;
++        }
++    }
++    return best;
++}
++
++pub fn offer(ptr: *anyopaque, s: *lanes.Stream, prefix: []const u32, paid: u32, total: u32, solo: bool, limit: usize) []const u32 {
++    const q = lk.Proposer.of(s.proposer) orelse return &.{};
++    const set = q.planner.set;
++    const asked = q.asked orelse return &.{};
++    if (!set.copy_chain or !set.copy_drafter or !q.planner.dspark or q.req.kind != .lookup or q.req.skip or
++        q.kept_k != prefix.len or prefix.len == 0 or !std.mem.startsWith(u32, q.req.out.items, prefix) or
++        asked.len != s.context.items.len or (q.records != null and q.records.?.active) or
++        set.max_rows <= 1 or s.pending == null or s.context.items.len == 0 or
++        s.context.items[s.context.items.len - 1] != s.pending.?) return &.{};
++    const x: *ln.Lanes = @ptrCast(@alignCast(ptr));
++    const st = x.state(s) orelse return &.{};
++    if (st.start != s.cache_len or st.len != s.cache_len or st.unkept or st.n != paid or st.n_sib != 0 or
++        st.hybrid.last_from_ctx or st.fit != null or st.learner != null or x.opts.lane_alloc) return &.{};
++    const n = @min(limit, st.n, st.mtp_n, x.opts.shape.block, @as(usize, @intCast(set.max_rows - 1)));
++    if (prefix.len >= n) return &.{};
++    x.chain_stats.eligible += 1;
++    if (!std.mem.eql(u32, st.held[0..prefix.len], prefix)) return &.{};
++    x.chain_stats.matching += 1;
++    var end = prefix.len;
++    while (end < n and std.mem.indexOfScalar(u32, s.eos, st.held[end]) == null) end += 1;
++    const d = &x.policy.depth;
++    const cal = d.calForConst(if (s.sampling) |sm| sm.temperature > 0 else false);
++    const cap: u32 = @intCast(@min(rowtab.rows_max, d.forward_rows, d.set.max_rows));
++    const k = depth(d.costs, cal, st.conf[0..end], prefix.len, total, solo, cap);
++    if (k <= prefix.len) return &.{};
++    x.chain_stats.offered += 1;
++    x.chain_stats.extra += k - prefix.len;
++    return st.held[0..k];
++}
++
++test "copy chain: width and calibrated cost guard across every budget" {
++    const t = std.testing;
++    var prices: [64]f64 = @splat(20);
++    const c: Costs = .{ .verify = &prices, .draft = 3 };
++    var a = try Calibration.init(t.allocator, 5);
++    defer a.deinit(t.allocator);
++    const good: [5]f64 = @splat(0.95);
++    for (1..5) |p| {
++        try t.expectEqual(5, depth(c, &a, &good, p, @intCast(p + 1), true, 64));
++        for (p + 2..65) |r| {
++            const rows: u32 = @intCast(r);
++            const n = depth(c, &a, &good, p, rows, false, 64);
++            const next = rows + @as(u32, @intCast(n - p));
++            try t.expectEqual(rowtab.bucketRows(rows, 64), rowtab.bucketRows(next, 64));
++            try t.expect(n <= 5 and (rows > 40 or next <= 40));
++        }
++    }
++    try t.expectEqual(2, depth(c, &a, &good, 1, 39, false, 64));
++    try t.expectEqual(1, depth(c, &a, &good, 1, 40, false, 64));
++    try t.expectEqual(1, depth(c, &a, &.{ 0.9, std.math.nan(f64) }, 1, 2, true, 64));
++    try t.expectEqual(1, depth(c, &a, &.{ 0.9, 0.4, 1 }, 1, 2, true, 64));
++    try t.expectEqual(2, depth(c, &a, &good, 1, 2, true, 3));
++    @memset(prices[2..], 100.0);
++    try t.expectEqual(1, depth(c, &a, &good, 1, 2, true, 64));
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -58,6 +58,7 @@
+     return x;
+ }
+ pub fn deinit(x: *ln.Lanes) void {
++    x.chain_stats.report();
+     if (x.copy_skips > 0) std.log.scoped(.dsv41).info("copy skip: {d} slot windows carried by their verbatim copy without a DSpark ask", .{x.copy_skips});
+     for (x.by_slot) |st| if (st) |owner| x.drop(owner);
+     if (x.fit) |r| r.destroy();
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -119,6 +119,7 @@
+     release_requested: [iface.max_slots]bool = @splat(false),
+     engine_cfg: ?*const lanes.Config = null, // `attach`'s engine: its copy windows (lane_copy_skip.zig)
+     copy_skips: u64 = 0,
++    chain_stats: @import("lane_chain.zig").Stats = .{},
+     plain_probe: u32 = 0, // TF_DSV41_COPY_SKIP_DRAFT: slot windows carried by their copy without a DSpark ask
+     pub const init = @import("lane_owner.zig").init;
+     pub const deinit = @import("lane_owner.zig").deinit;
+@@ -146,7 +147,7 @@
+         return v;
+     }
+
+-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .first_masked = firstMasked, .first_row = firstRow, .draft_begun = @import("lane_gap.zig").begun, .keep_before_draft = @import("lane_gap.zig").keepBeforeDraft };
++    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .copy_chain = @import("lane_chain.zig").offer, .release = release, .first_masked = firstMasked, .first_row = firstRow, .draft_begun = @import("lane_gap.zig").begun, .keep_before_draft = @import("lane_gap.zig").keepBeforeDraft };
+     const vtable_lp: be.Backend.VTable = withPromptRows(vtable);
+     /// a target that runs prompts in pieces (iface.Target begin / piece / finish): the round planner may use them
+     const vtable_pieces: be.Backend.VTable = blk: {
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -49,6 +49,7 @@
+ pub const Settings = struct {
+     plan: bool = false,
+     copy_drafter: bool = false,
++    copy_chain: bool = false,
+     rewrite: u32 = 0,
+     template_draft: bool = false,
+     grammar_copy: u32 = 0,
+@@ -87,6 +88,9 @@
+         const checked = try checkCopyDrafter(@import("sys").environment.Process{});
+         s.copy_drafter = checked.copy_drafter;
+         s.lookup = checked.lookup;
++        s.copy_chain = try @import("sys").environment.read(bool, "TF_DSV41_COPY_CHAIN", false);
++        if (s.copy_chain and (!s.copy_drafter or !try @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", true)))
++            return error.CopyChainRequiresDraftsAndCopyDrafter;
+         s.rewrite = try @import("sys").environment.read(u32, "TF_DSV41_COPY_REWRITE", 0);
+         if (s.rewrite > 0 and !s.copy_drafter) return error.CopyRewriteRequiresCopyDrafter;
+         s.template_draft = try @import("sys").environment.read(bool, "TF_DSV41_C1_TEMPLATE_DRAFT", false);
+@@ -564,6 +568,7 @@
+             .vtable = &vtable,
+             .solo_copy = if (x.planner.set.template_draft) solo else null,
+             .check_grammar_copy = x.planner.set.grammar_copy != 0,
++            .reuse_chain = x.planner.set.copy_chain,
+             .grammar_solo_copy = if (x.planner.set.grammar_copy == 2) solo else null,
+         };
+     }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,13 +50,15 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 176, 97, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 177, 97, 39, 67 }, counts);
+     try check("TF_DSV41_IDX_BLK8", "2", true);
+     try check("TF_DSV41_IDX_BLK8", "3", false);
+     try check("TF_DSV41_VERIFY40", "1", true);
+     try check("TF_DSV41_VERIFY40", "2", false);
+     try check("TF_DSV41_IDX_DIRECT", "1", true);
+     try check("TF_DSV41_IDX_DIRECT", "2", false);
++    try check("TF_DSV41_COPY_CHAIN", "1", true);
++    try check("TF_DSV41_COPY_CHAIN", "2", false);
+     for ([_][]const u8{ "0", "1", " 1\t" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, true);
+     for ([_][]const u8{ "2", "yes", "on" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -59,7 +59,27 @@
+     wire = withSetting(wire, 45, @intCast(idx_blk8)); // bits 45 and 46
+     const idx_direct = try env.read(bool, "TF_DSV41_IDX_DIRECT", false);
+     wire = withSetting(wire, 47, @intFromBool(idx_direct));
++    const copy_chain = try env.read(bool, "TF_DSV41_COPY_CHAIN", false);
++    wire = withSetting(wire, 51, @intFromBool(copy_chain));
+     try agree(plan, fitted.protocol(wire));
++    if (copy_chain) try agree(plan, settingsWire(&trialRaw, 305, &.{
++        "TF_DSV41_DRAFTS",
++        "TF_DSV41_LOOKUP",
++        "TF_DSV41_LOOKUP_PLAN",
++        "TF_DSV41_LOOKUP_MIN",
++        "TF_DSV41_MAX_ROWS",
++        "TF_DSV41_COPY_DRAFTER",
++        "TF_DSV41_COPY_SKIP_DRAFT",
++        "TF_DSV41_COPY_REWRITE",
++        "TF_DSV41_GRAMMAR_COPY",
++        "TF_DSV41_C1_TEMPLATE_DRAFT",
++        "TF_DSV41_HYBRID_SPARK",
++        "TF_DSV41_HYBRID_FULL_HISTORY",
++        "TF_DSV41_ROWS_CAP",
++        "TF_DSV41_TREE",
++        "TF_DSV41_LANE_ALLOC",
++        "TF_DSV41_SLOTS",
++    }));
+     if (idx_direct) try agree(plan, settingsWire(&trialRaw, 304, &.{
+         "TF_DSV41_INDEX_BOUND",
+         "TF_DSV41_INDEX_BUDGET_MIB",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -89,6 +89,7 @@
+     .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },
+     .{ .name = "TF_DSV41_VERIFY40", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (compact target windows with 33 to 40 live rows, TP2 LIN3, default 0)" },
+     .{ .name = "TF_DSV41_IDX_DIRECT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (native selection on bounded decode tiles over the index budget, default 0)" },
++    .{ .name = "TF_DSV41_COPY_CHAIN", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (reuse a matching paid DSpark suffix after a priced copy, default 0)" },
+     .{ .name = "TF_DSV41_PAGE_SORT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (sort 2 MiB VMM physical pages by kind during TF_DSV41_ARENA=pack weight load; default 0)" },
+     .{ .name = "TF_DSV41_IX_WP_KERNEL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the search's head weights by our own kernel for 2-12 rows where cuBLASLt sums in one chain, cuBLASLt elsewhere; default 0)" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

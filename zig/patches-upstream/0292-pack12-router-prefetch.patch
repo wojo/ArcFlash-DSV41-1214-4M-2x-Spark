@@ -1,0 +1,355 @@
+Subject: [PATCH] ArcFlash 0292 Match site f to PACK12 dispatch for TensorFold 1ce28b9630b8
+ArcFlash original changes. Apache-2.0. Based on the 36bad31 + 0285..0291 development series.
+Builds on Mia #367 and #364. Includes the v170-pack12-fix diagnostic as an append-only change.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -589,6 +589,7 @@
+ | `TF_DSV41_NUCLEUS` | tool, test | other |
+ | `TF_DSV41_OWN_PREFILL` | tool, test | other |
+ | `TF_DSV41_PACK12` | tool, test | other |
++| `TF_DSV41_PACK12_L2PF_F` | tool, test | other |
+ | `TF_DSV41_PF_16K` | tool, test | other |
+ | `TF_DSV41_PF_16K_MEMORY_OK` | tool, test | other |
+ | `TF_DSV41_PF_4K` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -637,7 +637,8 @@
+ | `TF_DSV41_ENGRAM_GATE_ROWS` | a whole count 1..4294967295 (default 128) |
+ | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
+ | `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 60) |
+-| `TF_DSV41_PACK12` | 0 or off (default), router (its gates), mhc (its mixers) or both: the weights are also held in 12 bits, every value unchanged, and windows of up to 16 rows read those: about 0.76 of the bytes, about 183 MB more a rank with both. Values a code cannot hold are kept beside the codes. The start is refused if the GPU reads one value back differently, or if the ranks are set differently. More than 16 rows, and mixers in windows of `TF_DSV41_MHC_PROJ_MIN_ROWS` rows and more, stay on the 16-bit weights. The L2 prefetch then holds the packed gate, so keep `TF_DSV41_L2PF_ROWS` at 16 |
++| `TF_DSV41_PACK12` | 0 or off (default), router (its gates), mhc (its mixers) or both: the weights are also held in 12 bits, every value unchanged, and windows of up to 16 rows read those: about 0.76 of the bytes, about 183 MB more a rank with both. Values a code cannot hold are kept beside the codes. The start is refused if the GPU reads one value back differently, or if the ranks are set differently. More than 16 rows, and mixers in windows of `TF_DSV41_MHC_PROJ_MIN_ROWS` rows and more, stay on the 16-bit weights. By default the f table always holds the packed gate when available, even if grouped ROUND, split-K or a wide window consumes BF16. Use `TF_DSV41_PACK12_L2PF_F` to follow the consumer |
++| `TF_DSV41_PACK12_L2PF_F` | Default 0. Set 1 with L2PF enabled and PACK12 router or both to prefetch the original BF16 gate on split-K, grouped ROUND and wide dispatch. Other sites and the two shared spans keep their existing budgets. |
+ | `TF_DSV41_ENGRAM_OWN_PF` | 0 or 1 (default 0). With split TP=2 text prefill active, project only this rank’s rows of plain BF16 Engram WKV. The embedding gather and workspace stay full size. Image segments, EXL3 WKV and unsplit segments keep their original launches. Both ranks must agree. A different GEMM row count can change cuBLASLt algorithm selection and rounding. |
+ | `TF_DSV41_ENGRAM_X8` | 0 or 1 (default 0). 1: the Engram projection's `.plain` BF16 matrices are also held in 8 bits, every value exact, for windows of 2 to 16 rows (one row stays on cuBLASLt, which adds up in another order there). The start is refused if a value does not fit or if one output byte differs from cuBLASLt's at any of the 15 row counts |
+ | `TF_DSV41_IX_WP_KERNEL` | 0 or 1 (default 0). 1: in decode windows, `attn.ix_wp` runs via BF16 twin + custom `ix_wp.cuh` kernel for 2 to 12 rows wherever cuBLASLt sums in one unbroken chain (and cuBLASLt BF16 elsewhere), verified bit-exact against cuBLASLt at every start while keeping original FP32 weights intact for prefill `RG_TC=1` |
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 168, 94, 39, 66 }, counts);
++    try t.expectEqual([4]usize{ 169, 94, 39, 66 }, counts);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -7,14 +7,20 @@
+ const fwd = @import("forward.zig");
+ const run = @import("run.zig");
+ const load = @import("cuda_weights.zig");
++const gate_pf = @import("l2pf_gate.zig");
+
+ const log = std.log.scoped(.dsv41);
++
++test {
++    _ = gate_pf;
++}
+
+ pub const Mode = enum { off, bulk };
+
+ pub const Settings = struct {
+     mode: Mode = .off,
+     rows: u32 = 16,
++    match_f: bool = false,
+ };
+
+ pub const Error = error{ L2pfTable, L2pfSpan };
+@@ -65,6 +71,7 @@
+     const env = @import("sys").environment;
+     var s: Settings = .{};
+     s.mode = @fromBackingInt(@intCast(try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0)));
++    s.match_f = try @import("serve_knobs.zig").matchF(read);
+     if (s.mode == .off) return s;
+     if (o.l2pf_x_bytes != try xBytes(read)) return error.InvalidEnvironment;
+     s.rows = try env.value(u32, "TF_DSV41_L2PF_ROWS", read("TF_DSV41_L2PF_ROWS"), s.rows);
+@@ -133,11 +140,14 @@
+     side: run.Runner.Side,
+     tables: usize,
+     bytes: [3]u64,
++    gpa: std.mem.Allocator,
++    gates: gate_pf.Gates = .{},
+
+     pub fn deinit(p: *L2pf) void {
+         p.side.stream.deinit();
+         p.side.fork.deinit();
+         p.side.join.deinit();
++        p.gates.deinit(p.gpa);
+     }
+ };
+
+@@ -189,8 +199,10 @@
+     var e: block.Emitter = .{ .a = a, .cfg = f.cfg, .w = f.widths, .o = f.opts, .n = 1, .start = 0 };
+     const p = try gpa.create(L2pf);
+     errdefer gpa.destroy(p);
+-    p.* = .{ .side = .{ .stream = try cuda.Stream.init(r.d, true), .fork = try cuda.Event.init(r.d, false), .join = try cuda.Event.init(r.d, false), .rows = s.rows }, .tables = 0, .bytes = @splat(0) };
++    p.* = .{ .side = .{ .stream = try cuda.Stream.init(r.d, true), .fork = try cuda.Event.init(r.d, false), .join = try cuda.Event.init(r.d, false), .rows = s.rows }, .gpa = gpa, .tables = 0, .bytes = @splat(0) };
+     errdefer p.deinit();
++    var host: std.ArrayList(i64) = .empty;
++    if (s.match_f) p.gates.limit = gate_pf.lastPacked(r.kernels.router_sk, r.kernels.ops.router_round != null, f.opts.expert_topp == null or f.opts.r1, f.cfg.experts);
+     var nb: [64]u8 = undefined;
+     for (try f.backbone(a)) |L| for (std.enums.values(block.Emitter.L2Site)) |site| {
+         const role = try std.fmt.bufPrint(&nb, "s.L{d}.pf.{t}", .{ L, site });
+@@ -224,6 +236,15 @@
+             words[2 * i + 1] = @intCast(sp.bytes);
+         }
+         if (table) |ptr| {
++            if (s.match_f and site == .f and s.rows > p.gates.limit) {
++                const gate = at[0] orelse return error.L2pfSpan;
++                if (gate.spare != 0) {
++                    const t = weights.get(srcs[0].name) orelse return error.L2pfSpan;
++                    if (t.len != srcs[0].bytes or t.kind != .bf16 or gate.addr != spans.items[0].addr or
++                        gate.end - gate.addr + gate.spare != t.len) return error.L2pfSpan;
++                    try p.gates.stage(gpa, &host, a, ptr, words, t.ptr, t.len, budget);
++                }
++            }
+             for (spans.items) |sp| p.bytes[@backingInt(site)] += sp.bytes;
+             try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = ptr, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
+             p.tables += 1;
+@@ -235,6 +256,11 @@
+             p.tables += 1;
+         }
+     };
++    if (host.items.len != 0) {
++        p.gates.alt = try cuda.DeviceBuffer.fromHost(r.d, std.mem.sliceAsBytes(host.items));
++        p.side.gates = &p.gates;
++    }
++    if (s.match_f) log.info("l2pf: {d} BF16 site f tables for windows over {d} rows, {d} bytes", .{ p.gates.offsets.count(), p.gates.limit, host.items.len * @sizeOf(i64) });
+     r.l2pf = &p.side;
+     log.info("l2pf: bulk, {d:.1} MiB per o/f site, x cap {d:.1} MiB, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), mib(block.Emitter.budgetFor(f.opts, .x)), p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+diff --git a/zig/src/families/deepseek_v41/l2pf_gate.zig b/zig/src/families/deepseek_v41/l2pf_gate.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/l2pf_gate.zig
+@@ -0,0 +1,68 @@
++//! An immutable second site-f table for windows that read the original router gate.
++const std = @import("std");
++const dk = @import("dsv41_kernels");
++const cuda = @import("cuda");
++
++/// The narrow planner can adjust warps but keeps the tile. Split-K and grouped ROUND precede packed dispatch.
++pub fn lastPacked(sk: bool, round: bool, fold: bool, experts: u32) u32 {
++    if (sk) return 0;
++    const rg = dk.ops.rg;
++    const group = fold and experts < 512;
++    const a: rg.Args = .{ .R = 9, .E = @intCast(experts), .select = 1, .group = @intFromBool(group) };
++    return if (round and rg.roundTakes(a, 0)) 8 else 16;
++}
++
++pub const Gates = struct {
++    limit: u32 = 16,
++    offsets: std.AutoHashMapUnmanaged(u64, usize) = .empty,
++    alt: ?cuda.DeviceBuffer = null,
++
++    pub fn deinit(g: *Gates, a: std.mem.Allocator) void {
++        if (g.alt) |*b| b.free();
++        g.offsets.deinit(a);
++    }
++
++    /// The packed table already reserves the BF16 span, including when the cap falls within it.
++    pub fn stage(g: *Gates, a: std.mem.Allocator, host: *std.ArrayList(i64), tmp: std.mem.Allocator, table: u64, words: []const i64, gate: u64, bytes: u64, budget: u64) !void {
++        const size = @min(bytes, budget) / 16 * 16;
++        if (words.len < 2 or words.len > 6 or words.len % 2 != 0 or table == 0 or gate == 0 or gate % 16 != 0 or
++            size == 0 or words[1] <= 0 or words[1] > size or g.offsets.contains(table)) return error.L2pfTable;
++        try g.offsets.put(a, table, host.items.len * @sizeOf(i64));
++        try host.appendSlice(tmp, &.{ @intCast(gate), @intCast(size) });
++        try host.appendSlice(tmp, words[2..]);
++    }
++
++    pub fn resolve(g: *const Gates, table: u64, rows: u32) u64 {
++        if (rows <= g.limit) return table;
++        const offset = g.offsets.get(table) orelse return table;
++        return g.alt.?.ptr + offset;
++    }
++};
++
++test "packed site f follows grouped ROUND, split-K and wide gates without moving shared weights" {
++    const t = std.testing;
++    try t.expectEqual(@as(u32, 8), lastPacked(false, true, true, 384));
++    try t.expectEqual(@as(u32, 16), lastPacked(false, false, true, 384));
++    try t.expectEqual(@as(u32, 16), lastPacked(false, true, false, 384));
++    try t.expectEqual(@as(u32, 16), lastPacked(false, true, true, 256));
++    try t.expectEqual(@as(u32, 16), lastPacked(false, true, true, 512));
++    try t.expectEqual(@as(u32, 0), lastPacked(true, true, true, 384));
++    var g: Gates = .{ .limit = 8 };
++    defer g.deinit(t.allocator);
++    var host: std.ArrayList(i64) = .empty;
++    defer host.deinit(t.allocator);
++    const words = [_]i64{ 64, 48, 80, 32, 112, 16 };
++    try g.stage(t.allocator, &host, t.allocator, 128, &words, 4096, 64, 112);
++    try g.stage(t.allocator, &host, t.allocator, 256, &.{ 64, 16 }, 8192, 64, 16);
++    try t.expectEqualSlices(i64, &.{ 4096, 64, 80, 32, 112, 16, 8192, 16 }, host.items);
++    try t.expectError(error.L2pfTable, g.stage(t.allocator, &host, t.allocator, 128, &words, 4096, 64, 112));
++    try t.expectError(error.L2pfTable, g.stage(t.allocator, &host, t.allocator, 384, &words, 4097, 64, 112));
++    g.alt = .{ .d = undefined, .ptr = 16384, .len = 64 };
++    defer g.alt = null;
++    for (0..65) |r| {
++        const n: u32 = @intCast(r);
++        try t.expectEqual(@as(u64, if (n <= 8) 128 else 16384), g.resolve(128, n));
++        try t.expectEqual(@as(u64, if (n <= 8) 256 else 16432), g.resolve(256, n));
++        try t.expectEqual(@as(u64, 384), g.resolve(384, n));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -87,6 +87,7 @@
+         join: cuda.Event,
+         /// TF_DSV41_L2PF_ROWS (16): wider windows skip every site
+         rows: u32 = 16,
++        gates: ?*const @import("l2pf_gate.zig").Gates = null,
+         open: bool = false,
+         launches: u64 = 0,
+         skipped_rows: u64 = 0,
+@@ -228,7 +229,13 @@
+                 for (items, out) |y, *z| z.* = try r.extArg(a, y);
+                 break :blk .{ .list = out };
+             },
+-            .t, .opaque_table => |t| .{ .tensor = .{ .ptr = try r.tensorAddr(t), .dtype = std.meta.stringToEnum(rp.DType, @tagName(t.dt)).?, .shape = t.shape, .stride = t.stride } },
++            .t, .opaque_table => |t| blk: {
++                var ptr = try r.tensorAddr(t);
++                if (x == .opaque_table) if (r.l2pf) |pf| {
++                    if (pf.gates) |gates| ptr = gates.resolve(ptr, r.rows);
++                };
++                break :blk .{ .tensor = .{ .ptr = ptr, .dtype = std.meta.stringToEnum(rp.DType, @tagName(t.dt)).?, .shape = t.shape, .stride = t.stride } };
++            },
+         };
+     }
+
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -288,6 +288,14 @@
+     return @intCast(try @import("sys").environment.value(u32, "TF_DSV41_PACK12", get("TF_DSV41_PACK12"), 0));
+ }
+
++pub fn matchF(get: Get) !bool {
++    const e = @import("sys").environment;
++    if (!try e.value(bool, "TF_DSV41_PACK12_L2PF_F", get("TF_DSV41_PACK12_L2PF_F"), false)) return false;
++    if (try pack12(get) & 1 == 0 or try e.value(u8, "TF_DSV41_L2PF", get("TF_DSV41_L2PF"), 0) == 0)
++        return error.InvalidEnvironment;
++    return true;
++}
++
+ /// The decode R1 set (ATTN_SPLIT=4 and seven switches at 1), or TF_DSV41_R1 (wins): R1 runs whole or not at all.
+ pub fn r1(get: Get) !bool {
+     if (get("TF_DSV41_R1")) |v| return @import("sys").environment.value(bool, "TF_DSV41_R1", v, false);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -35,7 +35,17 @@
+     wire = withSetting(wire, pack12_bit, try @import("serve_knobs.zig").pack12(&@import("serve_knobs.zig").env));
+     wire = withSetting(wire, 22, @intFromBool(try env.read(bool, "TF_DSV41_DENSE_K12_W8", false)));
+     wire = withSetting(wire, 24, @intCast(try env.read(u32, "TF_DSV41_L2PF_X_MB", 0)));
++    const match_f = try env.read(bool, "TF_DSV41_PACK12_L2PF_F", false);
++    wire = withSetting(wire, 32, @intFromBool(match_f));
+     try agree(plan, fitted.protocol(wire));
++    const knobs = @import("serve_knobs.zig");
++    if (match_f) {
++        try agree(plan, settingsWire(&knobs.env, 292, &.{
++            "TF_DSV41_L2PF",         "TF_DSV41_L2PF_ROWS",   "TF_DSV41_L2PF_MB", "TF_DSV41_ROUTER_SK",
++            "TF_DSV41_ROUTER_ROUND", "TF_DSV41_EXPERT_TOPP", "TF_DSV41_R1",      "TF_DSV41_ROUTER_WIDE",
++        }));
++        _ = try knobs.matchF(&knobs.env);
++    }
+     if (gap_flags != 0) try agree(plan, gapWire(&@import("serve_knobs.zig").env));
+     if (front != .off) try agree(plan, fs.settingsWire(&@import("serve_knobs.zig").env));
+ }
+@@ -45,6 +55,18 @@
+     var mine = identity;
+     mine[1] += 16 * @as(i64, pair) + 64 * @as(i64, learn) + 512 * @as(i64, rewrite) + 4096 * @as(i64, @intFromBool(full));
+     return mine;
++}
++
++/// Additional settings only after every rank enabled the same trial.
++fn settingsWire(get: *const fn ([]const u8) ?[]const u8, id: i64, names: []const []const u8) [2]i64 {
++    var h = std.hash.Wyhash.init(@intCast(id));
++    for (names) |name| {
++        const v = get(name);
++        h.update(if (v == null) "-" else "=");
++        h.update(v orelse "");
++        h.update("\x00");
++    }
++    return .{ id, @bitCast(h.final()) };
+ }
+
+ fn send(plan: *tp.planlink.PlanLink, peer: usize, words: []const i64, deadline: u64) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -185,6 +185,7 @@
+     .{ .name = "TF_DSV41_MARKOV_GPU", .scope = .metal, .kind = .flag, .forms = "0 or 1 (0 draws DSpark drafts on the host from each row's 64 best logits; default 1)" },
+     .{ .name = "TF_DSV41_MARKOV_TOPK", .scope = .metal, .kind = .u32, .max = 256, .forms = "0 (full-vocab GPU chain only) or 1 to 256 top-K candidates for filtered GPU Markov sampling (default 64)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
++    .{ .name = "TF_DSV41_PACK12_L2PF_F", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_DSV41_PACK12", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "router", "mhc", "both" }, .word_values = &.{ 0, 0, 1, 2, 3 }, .fold = true, .trim = " \t", .forms = "0 or off, router (its gates), mhc (its mixers) or both, also held in 12 bits, every value unchanged" },
+     .{ .name = "TF_DSV41_FRONT_SPLIT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "mhc", "wkv", "mhc,wkv", "wkv,mhc" }, .word_values = &.{ 0, 0, 2, 3, 5, 5 }, .fold = true, .trim = " \t", .forms = "0 or off, mhc, wkv, mhc,wkv or wkv,mhc" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+diff --git a/zig/tests/cuda/deepseek_v41/pack12_bits.zig b/zig/tests/cuda/deepseek_v41/pack12_bits.zig
+--- a/zig/tests/cuda/deepseek_v41/pack12_bits.zig
++++ b/zig/tests/cuda/deepseek_v41/pack12_bits.zig
+@@ -81,11 +81,17 @@
+     w: u64,
+     E: usize,
+
+-    /// The round's fused launch: selection, prune, kit weights, groups.
++    // Match block_wide.routerCfg for 1..16 rows. The extra narrow tiles require two warps.
++    // The packed kernel picks its own warp count only after the BF16 request passes rg.check.
++    fn tile(rows: usize) u32 {
++        var rt: u32 = R;
++        for (rg.rts ++ rg.narrow_extra_rts) |n| {
++            if (n >= rows) rt = @min(rt, n);
++        }
++        return rt;
++    }
++
+     fn go(g: Gate, o: dsv41.ops.Ops, rows: usize) !void {
+-        const rt = for (p12.row_tiles) |t| {
+-            if (t[0] >= rows) break t;
+-        } else unreachable;
+         const at = g.b.out.ptr;
+         const k: c_int = if (g.E == 384) 6 else 3;
+         const slots: usize = @intCast(k + 1);
+@@ -113,7 +119,7 @@
+             .maxm = @intCast(rows),
+             .group = 1,
+             .prune = .{ .topp = 0.9, .scale = 1.5, .min_k = 2, .drop = @intCast(g.E + 1), .on = 1 },
+-        }, rt[0], rt[1], 0, R * g.E, 128);
++        }, tile(rows), 2, 0, R * g.E, 128);
+     }
+ };
+
+@@ -177,7 +183,11 @@
+     defer gpa.free(p.bytes);
+     var twin = try b.add(plain, p.bytes, 0);
+     defer twin.free();
+-    for (1..R + 1) |rows| try b.compare(name, rows, rows <= 6 or rows == R, Gate{ .b = b, .w = plain.ptr, .E = w.len / D }, Gate.go);
++    for (1..R + 1) |rows| {
++        var probe: rg.Args = .{ .w = plain.ptr };
++        try check.expect(b.set.router(&probe, Gate.tile(rows)) != null and probe.w == twin.ptr, "pack12: {s} has no packed launch at {d} rows", .{ name, rows });
++        try b.compare(name, rows, rows <= 6 or rows == R, Gate{ .b = b, .w = plain.ptr, .E = w.len / D }, Gate.go);
++    }
+     check.pass("pack12: {s}: {d} of {d} bytes, {d} groups in BF16; logits, picks, weights and groups the same at 1 to 16 rows", .{ name, p.bytes.len, 2 * w.len, p.kept });
+ }
+
+@@ -214,8 +224,12 @@
+         for ([_]*cuda.DeviceBuffer{ &b.in, &b.out, &b.sweep, &b.bad }) |x| x.free();
+         b.s.deinit();
+     }
++    // ROUND would intercept both sides of the 9..16-row backbone comparison.
++    // Change only the diagnostic's private copies of the function table.
++    for (&b.f) |*f| f.router_round = null;
+     b.f[0].pack12 = null;
+     b.f[1].pack12 = &b.set;
++    std.debug.print("pack12-bits: narrow BF16 (2 warps) vs packed, ROUND disabled for this comparison\n", .{});
+     var prng = std.Random.DefaultPrng.init(0x7412);
+     const r = prng.random();
+     { // streams and partials in BF16, then coefficients, norms and biases in fp32

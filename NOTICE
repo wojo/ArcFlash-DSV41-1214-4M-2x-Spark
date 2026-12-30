@@ -1,4 +1,4 @@
-ArcFlash-DSV41-1214-4M-2x-Spark (v1.4.0)
+ArcFlash-DSV41-1214-4M-2x-Spark (v1.7-dev)
 Modifications Copyright 2026 Robert Wojciechowski (@wojo)
 Derived from DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks with TensorFold (Copyright 2026 MiaAI-Lab)
 
@@ -7,7 +7,7 @@ LICENSE). If you redistribute this project or a modified version of it, keep thi
 licenses/NOTICE.jayleaton) and state what you changed (Apache-2.0, section 4).
 
 ==============================================================================
-Project Modifications (wojo/ArcFlash-DSV41-1214-4M-2x-Spark v1.0.0..v1.4.0, 2026-12)
+Project Modifications (wojo/ArcFlash-DSV41-1214-4M-2x-Spark v1.0.0..v1.7-dev, 2026-12)
 ==============================================================================
 
 Built from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (v1.5.2..v1.6.1+, f8a3630..1035d447 & PRs #324/#325/#327/#331/#334/#338/#339/#340/#341/#342/#344),
@@ -15,10 +15,10 @@ updating the TensorFold engine base to ashhart/TensorFold @ 1ce28b9630b8 and com
 jayleaton's PF_8K kernel patch series (0001..0147) with ported MiaAI-Lab, PLI Labs, and
 TensorFold upstream patches (0148..0165, 0174..0179, 0182..0189, 0197..0200, 0204..0220,
 0236..0247, 0258..0259) and ArcFlash patches (0166..0173, 0180..0181, 0190..0196, 0201..0203,
-0221..0235, 0248..0257, 0260..0268) for a total of 268 patches.
+0221..0235, 0248..0257, 0260..0284) plus development patches 0285..0292 and 0294..0307, for 306 patches.
 
   - Updated zig/Dockerfile (with BuildKit support) to build ashhart/TensorFold @ 1ce28b9630b8
-    and apply zig/patches-upstream/0001..0268 + zig/pfdense-table.json.
+    and apply zig/patches-upstream (0001..0292 and 0294..0307) + zig/pfdense-table.json.
   - Included verbatim patches 0001..0147 from jayleaton/deepseek-v41-tensorfold-spark @ 5e5598003aba
     (verbatim upstream NOTICE preserved in licenses/NOTICE.jayleaton).
   - Ported MiaAI-Lab v1.5.2..v1.6.1+ overlay and community PRs onto 1ce28b9630b8 (0148..0165,
@@ -39,6 +39,41 @@ TensorFold upstream patches (0148..0165, 0174..0179, 0182..0189, 0197..0200, 020
   - Added ArcFlash v1.4.0 patches (0260..0268) for prefill, decode, Engram and split KV,
     including wide DSpark head scans and transposed expert kernels. Each preset enables
     the applicable controls and accepts explicit overrides.
+  - Added ArcFlash 0269..0284 for prefill and index layouts, decode, drafting and
+    multi-slot session replay (c4135f8, b5e9a03 and 36bad31).
+  - Adapted MiaAI-Lab contributions under the Apache License, Version 2.0.
+    Copyright 2026 MiaAI-Lab and contributors.
+    @volfco PRs #368, #365, #366 and #367 informed 0285..0288. PR #364 is
+    the source experiment for the independent X prefetch budget in 0291.
+    @npushkarev PRs #354 and #362 informed 0289 and 0290. PR #356 provided
+    the optional loop guard stop control. PR #361 was evaluated and excluded.
+    ArcFlash changes include CPU mask selection, rank and session compatibility,
+    fallback dispatch, bounded waits, shape guards, launcher integration and tests.
+    CREDITS.md identifies the source snapshots and commits.
+  - Added original Apache-2.0 changes in 0292 and 0294..0296. The packed diagnostic
+    and prefetch work build on the credited Mia #367 port. Cohorra and SmallTide
+    inspired the record experiment. No source or assets from them are distributed here.
+    The host tokenizer check follows TensorFold's existing core bound.
+    BeastLlama inspired an independent change to short image scheduling.
+    See CREDITS.md for the scope of these acknowledgments.
+  - Added two original Apache-2.0 research changes. 0297 extends the TensorFold
+    grammar window and the ArcFlash copy and template proposers. 0298 extends
+    the TensorFold index split and position exchange to eligible decode rows.
+    Existing XGrammar and CUDA dependencies retain their original notices.
+    These two patches distribute no new model, third-party source or CUDA binary.
+  - Adapted @volfco's MiaAI-Lab #371 and #370 under Apache-2.0 as 0299 and 0300.
+    These modify local candidate selection, parallel token choice and mHC stores.
+    The earlier @volfco and @npushkarev development credits remain in CREDITS.md.
+  - Integrated @mbicz's ArcFlash #1 for the quality preset and #2 as 0301 for
+    optional GB10 page sorting. Added compatibility checks and failure handling.
+    The three knapcio/ds41-fast headers in 0301 retain their MIT license.
+    Copyright (c) 2026 ds41-fast contributors. Keep LICENSE.ds41-fast from
+    zig/kernels/cuda/deepseek_v41/page_sort with any redistribution. The image
+    installs it in /opt/tensorfold/share/doc/tensorfold/.
+  - Added original Apache-2.0 trials 0302 through 0307 for target row
+    padding, bounded selection, draft reuse, token rewriting and prefill
+    scheduling. RAD v0.102.0 and BeastLlama v1.5.1 inspired the audit.
+    These changes include no source from either comparator.
   - Added 6 built-in presets (turbo/quality/rb-quality/sprint/balanced/strict), scripts/switch.sh,
     scripts/session_cache.py, unencrypted direct CX7 fabric sync, aot-needs.stamp caching,
     tools/vision/vision_proxy.py, and tools/capability_supplement.py.
@@ -51,7 +86,7 @@ TensorFold
   https://github.com/ashhart/TensorFold (commit 1ce28b9630b8)
   Copyright 2026 TensorFold contributors (including ashhart, hackenschere, ajbmachon, npushkarev, Joshua Warren).
   Apache License, Version 2.0.
-  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001..0268
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream (0001..0292 and 0294..0307)
   (Apache-2.0; code modified and quoted as diff context stays under its authors' license).
 
 jayleaton/deepseek-v41-tensorfold-spark (patches 0001..0147 & zig/pfdense-table.json)

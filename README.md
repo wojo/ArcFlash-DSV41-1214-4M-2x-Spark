@@ -1,4 +1,47 @@
-# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.6.1`)
+# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.7-dev`)
+
+## Unified 1.7 development build
+
+This candidate extends [ArcFlash-DSV41-1214-4M-2x-Spark `v1.6.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/36bad31b8f8447598755eded3dbd400ae613ef6d). It carries 306 patches in two ranges, `0001..0292` and `0294..0307`. Preserve the gap and apply the files in sorted order. Benchmark numbers below refer to earlier releases. The unified build still needs GB10 parity and timing checks.
+
+[Patch inventory](PATCHES.md#unified-17-additions) and [credits](CREDITS.md#unified-17-ports) document the new code. The default recipe hash is `6445bea52ff4`. Change one setting per restart on both ranks and keep the same `CALIB_FILE`, prompts and graph warmup for paired runs. All experimental switches default off. Use `TF_DSV41_` aliases or their short names directly.
+
+`PROFILE=quality` now resolves `ENGRAM_X8=auto` and `ENGRAM_OWN_PF=auto` from the local weight index. A plain `.engram.wkv.weight` mapping enables both plus the TP2 shard. Unknown, mixed, EXL3 and scaled mappings stay on the original loader. To reproduce the old control set `ENGRAM_X8=0 ENGRAM_OWN_PF=0 ENGRAM_X8_TP=0`. `rb-quality` retains its defaults.
+
+The optional `0302..0307` experiments share one build. All seven controls default to 0 and are set at service launch. Begin with every switch off. Recheck identical output, ordered index selections, memory and concurrent response gaps before enabling any combination. An active switch can have zero eligible windows.
+
+| Control | What changes |
+|---|---|
+| `VERIFY40=1` | Only 33 to 40 live target rows from the 48-row bucket on TP2 R1 EXL3 with LIN3 and a cap of at least 48. Draft depth and head thresholds stay fixed. |
+| `IDX_BLK8=1,2` | For paired L20 bounded selection, 1 uses cooperative maxima, 2 shares the dense load. Keep the score producer unchanged. Compare both ordered ID lists. |
+| `IDX_DIRECT=1` | Use native selection on budgeted score tiles in row mode with INDEX_BOUND=1. Compare each tiled merge with the original path. |
+| `COPY_CHAIN=1` | Extend a priced copy with a matching paid DSpark chain when the planner has room. Never schedule a second draft pass. |
+| `COPY_DOT=1` | With COPY_REWRITE=4, project a consistent rename to one verified dot-prefixed spelling. Missing request codecs or split IDs use the parent offer. |
+| `PREFILL_LONG_512=1 or PREFILL_PACE2=1` | Independently widen eligible concurrent long text reads to 512 rows or require two decode steps under a real queue with multiple decoders. Both retain the time debt. |
+| `GRAMMAR_COPY=0,1,2` | Under an active grammar, 1 checks priced copy drafts against the parent mask. 2 also offers templates for a single active stream. Requires drafts, grammar, lookup and copy drafting. |
+| `IDX_ROWS=0,1,2` | On TP2 with at least two configured slots and `INDEX_BOUND=1`, 1 splits long decode selection for 16 through 64 row buckets. 2 adds 6, 8 and 12. There are eight extra exchanges per eligible round. |
+| `ENGRAM_OFF_PLAN=1` | Only the fallback Linux reader pool uses the spare CPU mask. Check which reader backend is active. |
+| `GAP=1` | Move eligible scheduling work into the draft or head-graph interval. Check greedy and sampled output, copies, cancellations, joins and warm replay. |
+| `FRONT_SPLIT=off`, `mhc`, `wkv`, `mhc,wkv` | TP2 R1 EXL3 with `KV_NORM_STORE=1`. For `mhc` the launcher defaults to `MHC_DEFER_AT=off COEF_LATE=0`. For `wkv` it defaults to `QKV_COLS=0`. Explicit conflicts stop startup. |
+| `PACK12=off`, `router`, `mhc`, `both` | Add reversible mirrors for eligible BF16 weights. Count actual packed sites and check device readback. ROUND, wide, split-K and fused projection routes can bypass them. |
+| `DENSE_K12_W8=1` | Trial six-bit split-K on GB10. Require an independent token and logit comparison before adoption. |
+| `L2PF_X_MB=9`, `12` or `16` | Use whole MiB in 1..128 for X only with `L2PF=1`. Unset inherits `L2PF_MB`, normally 12. |
+| `PACK12_L2PF_F=1` | With `PACK12=router` or `both` and `L2PF=1`, prefetch the gate the router will consume. The bundled two-warp diagnostic always runs when selected. |
+| `DRAFT_TOPK=1` | Rank-local DSpark top 64 in two launches, followed by the original gather and Markov processing. Requires TP2 device drafts. |
+| `CHOOSE=par` | Parallelize the keyed sample choice on eligible rows. Default `serial`. Retain the host path for deferred cases. |
+| `PF_MHC_STORES=1` | Write aligned partials in wider stores. Applies to two-pass sites, including wide decode. Fused prompt sites are unchanged. |
+| `PAGE_SORT=1` | Classify 2 MiB pages during `ARENA=pack` boot. Check both rank logs for the outcome and account for extra startup time. |
+| `C1_TEMPLATE_DRAFT=1` | Use committed reply records for host-side proposals on one active stream. Requires drafts, lookup and copy drafting. The target still verifies every token. |
+| `VISION_CUT_IN=1` | Let a short admitted image finish ahead of long spare work. Requires the piece scheduler, at least two slots and zero oldest reserve. The global ending-first preset already does this. |
+| `LOOP_GUARD_STOP=1` | Requires `LOOP_GUARD=1`. Ends a reply when the loop guard fires. Keep off for output-equivalence tests. |
+
+The same development image includes the standalone TensorFold GPU checks. After the cluster is cleared for tests, use `tf-dsv41-test symbols` and `tf-dsv41-test pack12-bits` before serving. The second command compares packed and BF16 kernels on synthetic weights. Also pass raw weight slices for the checkpoint checks. These commands do not run at startup.
+
+Compare each front-split arm both to the normal preset and to `FRONT_SPLIT=off` with the same dependent settings. This separates the gain from disabling a competing optimization. Keep calibration inputs, prompts and session state controlled. Hardware validation is pending.
+
+The reliability change is active by default. The Engram gate now waits 60 seconds. Linux AIO and io_uring use a 45-second default per reap. Override the gate using `TF_DSV41_ENGRAM_WAIT_S` in `EXTRA_TF_ENV` when necessary. A positive override sets the reap limit to three quarters of that interval with a one-second minimum.
+
+## Published results through 1.6.1
 
 [![Follow @rwojo on X](https://img.shields.io/badge/Follow_%40rwojo_on_X-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/rwojo) [![GitHub @wojo](https://img.shields.io/badge/GitHub-%40wojo-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/wojo)
 

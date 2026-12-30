@@ -1,0 +1,289 @@
+Subject: [PATCH] ArcFlash 0307 Separate long prompt budgets and decode pacing for TensorFold 1ce28b9630b8
+Original scheduler extension inspired by BeastLlama v1.5.1. Both controls default off.
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -54,6 +54,9 @@
+         /// Wait for the backend's stream to finish the round's pieces when decoders are active (null: none),
+         /// so `piece_s` includes the GPU work that `step` would otherwise wait for.
+         sync: ?*const fn (ctx: *anyopaque) anyerror!void = null,
++        /// Post-admission queue snapshot and completed decode steps, both on the lane thread.
++        pressure_sample: ?*const fn (*anyopaque, bool, usize) void = null,
++        decoded: ?*const fn (*anyopaque) void = null,
+     };
+ };
+
+@@ -122,6 +125,7 @@
+         const why: Rounds.Wait = if (h.stale.load(.acquire)) .engine_unavailable else if (pressure.holds(h)) .memory_pressure else .engine_busy;
+         for (h.queued.items) |job| job.wait_reason = why;
+     }
++    const backlog = h.queued.items.len != 0;
+     h.unlock();
+     for (refused.items) |x| h.finish(x.job, .failed, x.why);
+     rd.vtable.admitted(rd.ctx) catch |e| {
+@@ -141,6 +145,11 @@
+         rd.vtable.began(rd.ctx, @intFromPtr(job), b.damaged);
+     }
+     // this round's pieces, a decode round of the streams decoding, then the prompts whose rows are in
++    var ready: usize = 0;
++    if (rd.vtable.pressure_sample) |sample| {
++        for (h.core.live.items) |s| ready += @intFromBool(!s.finished and !s.paused);
++        sample(rd.ctx, backlog, ready);
++    }
+     rd.vtable.plan(rd.ctx, &h.pieces, &h.finals) catch |e| {
+         ends.failed(h, e);
+         ends.failAll(h, h.words(e));
+@@ -228,6 +237,7 @@
+         };
+         if (h.trace) |t| t.end(&traced);
+         stepped = true;
++        if (ready != 0) if (rd.vtable.decoded) |notify| notify(rd.ctx);
+     }
+     if (!join and h.finals.items.len > 0) {
+         did = true;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 178, 97, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 180, 97, 39, 67 }, counts);
+     try check("TF_DSV41_IDX_BLK8", "2", true);
+     try check("TF_DSV41_IDX_BLK8", "3", false);
+     try check("TF_DSV41_VERIFY40", "1", true);
+@@ -61,6 +61,10 @@
+     try check("TF_DSV41_COPY_CHAIN", "2", false);
+     try check("TF_DSV41_COPY_DOT", "1", true);
+     try check("TF_DSV41_COPY_DOT", "2", false);
++    try check("TF_DSV41_PREFILL_LONG_512", "1", true);
++    try check("TF_DSV41_PREFILL_LONG_512", "2", false);
++    try check("TF_DSV41_PREFILL_PACE2", "1", true);
++    try check("TF_DSV41_PREFILL_PACE2", "2", false);
+     for ([_][]const u8{ "0", "1", " 1\t" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, true);
+     for ([_][]const u8{ "2", "yes", "on" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, true);
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -187,6 +187,8 @@
+     /// TF_DSV41_ENDING_FIRST: while a waiting prompt can end its reading within a round, no longer one gets rows beside it
+     ending_first: bool = false,
+     vision_cut_in: bool = false,
++    long_512: bool = false,
++    pace2: bool = false,
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     owe_alone: bool = true, // TF_DSV41_PREFILL_OWE_ALONE: charge solo reads against later decoders
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+@@ -206,6 +208,8 @@
+             if (v > 0 and (v < grid or v % grid != 0)) return error.BadSettings;
+             s.decode_rows = v;
+         }
++        s.long_512 = try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_LONG_512", false);
++        s.pace2 = try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_PACE2", false);
+         s.debt_bound = try @import("sys").environment.read(bool, "TF_DSV41_DEBT_BOUND", false);
+         if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
+             if (pct > 100) return error.BadSettings;
+@@ -335,6 +339,9 @@
+ pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+
+ pub const Counts = struct {
++    widened: u64 = 0,
++    paced: u64 = 0,
++    queued_multi: u64 = 0,
+     long_waits: u64 = 0,
+     mem_waits: u64 = 0,
+     pool_waits: u64 = 0,
+@@ -385,6 +392,10 @@
+     gpa: std.mem.Allocator,
+     s: Settings,
+     fair: Fairness,
++    backlog: bool = false,
++    ready: usize = 0,
++    gap: u2 = 2,
++    last_bulk: ?usize = null,
+     beside: bool = false, // a stream was writing when this round's pieces were planned
+     seqs: std.ArrayList(Seq) = .empty, // the requests in the slots, in admission order
+     rows_now: ?u64 = null, // the rows of the last prefill round (adaptive rows)
+@@ -536,18 +547,46 @@
+         return false;
+     }
+
++    /// Captured under the admission lock, consumed on the lane owner. An
++    /// already admitted reader does not imply an external queue.
++    pub fn traffic(p: *Planner, backlog: bool, ready: usize) void {
++        p.backlog = backlog;
++        p.ready = ready;
++    }
++
++    pub fn completed(p: *Planner) void {
++        if (p.gap < 2) p.gap += 1;
++    }
++
++    /// Preserve the short path, replay hits, marks, vision turns and any
++    /// oldest-reader reservation. A long read is measured after prefix reuse.
++    fn bulk(p: *const Planner, readers: []const *Seq) bool {
++        if (readers.len == 0 or p.s.oldest_pct != 0 or p.image_deferred != null or p.put_off >= most_put_off) return false;
++        for (readers) |x| {
++            if (x.image or x.damaged or x.n -| x.cached <= 24 * 1024 or
++                x.n - 1 - x.done <= @max(p.s.short, 512) or x.target() - x.done < 512) return false;
++        }
++        return true;
++    }
++
+     /// This round's pieces (`out`, in order) and the requests whose prompts are in (`finals`); `mem` for adaptive rows.
+     pub fn plan(p: *Planner, mem: ?Meminfo, out: *std.ArrayList(Piece), finals: *std.ArrayList(usize)) !void {
+         out.clearRetainingCapacity();
+         finals.clearRetainingCapacity();
+-        var decoding = false;
+-        for (p.seqs.items) |x| decoding = decoding or x.decoding;
++        var decoders: usize = 0;
++        for (p.seqs.items) |x| decoders += @intFromBool(x.decoding);
++        const decoding = decoders != 0;
+         p.beside = decoding;
+-        const allow = p.fair.allow(decoding);
++        var allow = p.fair.allow(decoding);
+         var waiting: std.ArrayList(*Seq) = .empty;
+         defer waiting.deinit(p.gpa);
+         for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
+         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
++        const room = budget;
++        if (!decoding) {
++            p.last_bulk = null;
++            p.gap = 2;
++        }
+         if (decoding and p.s.decode_rows > 0) budget = @min(budget, p.s.decode_rows);
+         std.mem.sort(*Seq, waiting.items, {}, struct {
+             fn less(_: void, a: *Seq, b: *Seq) bool {
+@@ -556,6 +595,23 @@
+                 return la < lb or (la == lb and a.submitted < b.submitted);
+             }
+         }.less);
++        const long_turn = (p.s.long_512 or p.s.pace2) and decoding and p.bulk(waiting.items);
++        if (long_turn and p.s.pace2 and p.backlog and p.ready >= 2 and decoders >= 2) {
++            p.counts.queued_multi += 1;
++            // Never borrow against the measured time debt. Only defer a turn
++            // that the stock policy would actually have granted.
++            if (allow and p.gap < 2) {
++                p.counts.paced += 1;
++                allow = false;
++            }
++        }
++        if (long_turn and allow and p.s.long_512 and room >= 512 and budget < 512) {
++            const first = waiting.items[0];
++            if (first.done % 128 == 0 and pieceBudget(first.target() - first.done, 512, p.s.even_rows) == 512) {
++                budget = 512;
++                p.counts.widened += 1;
++            }
++        }
+         // Reserve a minimum for the oldest prompt when eligible (TF_DSV41_PREFILL_OLDEST_PCT).
+         // Spend slack on the usual shortest-first pass, including on that arrival itself.
+         var oldest: ?*Seq = null;
+@@ -618,6 +674,10 @@
+             x.done = end;
+             if (save) x.save_at = null;
+         }
++        if (p.s.pace2 and long_turn and out.items.len != 0) {
++            p.last_bulk = out.items[0].key;
++            p.gap = 0;
++        }
+         // Only its own rows clear the count. A round without a turn to read, or without a row for anybody, neither counts nor clears.
+         if (senior) |key| {
+             const got = for (out.items) |x| {
+@@ -660,6 +720,10 @@
+
+     /// A request left the slots (finished, cancelled, failed).
+     pub fn ended(p: *Planner, key: usize) void {
++        if (p.last_bulk == key) {
++            p.last_bulk = null;
++            p.gap = 2;
++        }
+         _ = p.mem_since.remove(key);
+         for (p.seqs.items, 0..) |x, i| if (x.key == key) {
+             if (p.image_deferred == key) p.image_deferred = null;
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -36,6 +36,9 @@
+     }
+
+     pub fn deinit(h: *SchedHost) void {
++        const c = h.p.counts;
++        if (h.p.s.long_512 or h.p.s.pace2)
++            std.log.scoped(.dsv41).info("concurrent prefill widened={d} paced={d} queued_multi={d}", .{ c.widened, c.paced, c.queued_multi });
+         h.p.deinit();
+         h.round.deinit(h.gpa);
+         h.admits.deinit(h.gpa);
+@@ -60,8 +63,24 @@
+         return s;
+     }
+
++    const stock: api.Rounds.VTable = .{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync };
++    const paced = blk: {
++        var v = stock;
++        v.pressure_sample = sample;
++        v.decoded = decoded;
++        break :blk v;
++    };
++
+     pub fn rounds(h: *SchedHost) api.Rounds {
+-        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync } };
++        return .{ .ctx = h, .vtable = if (h.p.s.pace2) &paced else &stock };
++    }
++
++    fn sample(ctx: *anyopaque, backlog: bool, ready: usize) void {
++        self(ctx).p.traffic(backlog, ready);
++    }
++
++    fn decoded(ctx: *anyopaque) void {
++        self(ctx).p.completed();
+     }
+
+     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -63,7 +63,29 @@
+     wire = withSetting(wire, 51, @intFromBool(copy_chain));
+     const copy_dot = try env.read(bool, "TF_DSV41_COPY_DOT", false);
+     wire = withSetting(wire, 52, @intFromBool(copy_dot));
++    const prefill_long_512 = try env.read(bool, "TF_DSV41_PREFILL_LONG_512", false);
++    wire = withSetting(wire, 53, @intFromBool(prefill_long_512));
++    const prefill_pace2 = try env.read(bool, "TF_DSV41_PREFILL_PACE2", false);
++    wire = withSetting(wire, 54, @intFromBool(prefill_pace2));
+     try agree(plan, fitted.protocol(wire));
++    if (prefill_long_512 or prefill_pace2) try agree(plan, settingsWire(&trialRaw, 307, &.{
++        "TF_DSV41_PREFILL_PIECES",
++        "TF_DSV41_OWN_PREFILL",
++        "TF_DSV41_PROMPT_TAIL",
++        "TF_DSV41_PREFILL_DECODE_ROWS",
++        "TF_DSV41_PREFILL_EVEN_ROWS",
++        "TF_DSV41_BATCH_SHORT",
++        "TF_DSV41_PREFILL_SHARE",
++        "TF_DSV41_PREFILL_OLDEST_PCT",
++        "TF_DSV41_PREFILL_CONCURRENT",
++        "TF_DSV41_LONG_PROMPT",
++        "TF_DSV41_SLOTS",
++        "TF_DSV41_VISION_CUT_IN",
++        "TF_DSV41_ENDING_FIRST",
++        "TF_DSV41_DEBT_BOUND",
++        "TF_DSV41_PREFILL_OWE_ALONE",
++        "TF_DSV41_PIECES_FLOOR",
++    }));
+     if (copy_dot) try agree(plan, settingsWire(&trialRaw, 306, &.{
+         "TF_DSV41_DRAFTS",
+         "TF_DSV41_LOOKUP",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -91,6 +91,8 @@
+     .{ .name = "TF_DSV41_IDX_DIRECT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (native selection on bounded decode tiles over the index budget, default 0)" },
+     .{ .name = "TF_DSV41_COPY_CHAIN", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (reuse a matching paid DSpark suffix after a priced copy, default 0)" },
+     .{ .name = "TF_DSV41_COPY_DOT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (project verified identifier renames to dot-prefixed members, default 0)" },
++    .{ .name = "TF_DSV41_PREFILL_LONG_512", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (allow 512-row bulk reads for long concurrent text prompts, default 0)" },
++    .{ .name = "TF_DSV41_PREFILL_PACE2", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (two decode steps between long reads under backlog, default 0)" },
+     .{ .name = "TF_DSV41_PAGE_SORT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (sort 2 MiB VMM physical pages by kind during TF_DSV41_ARENA=pack weight load; default 0)" },
+     .{ .name = "TF_DSV41_IX_WP_KERNEL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the search's head weights by our own kernel for 2-12 rows where cuBLASLt sums in one chain, cuBLASLt elsewhere; default 0)" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

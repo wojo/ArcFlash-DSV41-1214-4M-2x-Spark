@@ -1,0 +1,62 @@
+Subject: [PATCH] ArcFlash 0295 bound host tokenizer IDs before sizing for TensorFold 1ce28b9630b8
+ArcFlash original changes. Apache-2.0. Based on the 36bad31 + 0285..0291 development series.
+Independent check for the family reader. The pinned core already has an ID ceiling.
+
+diff --git a/zig/src/families/deepseek_v41/serve/tokenizer.zig b/zig/src/families/deepseek_v41/serve/tokenizer.zig
+--- a/zig/src/families/deepseek_v41/serve/tokenizer.zig
++++ b/zig/src/families/deepseek_v41/serve/tokenizer.zig
+@@ -8,6 +8,12 @@
+
+ /// The 32-bit id of a token; ids past the vocabulary decode to nothing (as ``tokenizers`` skips unknown ids).
+ pub const Id = u32;
++
++// Match core/tokenizer/model.zig before computing the length of the dense tables.
++fn checkedId(value: std.json.Value) Error!Id {
++    if (value != .integer or value.integer < 0 or value.integer > 0xffffff) return error.InvalidTokenizer;
++    return @intCast(value.integer);
++}
+
+ /// A byte the vocabulary has no token for.
+ pub const missing: Id = std.math.maxInt(Id) - 1;
+@@ -180,12 +186,13 @@
+         var size: usize = 0;
+         var it = vocab.object.iterator();
+         while (it.next()) |e| {
+-            if (e.value_ptr.* != .integer or e.value_ptr.integer < 0) return error.InvalidTokenizer;
+-            size = @max(size, @as(usize, @intCast(e.value_ptr.integer)) + 1);
++            size = @max(size, @as(usize, try checkedId(e.value_ptr.*)) + 1);
+         }
+         for (added.array.items) |x| {
+-            const id = (x.object.get("id") orelse return error.InvalidTokenizer).integer;
+-            size = @max(size, @as(usize, @intCast(id)) + 1);
++            if (x != .object or (x.object.get("content") orelse return error.InvalidTokenizer) != .string)
++                return error.InvalidTokenizer;
++            const id = try checkedId(x.object.get("id") orelse return error.InvalidTokenizer);
++            size = @max(size, @as(usize, id) + 1);
+         }
+         const strings = try a.alloc([]const u8, size);
+         @memset(strings, "");
+@@ -437,6 +444,23 @@
+
+ pub const Encoder = encoder.Encoder;
+
++test "batch2 tokenizer checks the dense ID limit before table allocation" {
++    const t = std.testing;
++    try t.expectEqual(@as(Id, 0xffffff), try checkedId(.{ .integer = 0xffffff }));
++    const model = "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[]},\"added_tokens\":";
++    inline for (.{ "-1", "1.5", "\"1\"", "true", "null", "16777216", "4294967295", "9223372036854775807" }) |bad| {
++        try t.expectError(error.InvalidTokenizer, Tokenizer.parse(t.allocator, "{\"model\":{\"vocab\":{\"a\":" ++ bad ++ "},\"merges\":[]}}"));
++        try t.expectError(error.InvalidTokenizer, Tokenizer.parse(t.allocator, model ++ "[{\"content\":\"b\",\"id\":" ++ bad ++ "}]}"));
++    }
++    inline for (.{ "false", "{}", "{\"id\":1}", "{\"id\":1,\"content\":0}", "{\"content\":\"b\"}" }) |bad| {
++        try t.expectError(error.InvalidTokenizer, Tokenizer.parse(t.allocator, model ++ "[" ++ bad ++ "]}"));
++    }
++    const valid = try Tokenizer.parse(t.allocator, model ++ "[{\"id\":31,\"content\":\"b\"}]}");
++    defer valid.deinit();
++    try t.expectEqual(@as(usize, 32), valid.strings.len);
++    try t.expectEqualStrings("b", valid.strings[31]);
++}
++
+ test "byte-level BPE with merges in rank order, added tokens in two passes, and decode" {
+     const json =
+         \\{"added_tokens":[{"id":9,"content":"<s>","special":true,"normalized":false},{"id":10,"content":"<u>","special":false,"normalized":true}],

@@ -1,0 +1,379 @@
+Subject: [PATCH] ArcFlash 0303 Reduce eight-key blocks cooperatively in the CUDA selector for TensorFold 1ce28b9630b8
+Original CUDA extension to the TensorFold block selector. RAD v0.102.0 inspired the audit. Default off.
+
+diff --git a/zig/kernels/cuda/deepseek_v41/topk_b.cu b/zig/kernels/cuda/deepseek_v41/topk_b.cu
+--- a/zig/kernels/cuda/deepseek_v41/topk_b.cu
++++ b/zig/kernels/cuda/deepseek_v41/topk_b.cu
+@@ -12,10 +12,32 @@
+
+ namespace dsv41_topk {
+
+-template <bool Stream>
++// Eight lanes read neighboring keys. The image encoder canonicalizes signed zero and NaN.
++// All 32 lanes execute each shuffle, even if only one block in the warp is visible.
++__device__ __forceinline__ void put_block8(uint32_t* dst, int i, int p, int visible, float raw) {
++    const float v = p < visible ? raw : -INFINITY;
++    float m = v;
++    // Preserve the serial operation order for exceptional inputs, including signaling NaNs.
++    // Every group in the warp takes the same branch. Both branches use the one original load.
++    if (__any_sync(FULL, (__float_as_int(v) & 0x7fffffff) > 0x7f800000)) {
++#pragma unroll
++        for (int j = 1; j < 8; ++j) m = fmaxf(m, __shfl_sync(FULL, v, j, 8));
++    } else {
++#pragma unroll
++        for (int d = 4; d != 0; d >>= 1) m = fmaxf(m, __shfl_down_sync(FULL, m, d, 8));
++    }
++    if ((i & 7) == 0) {
++        if ((p >> 3) == ((visible - 1) >> 3)) m = INFINITY;
++        dst[i >> 3] = p < visible ? image(m) : 0u;
++    }
++}
++
++// Pass 0 uses the original reader. Pass 1 caches block images in the separate candidate cluster.
++// Pass 2 produces them during the dense cluster's first load. Pass 3 selects from those same images.
++template <bool Stream, int Pass = 0>
+ __device__ __forceinline__ void select_b(const Args& a, uint32_t* img) {
+     cg::cluster_group cl = cg::this_cluster();
+-    const Job J = blockIdx.z == 0 ? a.job[0] : a.job[1];        // (no dynamic indexing: no local memory)
++    const Job J = Pass == 3 || blockIdx.z != 0 ? a.job[1] : a.job[0];        // (no dynamic indexing: no local memory)
+     const int CL = static_cast<int>(cl.num_blocks()), rank = static_cast<int>(cl.block_rank());
+     const int r = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
+     __shared__ int hist[2][256];
+@@ -30,6 +52,15 @@
+     const int B = J.mode == 0 ? min(J.nk, max(nvis, J.k))
+                 : J.mode == 2 ? min(J.nk, max(0, (nvis + a.bs - 1) / a.bs))
+                               : J.nk;
++    if constexpr (Pass == 1 || Pass == 3) {
++        // Every visible block has a nonzero image. When they all fit, the radix walk emits 0..B-1.
++        // The host admits this branch only for mode 2 with no count pointer. B is cluster-uniform.
++        if (B <= J.k) {
++            int* out = J.out + static_cast<long long>(r) * J.os;
++            for (int i = rank * NT + tid; i < J.k; i += CL * NT) out[i] = i < B ? i : -1;
++            return;
++        }
++    }
+     const int SL = NT * J.ept, lo = rank * SL, n = max(0, min(SL, B - lo));
+     const int nr = (n + NT - 1) / NT * NT;                       // the warp-collective loops' end (<= SL)
+     if (rank == 0 && tid == 0 && J.cnt) J.cnt[r] = 0;            // before the first cluster barrier (release)
+@@ -55,11 +86,32 @@
+         }
+         return u;
+     };
+-    if (!Stream) {
+-        for (int i = tid; i < nr; i += NT) img[i] = at(i);       // images, coalesced
+-        __syncthreads();
+-    }
+-    auto img_at = [&](int i) -> uint32_t { return Stream ? at(i) : img[i]; };
++    auto both = [&](int i) -> uint32_t {
++        const int p = lo + i;
++        const float v = i < n ? srow[p] : -INFINITY;
++        // In a fused cluster the dense slice has exactly eight times the candidate slice's capacity.
++        if (nvis > 8 * a.job[1].k) put_block8(img + (Stream ? 0 : SL), i, p, nvis, v);
++        return i < n ? image(v) : 0u;
++    };
++    if constexpr (!Stream) {
++        if constexpr (Pass == 1) {
++            for (int i = tid; i < nr * 8; i += NT) {
++                const int p = 8 * lo + i;
++                const float v = i < 8 * n && p < nvis ? srow[p] : -INFINITY;
++                put_block8(img, i, p, nvis, v);
++            }
++        } else if constexpr (Pass == 2) {
++            for (int i = tid; i < nr; i += NT) img[i] = both(i);
++        } else if constexpr (Pass == 0) {
++            for (int i = tid; i < nr; i += NT) img[i] = at(i);
++        }
++        __syncthreads();
++    }
++    auto img_at = [&](int i) -> uint32_t {
++        // A partial dense tile seeds just the visible groups, never the rest of a candidate CTA.
++        if constexpr (Pass == 3) return i < n ? img[i] : 0u;
++        return Stream ? at(i) : img[i];
++    };
+     uint32_t prefix = 0, pmask = 0;
+     int above = 0, quota_mode = 0;                               // 0: every match selected; 1: equal images capped
+     for (int p = 0; p < 4; ++p) {
+@@ -68,7 +120,7 @@
+         __syncthreads();
+         const int shift = 24 - 8 * p;
+         for (int i0 = 0; i0 < nr; i0 += NT) {
+-            const uint32_t v = img_at(i0 + tid);
++            const uint32_t v = Stream && Pass == 2 && p == 0 ? both(i0 + tid) : img_at(i0 + tid);
+             const bool m = v != 0 && (v & pmask) == prefix;
+             const unsigned act = __ballot_sync(FULL, m);
+             if (m) {
+@@ -195,4 +247,27 @@
+     select_b<true>(a, nullptr);
+ }
+
++template <bool Stream, bool Fused>
++__device__ __forceinline__ void block8(const Args& a, uint32_t* img) {
++    if constexpr (Fused) {
++        select_b<Stream, 2>(a, img);
++        cg::this_cluster().sync();
++        select_b<false, 3>(a, img + (Stream ? 0 : NT * a.job[0].ept));
++    } else if (blockIdx.z == 1) {
++        select_b<false, 1>(a, img);
++    } else {
++        select_b<Stream>(a, img);
++    }
++}
++
++#define DSV41_BLOCK8(symbol, stream, fuse)                                     \
++    extern "C" __global__ void __launch_bounds__(NT, 1) symbol(Args a) {       \
++        extern __shared__ uint32_t scratch8[];                                \
++        block8<stream, fuse>(a, scratch8);                                         \
++    }
++DSV41_BLOCK8(dsv41_blk8_cache, false, false)
++DSV41_BLOCK8(dsv41_blk8_cache_stream, true, false)
++DSV41_BLOCK8(dsv41_blk8_fuse, false, true)
++DSV41_BLOCK8(dsv41_blk8_fuse_stream, true, true)
++#undef DSV41_BLOCK8
+ }  // namespace dsv41_topk
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -104,4 +104,8 @@
+     pending("dsv41_x3ld_epi", "dsv41_mix8_dnb_2_2_16", 128, 0, 1, false),
+     pending("dsv41_x3ld_epi", "dsv41_mix8_guf_2_2_10", 128, 0, 1, false),
+     pending("dsv41_x3ld_epi", "dsv41_mix8_guf_2_2_16", 128, 0, 1, false),
++    pending("dsv41_topk_b", "dsv41_blk8_cache", 512, 63488, 8, true),
++    pending("dsv41_topk_b", "dsv41_blk8_cache_stream", 512, 67584, 8, true),
++    pending("dsv41_topk_b", "dsv41_blk8_fuse", 512, 73728, 8, true),
++    pending("dsv41_topk_b", "dsv41_blk8_fuse_stream", 512, 65536, 8, true),
+ };
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -136,6 +136,11 @@
+     @import("catalog_geometry.zig").operators(ops);
+     try ops.installWideHead(m[23], 262144);
+     @import("catalog_geometry.zig").operators(ops);
++    // Include both trial symbol sets in the offline recording even with serving defaults.
++    for ([_]u32{ 1, 2 }) |mode| {
++        ops.blk8 = try dk.ops.block8.Set.load(m[29], 262144, mode);
++        @import("catalog_geometry.zig").operators(ops);
++    }
+     @import("catalog_geometry.zig").pack12(try dk.pack12.Functions.resolve(m[11], m[9]));
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -18,6 +18,10 @@
+     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+     note(f.topk_b, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+     note(f.topk_b_stream, o.topk.NT, 0, o.topk.MAXCL);
++    if (f.blk8) |set| {
++        note(set.cached, o.topk.NT, o.topk.smem(if (set.fused) 36 else 31), o.topk.MAXCL);
++        note(set.streamed, o.topk.NT, o.topk.smem(if (set.fused) 32 else 33), o.topk.MAXCL);
++    }
+     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
+     note(f.mhc_coef, o.mhc.NT, 0, 1);
+     if (f.mhc_proj_coef) |fun| note(fun, o.mhc.NT, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 175, 96, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 175, 97, 39, 67 }, counts);
++    try check("TF_DSV41_IDX_BLK8", "2", true);
++    try check("TF_DSV41_IDX_BLK8", "3", false);
+     try check("TF_DSV41_VERIFY40", "1", true);
+     try check("TF_DSV41_VERIFY40", "2", false);
+     for ([_][]const u8{ "0", "1", " 1\t" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, true);
+diff --git a/zig/src/families/deepseek_v41/kernels_block8.zig b/zig/src/families/deepseek_v41/kernels_block8.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_block8.zig
+@@ -0,0 +1,99 @@
++//! L20 bounded decode only. Both paths consume the original contiguous scores and produce both ordered results.
++const std = @import("std");
++const cuda = @import("cuda");
++const topk = @import("kernels_shapes.zig").topk;
++
++pub const Set = struct {
++    fused: bool,
++    cached: cuda.Function,
++    streamed: cuda.Function,
++
++    pub fn load(m: cuda.Module, optin: u32, mode: u32) !?Set {
++        if (mode == 0) return null;
++        if (mode > 2) return error.InvalidEnvironment;
++        const which: usize = if (mode == 2) 2 else 0;
++        const names = [_][:0]const u8{ "dsv41_blk8_cache", "dsv41_blk8_cache_stream", "dsv41_blk8_fuse", "dsv41_blk8_fuse_stream" };
++        const max_ept = [_]usize{ 31, 33, 36, 32 };
++        var fun: [2]cuda.Function = undefined;
++        for (&fun, which..) |*f, i| {
++            f.* = try m.function(names[i]);
++            if (!try cuda.qlinear.block.experts.fitShared(f.*, names[i], topk.smem(max_ept[i]), optin))
++                return error.SharedMemoryTooSmall;
++        }
++        return .{ .fused = mode == 2, .cached = fun[0], .streamed = fun[1] };
++    }
++};
++
++pub const Plan = struct {
++    args: topk.Args,
++    stream: bool,
++    shared: u32,
++    z: usize,
++};
++
++/// Require the actual paired ABI. Leave explicit streaming, prefill, reindex, single jobs and short clusters alone.
++pub fn plan(a: topk.Args, jobs: usize, r: usize, cl: usize, ept: usize, kind: topk.Kind, fused: bool) ?Plan {
++    if (kind != .bound or jobs != 2 or r == 0 or r > 64 or cl != 8 or a.pos == 0 or a.ratio != 1 or a.bs != 8) return null;
++    const d = a.job[0];
++    const b = a.job[1];
++    if (d.mode != 0 or b.mode != 2 or d.k != 512 or b.k != 2048 or d.nk <= 16384 or d.nk > 1048576 or
++        b.nk != @divTrunc(d.nk + 7, 8) or d.s == 0 or b.s != d.s or b.ss != d.ss or d.ss < d.nk or
++        d.cand != 0 or b.cand != 0 or b.cnt != 0 or d.out == 0 or b.out == 0 or b.out == d.out or
++        d.os < d.k or b.os < b.k or d.ept < 1 or d.ept != ept or b.ept < 1 or b.ept > 33 or b.ept > ept or
++        d.ept > 257 or d.ept * 4096 < d.nk or b.ept * 4096 < b.nk) return null;
++    const stream = ept > topk.MAXEPT;
++    if (!fused) {
++        const cap: usize = if (stream) @intCast(b.ept) else ept;
++        return .{ .args = a, .stream = stream, .shared = topk.smem(cap), .z = 2 };
++    }
++    // The same CTA owns the source keys and their groups of eight. Both partitions remain monotone,
++    // so quota ties still select the smallest key indices. Avoid rounding the group count up to odd.
++    const per: usize = (@as(usize, @intCast(b.nk)) + 4095) / 4096;
++    if (per > 32 or (!stream and per > 4)) return null;
++    var adjusted = a;
++    adjusted.job[0].ept = @intCast(8 * per);
++    adjusted.job[1].ept = @intCast(per);
++    return .{ .args = adjusted, .stream = stream, .shared = topk.smem(if (stream) per else 9 * per), .z = 1 };
++}
++
++test "IDX_BLK8 fits all paired partitions through one million keys and excludes unrelated jobs" {
++    const t = std.testing;
++    var a: topk.Args = .{ .pos = 8, .pos64 = 1, .ratio = 1, .bs = 8, .job = .{
++        .{ .s = 512, .ss = 1048576, .out = 4, .os = 512, .k = 512, .mode = 0, .cnt = 12 },
++        .{ .s = 512, .ss = 1048576, .out = 16, .os = 2048, .k = 2048, .mode = 2 },
++    } };
++    for (16385..1048577) |n| {
++        const d = &a.job[0];
++        const b = &a.job[1];
++        d.nk = @intCast(n);
++        b.nk = @intCast((n + 7) / 8);
++        const ept = ((n + 4095) / 4096) | 1;
++        d.ept = @intCast(ept);
++        b.ept = @intCast((((n + 7) / 8 + 4095) / 4096) | 1);
++        const cache = plan(a, 2, 40, 8, ept, .bound, false).?;
++        const f = plan(a, 2, 40, 8, ept, .bound, true).?;
++        try t.expect(cache.z == 2 and cache.shared <= 67584 and f.z == 1 and f.shared <= 73728);
++        try t.expect(f.args.job[1].ept * 8 == f.args.job[0].ept and f.args.job[0].ept * 4096 >= n);
++        try t.expect(cache.stream == f.stream and f.stream == (n > 126976));
++    }
++    try t.expect(plan(a, 2, 65, 8, 257, .bound, true) == null);
++    try t.expect(plan(a, 1, 40, 8, 257, .bound, false) == null);
++    try t.expect(plan(a, 2, 40, 4, 257, .bound, false) == null);
++    try t.expect(plan(a, 2, 40, 8, 257, .stream, true) == null);
++    try t.expect(plan(a, 2, 40, 8, 257, .served, true) == null);
++    for (0..9) |j| {
++        var bad = a;
++        switch (j) {
++            0 => bad.job[1].cnt = 128,
++            1 => bad.job[0].mode = 3,
++            2 => bad.job[1].s = 64,
++            3 => bad.job[1].ss -= 1,
++            4 => bad.bs = 4,
++            5 => bad.job[1].nk -= 1,
++            6 => bad.job[1].ept = 1,
++            7 => bad.job[0].k = 0,
++            else => bad.job[1].out = bad.job[0].out,
++        }
++        try t.expect(plan(bad, 2, 40, 8, 257, .bound, true) == null);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -20,6 +20,7 @@
+ pub const Error = shapes.Error;
+ pub const attn = shapes.attn;
+ pub const topk = shapes.topk;
++pub const block8 = @import("kernels_block8.zig");
+ pub const mhc = shapes.mhc;
+ pub const mhc_pf = shapes.mhc_pf;
+ pub const rg = shapes.rg;
+@@ -52,6 +53,7 @@
+     /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk) and its stream twin past MAXEPT
+     topk_b: cuda.Function,
+     topk_b_stream: cuda.Function,
++    blk8: ?block8.Set = null,
+     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
+     mhc_coef: cuda.Function,
+     mhc_proj_coef: ?cuda.Function = null,
+@@ -163,6 +165,7 @@
+         f.topk_b = try m_topk_b.function(topk.symbol_b);
+         if (!try fitShared(f.topk_b, topk.symbol_b, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+         f.topk_b_stream = try m_topk_b.function(topk.symbol_stream);
++        f.blk8 = try block8.Set.load(m_topk_b, optin, try @import("sys").environment.read(u32, "TF_DSV41_IDX_BLK8", 0));
+         inline for (.{ false, true }, 0..) |tail, ti| inline for (0..mhc.instances.len) |i| {
+             f.mhc[ti][i] = try m_mhc.function(mhc.symbol(i, tail));
+         };
+@@ -435,6 +438,12 @@
+     pub fn topK(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize, kind: topk.Kind) !void {
+         const run = topk.kernel(kind, ept) orelse return error.Shape;
+         if (R < 1 or jobs < 1 or jobs > 2 or CL < 1 or CL > topk.MAXCL) return error.Shape;
++        if (o.f.blk8) |set| if (block8.plan(a, jobs, R, CL, ept, kind, set.fused)) |p| {
++            var packed_args: cuda.Args = .{};
++            packed_args.add(p.args);
++            const fun = if (p.stream) set.streamed else set.cached;
++            return o.go(fun, .{ CL, R, p.z }, topk.NT, p.shared, .{ .x = dim(CL) }, &packed_args);
++        };
+         const f = switch (run) {
+             .served => o.f.topk,
+             .bound => o.f.topk_b,
+@@ -785,3 +794,7 @@
+         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&MhcLaunch.args));
+     };
+ }
++
++test {
++    _ = block8;
++}
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -55,7 +55,25 @@
+     wire = withSetting(wire, 43, @intFromBool(sort_pages));
+     const verify40 = try env.read(bool, "TF_DSV41_VERIFY40", false);
+     wire = withSetting(wire, 44, @intFromBool(verify40));
++    const idx_blk8 = try env.read(u32, "TF_DSV41_IDX_BLK8", 0);
++    wire = withSetting(wire, 45, @intCast(idx_blk8)); // bits 45 and 46
+     try agree(plan, fitted.protocol(wire));
++    if (idx_blk8 != 0) try agree(plan, settingsWire(&trialRaw, 303, &.{
++        "TF_DSV41_INDEX_BOUND",
++        "TF_DSV41_INDEX_BUDGET_MIB",
++        "TF_DSV41_IDX_ROWS",
++        "TF_DSV41_IDX_IOTA",
++        "TF_DSV41_INDEX_TP_SHARD",
++        "TF_DSV41_IDX_SPLIT",
++        "TF_DSV41_CONTEXT",
++        "TF_DSV41_SLOTS",
++        "TF_DSV41_ROWS_CAP",
++        "TF_DSV41_GRAPH_BUCKET",
++        "TF_DSV41_GRAPH_BUCKET_GROW",
++        "TF_DSV41_GRAPH_ROWS_MAX",
++        "TF_DSV41_SEARCH_FIRST",
++        "TF_DSV41_BRANCHES",
++    }));
+     if (verify40) try agree(plan, settingsWire(&trialRaw, 302, &.{
+         "TF_DSV41_R1",
+         "TF_DSV41_LIN2",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -95,6 +95,7 @@
+     .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_HISTORY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_IDX_BLK8", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 cache eight-key maxima, 2 fuse with the dense selector" },
+     .{ .name = "TF_DSV41_IDX_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 split long decode buckets 16..64, 2 include 6/8/12" },
+     .{ .name = "TF_DSV41_IDX_SPLIT", .scope = .dsv41, .kind = .word, .trim = " \t", .ignore_case = true, .words = &.{ "0", "off", "auto", "1", "on" }, .forms = "0, off, auto, 1 or on, in any case (unset or blank: off)" },
+     .{ .name = "TF_DSV41_IDX_IOTA", .scope = .dsv41, .kind = .flag, .trim = " ", .blank_default = false, .forms = "0 or 1" },

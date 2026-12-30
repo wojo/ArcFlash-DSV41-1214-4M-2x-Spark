@@ -1,0 +1,606 @@
+Subject: [PATCH] ArcFlash 0294 verified structural records for a lone stream for TensorFold 1ce28b9630b8
+ArcFlash original changes. Apache-2.0. Based on the 36bad31 + 0285..0291 development series.
+Independent host implementation inspired by Cohorra and SmallTide. No external code copied.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -442,6 +442,7 @@
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_DS_HEAD2` | tool, test | other |
++| `TF_DSV41_C1_TEMPLATE_DRAFT` | tool, test | other |
+ | `TF_DSV41_DS_HEAD2_MAX_ROWS` | tool, test | other |
+ | `TF_DSV41_EMBED_MMAP` | tool, test | other |
+ | `TF_DSV41_ENDING_FIRST` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -628,6 +628,7 @@
+ | `TF_DSV41_DRAFT_CHAIN` | 0 or 1 (1 runs the draft chain on the device; unset or blank: host chain) |
+ | `TF_DSV41_DRAFT_OVERLAP` | 0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial) |
+ | `TF_DSV41_DS_HEAD2` | 0 or 1 (default 0): the drafter reads a 2-bit copy of its output head and refines the best four words of every 2,048 in six bits (~260 MB/rank); only proposals change, target verification is unchanged |
++| `TF_DSV41_C1_TEMPLATE_DRAFT` | Default 0. Set 1 for host-only structural and decimal-integer extrapolation on a single unconstrained copy stream. Requires DRAFTS=1, COPY_DRAFTER=1 and LOOKUP enabled. Leaves grammar, forced, prediction and shared proposals on the original planner. |
+ | `TF_DSV41_DS_HEAD2_MAX_ROWS` | 16..64 (default 16). With DS_HEAD2 enabled, use the two-step head through this many rows per pass. At 40, four or eight five-row slots share one body and candidate step. Each head launch takes at most 16 rows (90 KiB for the scan). Larger passes keep the full head. |
+ | `TF_DSV41_DRAFT_CAPTURE` | 0 or 1 (1 captures each new draft pass key; unset or blank: no captures) |
+ | `TF_DSV41_SAMP_BATCH` | 0 or 1 (1 batches keyed sampling segments; unset or blank: 0) |
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -17,6 +17,8 @@
+     vtable: *const VTable,
+     /// require_majority's exception: a copy matching at least this many tokens keeps its rows (0: none does).
+     minority_match: u32 = 0,
++    /// Optional second choice after pricing for a lone, unconstrained copy. The target verifies it normally.
++    solo_copy: ?*const fn (*anyopaque, []const u32, i64, []const u32) []const u32 = null,
+
+     pub const VTable = struct {
+         propose: *const fn (ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32,
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -224,7 +224,16 @@
+     const most = @min(@as(i64, width), s.draftRoom() - 1);
+     if (s.proposer) |p| if (!e.alone or e.cfg.lone_copies) {
+         // a priced proposer's drafts are as it gives them, its none too: no width, length or match gate, no Recall
+-        if (p.vtable.priced) return .{ .tokens = p.pricedWindow(s.context.items, @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1), e.alone) catch &.{} };
++        if (p.vtable.priced) {
++            const limit = @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1);
++            const base = p.pricedWindow(s.context.items, limit, e.alone) catch return .{};
++            if (p.solo_copy) |choose| {
++                if (e.alone and s.drafts and s.grammar == null and s.logprobs == null and s.draft_hint == null and
++                    (e.cfg.root_copies or !e.cfg.context_copies) and limit > 0)
++                    return .{ .tokens = choose(p.ptr, s.context.items, limit, base) };
++            }
++            return .{ .tokens = base };
++        }
+         const copied = p.proposeAfter(s.context.items, &.{}, @min(@as(i64, @import("shared_copy.zig").width(e, s, width)), s.draftRoom() - 1)) catch &.{};
+         const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
+         if (copied.len >= least and p.eligible(e.cfg.enter_match)) return .{ .tokens = copied };
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -7,6 +7,11 @@
+ const depth = @import("depth.zig");
+ const joint = @import("joint.zig");
+ const Rewrite = @import("rewrite.zig").State;
++const template = @import("template.zig");
++test {
++    _ = template;
++    _ = @import("template_test.zig");
++}
+
+ /// (shortest match of the band, prior p)
+ pub const bands = [_]struct { least: i64, prior: f64 }{ .{ .least = 0, .prior = 0.45 }, .{ .least = 8, .prior = 0.7 }, .{ .least = 16, .prior = 0.8 }, .{ .least = 32, .prior = 0.9 } };
+@@ -45,6 +50,7 @@
+     plan: bool = false,
+     copy_drafter: bool = false,
+     rewrite: u32 = 0,
++    template_draft: bool = false,
+     /// a served copy past the verbatim bar (`skipsDrafter`) carries its window: no DSpark pass is asked for it
+     skip_draft: bool = false,
+     lookup: bool = true,
+@@ -82,6 +88,8 @@
+         s.lookup = checked.lookup;
+         s.rewrite = try @import("sys").environment.read(u32, "TF_DSV41_COPY_REWRITE", 0);
+         if (s.rewrite > 0 and !s.copy_drafter) return error.CopyRewriteRequiresCopyDrafter;
++        s.template_draft = try @import("sys").environment.read(bool, "TF_DSV41_C1_TEMPLATE_DRAFT", false);
++        if (s.template_draft and !s.copy_drafter) return error.TemplateRequiresCopyDrafter;
+         s.plan = plan or s.copy_drafter;
+         s.min_match = try @import("sys").environment.read(i64, "TF_DSV41_LOOKUP_MIN", s.min_match);
+         s.max_rows = try @import("sys").environment.read(i64, "TF_DSV41_MAX_ROWS", default_max_rows);
+@@ -531,6 +539,7 @@
+     /// the round's ask (history length, room) and its drafts: a second ask reads them back
+     asked: ?struct { len: usize, max_draft: i64 } = null,
+     kept_k: usize = 0,
++    records: ?*template.State = null,
+
+     pub fn init(planner: *const Planner, gpa: Allocator, prompt: []const u32, eos: []const u32) !Proposer {
+         return .{ .planner = planner, .req = try planner.start(gpa, prompt), .eos = eos, .synced = prompt.len };
+@@ -541,11 +550,17 @@
+     }
+
+     pub fn deinit(x: *Proposer) void {
++        if (x.records) |r| r.close(x.req.index.gpa);
+         x.req.deinit();
+     }
+
+     pub fn proposer(x: *Proposer) lanes.proposer.Proposer {
+-        return .{ .ptr = x, .vtable = &vtable };
++        return .{ .ptr = x, .vtable = &vtable, .solo_copy = if (x.planner.set.template_draft) solo else null };
++    }
++
++    fn solo(ptr: *anyopaque, context: []const u32, limit: i64, base: []const u32) []const u32 {
++        const x = self(ptr);
++        return template.choose(x, context, limit, base) catch base;
+     }
+
+     /// The stream's proposer when it is this planner's (null: another proposer, or none).
+@@ -568,6 +583,7 @@
+
+     fn propose(p: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
+         const x = self(p);
++        if (x.records) |r| r.active = false;
+         if (x.asked) |a| if (a.len == context.len and a.max_draft == max_draft) return x.req.out.items[0..x.kept_k];
+         // the history's new tokens (the reply so far) into the index
+         if (context.len > x.synced and x.planner.set.lookup) try x.req.index.extend(context[x.synced..]);
+@@ -586,6 +602,11 @@
+         const x = self(p);
+         if (x.asked == null) x.req.kind = .serial; // not asked this round: a stream that does not draft
+         x.asked = null;
++        if (x.records) |r| if (r.active) {
++            r.observe(rows, kept);
++            x.req.doubled = false;
++            return;
++        };
+         // no tokens: the index takes the committed ones from the context at the next propose (the same tokens)
+         x.planner.observe(&x.req, rows, kept, &.{}) catch unreachable;
+     }
+diff --git a/zig/src/families/deepseek_v41/draft/template.zig b/zig/src/families/deepseek_v41/draft/template.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/template.zig
+@@ -0,0 +1,246 @@
++//! Three complete reply records predict a candidate suffix. Never writes a token into history.
++const std = @import("std");
++const Codec = @import("lanes").proposer.TextCodec;
++const Allocator = std.mem.Allocator;
++const max_offer = 15;
++const tail = 256;
++const max_record = 384;
++const virtual = 1 << 24;
++const fmt = std.fmt;
++const eq = std.mem.eql;
++const digit = std.ascii.isDigit;
++const Mode = enum { lines, objects };
++const Guess = struct { text: []const u8, numeric: bool };
++
++pub const State = struct {
++    ids: [max_offer]u32 = undefined,
++    at: usize = 0,
++    cap: usize = 0,
++    len: usize = 0,
++    active: bool = false,
++    retry: usize = 0,
++    offers: usize = 0,
++    proposed: usize = 0,
++    accepted: usize = 0,
++
++    pub fn observe(s: *State, rows: usize, kept: usize) void {
++        s.active = false;
++        const n = @min(s.len, rows -| 1);
++        if (n == 0) return;
++        s.offers += 1;
++        s.proposed += n;
++        s.accepted += @min(n, kept);
++        if (kept < @min(n, 3)) s.retry = s.at +| 64;
++    }
++
++    pub fn close(s: *State, gpa: Allocator) void {
++        if (!@import("builtin").is_test and s.offers != 0)
++            std.log.scoped(.dsv41).info("template copies {d}, verified {d}, kept {d}", .{ s.offers, s.proposed, s.accepted });
++        gpa.destroy(s);
++    }
++};
++
++fn record(mode: Mode, r: []const u8) bool {
++    if (r.len < 4 or r.len > max_record) return false;
++    switch (mode) {
++        .lines => {
++            if (r[r.len - 1] != '\n') return false;
++            if (std.mem.indexOfAny(u8, r, "|\t,") != null) return true;
++            const text = std.mem.trimStart(u8, r, " \t");
++            const k = digits(text);
++            return k != 0 and k < text.len and (text[k] == '.' or text[k] == ')' or text[k] == ':');
++        },
++        .objects => {
++            if (r[0] != '{' or !std.mem.endsWith(u8, r, "},") or std.mem.indexOfScalar(u8, r, ':') == null) return false;
++            return std.mem.indexOfAny(u8, r[1 .. r.len - 2], "{}[]\\") == null;
++        },
++    }
++}
++
++fn digits(s: []const u8) usize {
++    var i: usize = 0;
++    while (i < s.len and digit(s[i])) i += 1;
++    return i;
++}
++
++fn standalone(s: []const u8, i: usize, n: usize) bool {
++    if (i > 0 and std.mem.indexOfScalar(u8, ".+-/", s[i - 1]) != null) return false;
++    const at = i + n;
++    if (at < s.len and (s[at] == 'e' or s[at] == 'E' or s[at] == '/')) return false;
++    return !(at + 1 < s.len and s[at] == '.' and digit(s[at + 1]));
++}
++
++fn padded(s: []const u8) bool {
++    return s.len > 1 and s[0] == '0';
++}
++
++/// Stop before an unknown field. Varying decimal integers require two identical signed increments.
++fn render(a: []const u8, b: []const u8, c: []const u8, step: i64, buf: []u8) ?struct { n: usize, whole: bool, delta: bool } {
++    var i: usize = 0;
++    var j: usize = 0;
++    var k: usize = 0;
++    var n: usize = 0;
++    var delta = false;
++    var field: usize = 0;
++    while (i < a.len and j < b.len and k < c.len) {
++        if (digit(a[i]) and digit(b[j]) and digit(c[k])) {
++            const x = a[i..][0..digits(a[i..])];
++            const y = b[j..][0..digits(b[j..])];
++            const z = c[k..][0..digits(c[k..])];
++            if (x.len > 9 or y.len > 9 or z.len > 9) return null;
++            if (eq(u8, x, y) and eq(u8, y, z)) {
++                if (n + z.len > buf.len) return null;
++                @memcpy(buf[n..][0..z.len], z);
++                n += z.len;
++            } else {
++                if (!standalone(a, i, x.len) or !standalone(b, j, y.len) or !standalone(c, k, z.len)) return null;
++                const u = fmt.parseInt(i64, x, 10) catch return null;
++                const v = fmt.parseInt(i64, y, 10) catch return null;
++                const w = fmt.parseInt(i64, z, 10) catch return null;
++                if (v - u != w - v or w == v) return null;
++                const next = w + step * (w - v);
++                if (next < 0 or next > 999999999) return null;
++                var tmp: [10]u8 = undefined;
++                const out = fmt.bufPrint(&tmp, "{d}", .{next}) catch return null;
++                const pad = padded(x) or padded(y) or padded(z);
++                if (pad and (x.len != y.len or y.len != z.len or out.len > z.len)) return null;
++                const width = if (pad) z.len else out.len;
++                if (n + width > buf.len) return null;
++                @memset(buf[n..][0 .. width - out.len], '0');
++                @memcpy(buf[n + width - out.len ..][0..out.len], out);
++                n += width;
++                delta = true;
++            }
++            i += x.len;
++            j += y.len;
++            k += z.len;
++        } else {
++            if (a[i] != b[j] or b[j] != c[k]) break;
++            if (n >= buf.len) return null;
++            buf[n] = c[k];
++            n += 1;
++            if (std.mem.indexOfScalar(u8, ":|,\t\" ", c[k]) != null) field = n;
++            i += 1;
++            j += 1;
++            k += 1;
++        }
++    }
++    const whole = i == a.len and j == b.len and k == c.len;
++    if (!whole and field < 10) return null;
++    if (whole and !delta) return null;
++    return .{ .n = if (whole) n else field, .whole = whole, .delta = delta };
++}
++
++fn cut(cuts: *[4]usize, n: *usize, i: usize) void {
++    cuts.* = .{ cuts[1], cuts[2], cuts[3], i };
++    n.* += 1;
++}
++
++fn infer(mode: Mode, text: []const u8, from_start: bool, out: []u8) ?Guess {
++    var cuts: [4]usize = @splat(0);
++    var n: usize = 0;
++    if (mode == .lines and from_start) cut(&cuts, &n, 0);
++    for (text, 0..) |ch, i| {
++        if (mode == .lines) {
++            if (ch == '\n') cut(&cuts, &n, i + 1);
++        } else if (ch == '[') {
++            n = 0;
++            cut(&cuts, &n, i + 1);
++        } else if (ch == ',' and i != 0 and text[i - 1] == '}') cut(&cuts, &n, i + 1);
++    }
++    if (n < 4) return null;
++    var r: [3][]const u8 = undefined;
++    var ws: []const u8 = "";
++    for (&r, 0..) |*row, i| {
++        const raw = text[cuts[i]..cuts[i + 1]];
++        row.* = if (mode == .objects) std.mem.trimStart(u8, raw, " \t\r\n") else raw;
++        if (!record(mode, row.*)) return null;
++        ws = raw[0 .. raw.len - row.len];
++    }
++    const partial = text[cuts[3]..];
++    if (partial.len > max_record) return null;
++    var end: usize = 0;
++    var numeric = false;
++    for (1..4) |step| {
++        if (ws.len + end >= out.len) break;
++        @memcpy(out[end..][0..ws.len], ws);
++        const g = render(r[0], r[1], r[2], @intCast(step), out[end + ws.len ..]) orelse break;
++        numeric = numeric or g.delta;
++        end += ws.len + g.n;
++        if (!g.whole) break;
++    }
++    if (end <= partial.len or !std.mem.startsWith(u8, out[0..end], partial)) return null;
++    return .{ .text = out[partial.len..end], .numeric = numeric };
++}
++
++fn allowed(ids: []const u32, eos: []const u32) bool {
++    for (ids) |v| if (v >= virtual or std.mem.indexOfScalar(u32, eos, v) != null) return false;
++    return true;
++}
++
++/// Cheap structural cue before decoding. HF pieces can represent newline and tab in the byte alphabet.
++fn cue(codec: Codec, ids: []const u32) bool {
++    const piece = codec.piece orelse return false;
++    var hits: usize = 0;
++    for (ids[ids.len -| 128..]) |id| {
++        const p = piece(codec.ctx, id) orelse return false;
++        if (std.mem.indexOfAny(u8, p, "}\n|\t") != null or std.mem.indexOf(u8, p, "Ċ") != null or
++            std.mem.indexOf(u8, p, "ĉ") != null) hits += 1;
++    }
++    return hits >= 3;
++}
++
++fn predict(gpa: Allocator, s: *State, codec: Codec, reply: []const u32, eos: []const u32, base: []const u32) !usize {
++    const hist = reply[reply.len -| tail..];
++    if (!allowed(hist, eos) or !cue(codec, hist)) return 0;
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const text = try codec.decode(codec.ctx, a, hist);
++    if (text.len > 4096 or !std.unicode.utf8ValidateSlice(text)) return 0;
++    var buf: [1024]u8 = undefined;
++    const guess = infer(.objects, text, reply.len == hist.len, &buf) orelse
++        infer(.lines, text, reply.len == hist.len, &buf) orelse return 0;
++    const seam = hist[hist.len -| 12..];
++    const prefix = try codec.decode(codec.ctx, a, seam);
++    if (prefix.len == 0 or !std.mem.endsWith(u8, text, prefix)) return 0;
++    const combined = try std.mem.concat(a, u8, &.{ prefix, guess.text });
++    const re = try codec.encode(codec.ctx, a, combined);
++    if (!std.mem.startsWith(u32, re, seam) or !allowed(re, eos)) return 0;
++    const take = @min(s.cap, re.len - seam.len);
++    if (take < 4) return 0;
++    const ids = re[seam.len..][0..take];
++    if (std.mem.startsWith(u32, base, ids)) return 0;
++    if (!guess.numeric and !std.mem.startsWith(u32, ids, base)) return 0;
++    if (!eq(u8, combined, try codec.decode(codec.ctx, a, re))) return 0;
++    @memcpy(s.ids[0..take], ids);
++    return take;
++}
++
++/// Preserve prediction, prompt copies, JSON escaping, pending learned rewrites and the ordinary planner's caps.
++pub fn choose(p: anytype, context: []const u32, limit: i64, base: []const u32) ![]const u32 {
++    if (p.records) |s| s.active = false;
++    const r = &p.req;
++    const codec = r.codec orelse return base;
++    if (r.prompt_offset != 0 or r.skip or r.last_json or r.rewrite.pending != null or r.prompt_len > context.len or
++        context.len - r.prompt_len < 12 or limit < 4 or p.planner.set.max_rows < 5) return base;
++    if (base.len != 0) if (r.index.source) |at| {
++        if (at < r.prompt_len) return base;
++    };
++    const cap: usize = @intCast(@min(limit, p.planner.set.max_rows - 1, max_offer));
++    const gpa = r.index.gpa;
++    if (p.records == null) {
++        p.records = try gpa.create(State);
++        p.records.?.* = .{};
++    }
++    const s = p.records.?;
++    if (context.len < s.retry) return base;
++    if (s.at != context.len or s.cap != cap) {
++        s.at = context.len;
++        s.cap = cap;
++        s.len = 0;
++        s.len = try predict(gpa, s, codec, context[r.prompt_len..], p.eos, base);
++    }
++    s.active = s.len != 0;
++    return if (s.active) s.ids[0..s.len] else base;
++}
+diff --git a/zig/src/families/deepseek_v41/draft/template_test.zig b/zig/src/families/deepseek_v41/draft/template_test.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/template_test.zig
+@@ -0,0 +1,159 @@
++//! Real priced lookup and stream gates with a deliberately non-monotone test vocabulary.
++const std = @import("std");
++const lanes = @import("lanes");
++const lookup = @import("lookup.zig");
++const costs = @import("costs.zig");
++const t = std.testing;
++const gpa = t.allocator;
++
++const Codec = struct {
++    pieces: [256]u8 = undefined,
++    fail: bool = false,
++    bad_seam: bool = false,
++
++    fn id(c: u8) u32 {
++        return c ^ 0x55;
++    }
++
++    fn init(c: *Codec) lanes.proposer.TextCodec {
++        for (&c.pieces, 0..) |*b, i| b.* = @intCast(id(@intCast(i)));
++        return .{ .ctx = c, .encode = encode, .decode = decode, .piece = piece };
++    }
++
++    fn piece(ctx: *anyopaque, token: u32) ?[]const u8 {
++        const c: *Codec = @ptrCast(@alignCast(ctx));
++        return if (token >= 256) null else c.pieces[token..][0..1];
++    }
++
++    fn encode(ctx: *anyopaque, a: std.mem.Allocator, text: []const u8) ![]u32 {
++        const c: *Codec = @ptrCast(@alignCast(ctx));
++        if (c.fail) return error.Refused;
++        const out = try a.alloc(u32, text.len);
++        for (out, text) |*v, ch| v.* = id(ch);
++        if (c.bad_seam and out.len > 0) out[0] ^= 1;
++        return out;
++    }
++
++    fn decode(ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32) ![]u8 {
++        const out = try a.alloc(u8, ids.len);
++        for (out, ids) |*v, token| v.* = (piece(ctx, token) orelse return error.Unknown)[0];
++        return out;
++    }
++};
++
++fn sample(text: []const u8, want: []const u8, eos: []const u32, seam: bool) !void {
++    var c: Codec = .{};
++    const codec = c.init();
++    const h = try Codec.encode(&c, gpa, text);
++    defer gpa.free(h);
++    var times = try costs.defaults(gpa, 64);
++    defer times.deinit(gpa);
++    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .template_draft = true, .rewrite = 4, .max_rows = 16 }, &times, true);
++    var x = try lookup.Proposer.init(&pl, gpa, &.{}, eos);
++    defer x.deinit();
++    x.req.codec = codec;
++    const p = x.proposer();
++    const call = p.solo_copy.?;
++    _ = try p.propose(h, 15);
++    c.bad_seam = seam;
++    const offer = call(p.ptr, h, 15, &.{});
++    const raw = try Codec.decode(&c, gpa, offer);
++    defer gpa.free(raw);
++    if (want.len == 0) {
++        try t.expectEqual(@as(usize, 0), offer.len);
++        return;
++    }
++    try t.expect(std.mem.startsWith(u8, raw, want));
++    try t.expect(offer.len <= 15);
++    try t.expectEqualSlices(u32, offer, call(p.ptr, h, 15, &.{}));
++    p.round(@intCast(offer.len + 1), 0);
++    try t.expectEqual(@as(usize, 1), x.records.?.offers);
++    try t.expectEqual(@as(usize, 0), call(p.ptr, h, 15, &.{}).len);
++}
++
++test "batch2 template extrapolates only stable fields and retokenizes the committed seam" {
++    try sample("[{\"i\":7},{\"i\":8},{\"i\":9},{\"i\":", "10},", &.{}, false);
++    try sample("[{\"id\":1}, {\"id\":2}, {\"id\":3}, ", "{\"id\":4},", &.{}, false);
++    try sample("08. item\n09. item\n10. item\n", "11. item", &.{}, false);
++    try sample("1) apple\n2) apple\n3) apple\n4) a", "pple\n", &.{}, false);
++    try sample("|5|103|\n|4|105|\n|3|107|\n|", "2|109|", &.{}, false);
++    try sample("k,01,z\nk,02,z\nk,03,z\n", "k,04,z", &.{}, false);
++    try sample("k\t97\tx\nk\t98\tx\nk\t99\tx\n", "k\t100\tx", &.{}, false);
++    try sample("[{\"description\":\"red\"},{\"description\":\"blue\"},{\"description\":\"cyan\"},", "{\"description\"", &.{}, false);
++    try sample("1. row\n2. row\n", "", &.{}, false);
++    try sample("1. row\n2. row\n9. row\n", "", &.{}, false);
++    try sample("1. row\n2. row\n3. row\n7", "", &.{}, false);
++    try sample("1. row\n2. row\n3. row\n", "", &.{Codec.id('4')}, false);
++    try sample("1. row\n2. row\n3. row\n", "", &.{}, true);
++    try sample("0,1.1\n0,1.2\n0,1.3\n", "", &.{}, false);
++    try sample("0,999999997\n0,999999998\n0,999999999\n", "", &.{}, false);
++    try sample("0,2\n0,1\n0,0\n", "", &.{}, false);
++    try sample("a sentence.\nanother one.\nordinary prose.\n", "", &.{}, false);
++}
++
++test "batch2 template bypasses shared, grammar, forced, prediction, JSON escape and learned prompt copies" {
++    var c: Codec = .{};
++    const codec = c.init();
++    var times = try costs.defaults(gpa, 64);
++    defer times.deinit(gpa);
++    var pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true, .rewrite = 4, .max_rows = 16 }, &times, true);
++    const prompt = [_]u32{ 232, 213 };
++    var x = try lookup.Proposer.init(&pl, gpa, &prompt, &.{});
++    defer x.deinit();
++    x.req.codec = codec;
++    try t.expect(x.proposer().solo_copy == null);
++    pl.set.template_draft = true;
++    const p = x.proposer();
++    var s = try lanes.Stream.init(gpa, .{ .id = "template", .prompt = &prompt, .max_new = 200, .drafts = true, .proposer = p });
++    defer s.deinit(gpa);
++    const added = try Codec.encode(&c, gpa, "1. entry\n2. entry\n3. entry\n");
++    defer gpa.free(added);
++    try s.context.appendSlice(gpa, added);
++    var cfg: lanes.Config = undefined;
++    cfg.max_copy = 15;
++    cfg.first_copy = 8;
++    cfg.lone_copies = true;
++    cfg.root_copies = true;
++    cfg.context_copies = false;
++    var e: lanes.Engine = undefined;
++    e.cfg = &cfg;
++    e.alone = false;
++    _ = try lanes.windows.copyProposal(&e, &s);
++    try t.expect(x.records == null);
++    e.alone = true;
++    var constraint: lanes.grammar.Constraint = undefined;
++    s.grammar = &constraint;
++    _ = try lanes.windows.copyProposal(&e, &s);
++    s.grammar = null;
++    try t.expect(x.records == null);
++    try s.force.append(gpa, 12);
++    _ = try lanes.windows.copyProposal(&e, &s);
++    s.force.clearRetainingCapacity();
++    try t.expect(x.records == null);
++    const lone = try lanes.windows.copyProposal(&e, &s);
++    try t.expect(x.records != null and x.records.?.active);
++    try t.expectEqual(Codec.id('4'), lone.tokens[0]);
++    const call = p.solo_copy.?;
++    const base = [_]u32{ 5, 6, 7 };
++    x.req.skip = true;
++    try t.expectEqualSlices(u32, &base, call(p.ptr, s.context.items, 15, &base));
++    try t.expect(!x.records.?.active);
++    x.req.skip = false;
++    x.req.last_json = true;
++    try t.expectEqualSlices(u32, &base, call(p.ptr, s.context.items, 15, &base));
++    x.req.last_json = false;
++    x.req.index.source = 0;
++    try t.expectEqualSlices(u32, &base, call(p.ptr, s.context.items, 15, &base));
++    x.req.index.source = null;
++    x.req.rewrite.pending = .{ .output = s.context.items.len, .pos = 1, .was = 7, .proposed = 8 };
++    try t.expectEqualSlices(u32, &base, call(p.ptr, s.context.items, 15, &base));
++    x.req.rewrite.pending = null;
++    var pred = try lookup.Proposer.initWithPrediction(&pl, gpa, &prompt, &.{9}, &.{});
++    defer pred.deinit();
++    pred.req.codec = codec;
++    try t.expectEqualSlices(u32, &base, call(&pred, s.context.items, 15, &base));
++    try t.expect(pred.records == null);
++    try t.expectEqualSlices(u32, &base, call(p.ptr, s.context.items, 3, &base));
++    c.fail = true;
++    try t.expectEqualSlices(u32, &base, call(p.ptr, s.context.items, 11, &base));
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 169, 94, 39, 66 }, counts);
++    try t.expectEqual([4]usize{ 170, 94, 39, 66 }, counts);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -37,6 +37,8 @@
+     wire = withSetting(wire, 24, @intCast(try env.read(u32, "TF_DSV41_L2PF_X_MB", 0)));
+     const match_f = try env.read(bool, "TF_DSV41_PACK12_L2PF_F", false);
+     wire = withSetting(wire, 32, @intFromBool(match_f));
++    const template = try env.read(bool, "TF_DSV41_C1_TEMPLATE_DRAFT", false);
++    wire = withSetting(wire, 34, @intFromBool(template));
+     try agree(plan, fitted.protocol(wire));
+     const knobs = @import("serve_knobs.zig");
+     if (match_f) {
+@@ -45,6 +47,17 @@
+             "TF_DSV41_ROUTER_ROUND", "TF_DSV41_EXPERT_TOPP", "TF_DSV41_R1",      "TF_DSV41_ROUTER_WIDE",
+         }));
+         _ = try knobs.matchF(&knobs.env);
++    }
++    if (template) {
++        try agree(plan, settingsWire(&knobs.env, 294, &.{
++            "TF_DSV41_DRAFTS",          "TF_DSV41_LOOKUP",          "TF_DSV41_MAX_ROWS",         "TF_DSV41_COPY_DRAFTER",
++            "TF_DSV41_COPY_SKIP_DRAFT", "TF_DSV41_SLOTS",           "TF_DSV41_CED_DRAFT_VALID",  "TF_DSV41_HYBRID_FULL_HISTORY",
++            "TF_DSV41_HYBRID_SPARK",    "TF_DSV41_HYBRID_CONTAINS", "TF_DSV41_HYBRID_MAX_ROWS",  "TF_DSV41_LOOKUP_MIN",
++            "TF_DSV41_LANE_ALLOC",      "TF_DSV41_CED_DEVICE",      "TF_DSV41_CED_REPLAY_IMAGE", "TF_DSV41_JOIN_DRAFTS",
++        }));
++        if (!try env.read(bool, "TF_DSV41_DRAFTS", false) or !try env.read(bool, "TF_DSV41_COPY_DRAFTER", false) or
++            !try env.read(bool, "TF_DSV41_LOOKUP", true) or try env.read(u64, "TF_DSV41_MAX_ROWS", 16) < 5)
++            return error.InvalidEnvironment;
+     }
+     if (gap_flags != 0) try agree(plan, gapWire(&@import("serve_knobs.zig").env));
+     if (front != .off) try agree(plan, fs.settingsWire(&@import("serve_knobs.zig").env));
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -67,6 +67,7 @@
+     .{ .name = "TF_DSV41_PREFILL_PIECES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_C1_TEMPLATE_DRAFT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_DSV41_DS_HEAD2", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (default 0, 1 enables the two-step draft head up to TF_DSV41_DS_HEAD2_MAX_ROWS)" },
+     .{ .name = "TF_DSV41_LANE_ALLOC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SYNC_EACH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

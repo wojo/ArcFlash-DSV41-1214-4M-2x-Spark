@@ -1,0 +1,373 @@
+Subject: [PATCH] ArcFlash 0297 check priced copies against active grammar masks for TensorFold 1ce28b9630b8
+ArcFlash original changes. Apache-2.0. Rebased on the v1.7 integration series at 36bad31.
+Default off. Optional host templates use the existing tokenizer, matcher and full target verifier.
+
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -628,6 +628,7 @@
+ | `TF_DSV41_DRAFT_CHAIN` | 0 or 1 (1 runs the draft chain on the device; unset or blank: host chain) |
+ | `TF_DSV41_DRAFT_OVERLAP` | 0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial) |
+ | `TF_DSV41_DS_HEAD2` | 0 or 1 (default 0): the drafter reads a 2-bit copy of its output head and refines the best four words of every 2,048 in six bits (~260 MB/rank); only proposals change, target verification is unchanged |
++| `TF_DSV41_GRAMMAR_COPY` | Default 0. Set 1 to check linear priced copies, including any enabled rewrite, against each structured parent mask and answer budget. Set 2 to add C1 record templates only under active constraints. Requires DRAFTS=1, LOOKUP enabled and COPY_DRAFTER=1. Mode 2 requires MAX_ROWS of at least 5. Unconstrained template and rewrite settings stay independent. Both ranks must match. |
+ | `TF_DSV41_C1_TEMPLATE_DRAFT` | Default 0. Set 1 for host-only structural and decimal-integer extrapolation on a single unconstrained copy stream. Requires DRAFTS=1, COPY_DRAFTER=1 and LOOKUP enabled. Leaves grammar, forced, prediction and shared proposals on the original planner. |
+ | `TF_DSV41_VISION_CUT_IN` | Opt in to short image finishes in the piece scheduler. Limit 2048 remaining rows and the effective round budget. Requires two or more slots and no oldest percentage. Default 0. |
+ | `TF_DSV41_DS_HEAD2_MAX_ROWS` | 16..64 (default 16). With DS_HEAD2 enabled, use the two-step head through this many rows per pass. At 40, four or eight five-row slots share one body and candidate step. Each head launch takes at most 16 rows (90 KiB for the scan). Larger passes keep the full head. |
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -17,6 +17,7 @@
+     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
+     positions: []const u64, // the absolute position each row's draw is keyed at
+     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
++    checked_copy: ?u32 = null, // verified copy prefix only, without grammar-generated drafts
+     masks: []const u32 = &.{}, // structured output: each row's allowed-token bits (rows x words, lanes/grammar.zig); empty: none
+
+     pub fn rows(w: Window) usize {
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -310,7 +310,11 @@
+             path = try accept.acceptPath(a, tokens, parents, sampled);
+             for (path[1..]) |r| try committed.append(a, accept.targetPick(sampled, parents, r));
+             try committed.append(a, sampled[path[path.len - 1]]);
+-            if (s.proposer) |pr| pr.round(@intCast(rows), @intCast(path.len - 1));
++            if (s.proposer) |pr| {
++                // A grammar may have replaced the rejected suffix with its own deterministic drafts.
++                const own: u32 = p.checked_copy orelse @intCast(rows - 1);
++                pr.round(own + 1, @intCast(@min(own, path.len - 1)));
++            }
+             if (rows > 1) {
+                 const kept = path.len - 1;
+                 e.drafted += rows - 1;
+diff --git a/zig/src/core/lanes/grammar.zig b/zig/src/core/lanes/grammar.zig
+--- a/zig/src/core/lanes/grammar.zig
++++ b/zig/src/core/lanes/grammar.zig
+@@ -338,7 +338,10 @@
+             return .{ .rows = all, .parents = parents, .masks = &.{} }; // the reply has ended, or no row reaches the grammar
+         for (parents[1..], 0..) |p, i| {
+             if (p != @as(i32, @intCast(i))) break;
+-        } else return c.chain(a, tokens, forced, room);
++        } else {
++            var taken: usize = 0;
++            return c.chain(a, tokens, forced, room, false, &taken);
++        }
+         const bits = try a.alloc(u32, n * c.words);
+         @memset(bits, std.math.maxInt(u32));
+         const kept = try a.alloc(bool, n);
+@@ -366,10 +369,25 @@
+         return .{ .rows = rows, .parents = out_parents, .masks = masks };
+     }
+
++    /// Validate only linear copies. The pending token has already been followed. Use the mask
++    /// after applying the budget, which can be stricter than the matcher's accept operation.
++    pub fn checkedCopy(c: *Constraint, a: Allocator, tokens: []const u32, parents: []const i32, room: usize) !Window {
++        if (tokens.len == 0 or parents.len != tokens.len or room == 0 or c.words == 0) return error.InvalidGrammarCopy;
++        for (parents, 0..) |p, i| if (p != @as(i32, @intCast(i)) - 1) return error.InvalidGrammarCopy;
++        const rows = tokens[0..@min(room, tokens.len)];
++        if (c.finished()) return c.window(a, rows[0..1], parents[0..1], false, 1);
++        if (!c.active and std.mem.indexOfScalar(u32, rows[1..], c.after.?) == null)
++            return c.window(a, rows, parents[0..rows.len], false, room);
++        var taken: usize = 0;
++        return c.chain(a, rows, false, room, true, &taken) catch |err| {
++            if (taken != 0) try c.rules.vtable.rollback(c.rules.ptr, taken);
++            return err;
++        };
++    }
++
+     /// A chain walked in order, then grown past its last kept row by the grammar's own drafts up to `room` rows.
+-    fn chain(c: *Constraint, a: Allocator, tokens: []const u32, forced: bool, room: usize) !Window {
++    fn chain(c: *Constraint, a: Allocator, tokens: []const u32, forced: bool, room: usize, comptime checked: bool, taken: *usize) !Window {
+         var masks: std.ArrayList(u32) = .empty;
+-        var taken: usize = 0; // tokens the matcher took for this walk, all rolled back before returning
+         var active = c.active;
+         var free = false; // a forced row the grammar rejected: it and the rows after it stay unconstrained
+         var ended = false; // a planned draft was the stop token: nothing after it is verified
+@@ -379,16 +397,20 @@
+         while (kept < tokens.len) {
+             const t = tokens[kept];
+             if (kept > 0) {
+-                if (opened == null and c.opens(t)) opened = kept;
++                const below = if (opened == null and c.opens(t)) kept else opened;
+                 if (!active) {
+                     active = t == c.after.?;
++                } else if (checked and (!allows(masks.items[(kept - 1) * c.words ..][0..c.words], t) or c.leftAt(kept, below) == 0)) {
++                    break;
+                 } else if (!free and try c.rules.vtable.accept(c.rules.ptr, t)) {
+-                    taken += 1;
++                    taken.* += 1;
+                     if (c.rules.vtable.terminated(c.rules.ptr)) {
+                         ended = true;
+                         break;
+                     }
+                 } else if (forced) free = true else break;
++                // A rejected token cannot start the answer budget for the replacement text.
++                opened = below;
+             }
+             const row = try masks.addManyAsSlice(a, c.words);
+             if (active and !free) {
+@@ -402,13 +424,20 @@
+             const drafts = try a.alloc(u32, room - kept);
+             const n = try c.rules.vtable.drafts(c.rules.ptr, drafts);
+             for (drafts[0..n]) |t| {
++                const below = if (checked and opened == null and c.opens(t)) kept + extra.len else opened;
++                if (checked and (!allows(masks.items[masks.items.len - c.words ..], t) or c.leftAt(kept + extra.len, below) == 0)) break;
+                 if (!try c.rules.vtable.accept(c.rules.ptr, t)) break;
+-                taken += 1;
++                taken.* += 1;
++                if (checked and c.rules.vtable.terminated(c.rules.ptr)) break;
++                opened = below;
+                 try c.fill(try masks.addManyAsSlice(a, c.words), c.leftAt(kept + extra.len, opened));
+                 extra = drafts[0 .. extra.len + 1];
+             }
+         }
+-        try c.rules.vtable.rollback(c.rules.ptr, taken);
++        // Clear the counter before the call so even a failed rollback is never attempted twice.
++        const undo = taken.*;
++        taken.* = 0;
++        try c.rules.vtable.rollback(c.rules.ptr, undo);
+         const rows = try a.alloc(u32, kept);
+         const parents = try a.alloc(i32, kept);
+         for (rows, parents, 0..) |*r, *p, i| {
+diff --git a/zig/src/core/lanes/grammar_time.zig b/zig/src/core/lanes/grammar_time.zig
+--- a/zig/src/core/lanes/grammar_time.zig
++++ b/zig/src/core/lanes/grammar_time.zig
+@@ -36,7 +36,7 @@
+     }
+ };
+
+-pub fn window(c: anytype, a: @import("std").mem.Allocator, tokens: []const u32, parents: []const i32, forced: bool, room: usize, profile: *Profile) !@import("grammar.zig").Window {
++pub fn window(c: anytype, a: @import("std").mem.Allocator, tokens: []const u32, parents: []const i32, forced: bool, room: usize, profile: *Profile, check_copy: bool) !@import("grammar.zig").Window {
+     const before = c.profile;
+     c.profile = profile;
+     const began = profile.now();
+@@ -45,6 +45,7 @@
+         profile.total.window_ns += profile.since(began);
+         c.profile = before;
+     }
++    if (check_copy) return c.checkedCopy(a, tokens, parents, room);
+     return c.window(a, tokens, parents, forced, room);
+ }
+
+diff --git a/zig/src/core/lanes/grammar_window.zig b/zig/src/core/lanes/grammar_window.zig
+--- a/zig/src/core/lanes/grammar_window.zig
++++ b/zig/src/core/lanes/grammar_window.zig
+@@ -10,6 +10,7 @@
+     room: usize,
+     forced: bool,
+     history: bool = false,
++    check_copy: bool = false,
+ };
+ pub fn prepare(e: anytype, p: anytype) !Prepared {
+     return bounded(e, p, 0);
+@@ -34,14 +35,26 @@
+     const grows = p.stream.drafts and p.kind != .forced and e.alone;
+     const room = if (grows) @max(rows.len, e.cfg.family_width) else 1 + p.tokens.len + extra;
+     const row_parents = try accept.rowParents(a, rows.len, p.parents);
+-    return .{ .constraint = p.stream.grammar.?, .rows = rows, .parents = row_parents, .room = room, .history = history.len > 0, .forced = p.kind == .forced };
++    const checked = p.kind == .copy and !p.recalled and p.parents == null and history.len == 0 and
++        p.stream.proposer != null and p.stream.proposer.?.check_grammar_copy;
++    const remaining: usize = if (checked) @intCast(@max(1, p.stream.draftRoom())) else room;
++    return .{
++        .constraint = p.stream.grammar.?,
++        .rows = rows,
++        .parents = row_parents,
++        .room = @min(room, remaining),
++        .history = history.len > 0,
++        .forced = p.kind == .forced,
++        .check_copy = checked,
++    };
+ }
+ pub fn walk(prepared: Prepared, a: std.mem.Allocator, profile: *timing.Profile) !grammar.Window {
+-    return timing.window(prepared.constraint, a, prepared.rows, prepared.parents, prepared.forced, prepared.room, profile);
++    return timing.window(prepared.constraint, a, prepared.rows, prepared.parents, prepared.forced, prepared.room, profile, prepared.check_copy);
+ }
+ pub fn apply(e: anytype, p: anytype, prepared: Prepared, w: grammar.Window) !void {
+     const a = e.arena.allocator();
+     p.masks = w.masks;
++    if (prepared.check_copy) p.checked_copy = @intCast(w.rows.len - 1);
+     if (!prepared.history and w.rows.len == prepared.rows.len and w.extra.len == 0) return;
+     if (w.rows.len < prepared.rows.len) p.lanes = null; // the tree shape no longer matches the rows
+     const kept = try a.alloc(u32, w.rows.len - 1 + w.extra.len);
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -19,6 +19,9 @@
+     minority_match: u32 = 0,
+     /// Optional second choice after pricing for a lone, unconstrained copy. The target verifies it normally.
+     solo_copy: ?*const fn (*anyopaque, []const u32, i64, []const u32) []const u32 = null,
++    /// Priced copies can request validation under each parent mask, including completion budgets.
++    check_grammar_copy: bool = false,
++    grammar_solo_copy: ?*const fn (*anyopaque, []const u32, i64, []const u32) []const u32 = null,
+
+     pub const VTable = struct {
+         propose: *const fn (ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32,
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -38,6 +38,7 @@
+     tried: bool = false, // the planner read the head's chain back to graft branches
+     lanes: ?*const shape.Shape = null, // the held drafts' tree shape (each lane's depth and rank)
+     masks: []const u32 = &.{}, // structured output: the rows' allowed-token bits (constrain)
++    checked_copy: ?u32 = null, // valid copy drafts, excluding any extensions from the grammar
+     grammar_from: u32 = 0, // the first row the grammar drafted itself (0: none)
+     hint_from: u32 = 0, // the first row a non-binding draft hint proposed (0: none)
+     recalled: bool = false, // the copy came from Recall's record
+@@ -227,8 +228,12 @@
+         if (p.vtable.priced) {
+             const limit = @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1);
+             const base = p.pricedWindow(s.context.items, limit, e.alone) catch return .{};
+-            if (p.solo_copy) |choose| {
+-                if (e.alone and s.drafts and s.grammar == null and s.logprobs == null and s.draft_hint == null and
++            const offer = if (s.grammar) |c|
++                (if (p.check_grammar_copy and c.active and !c.finished()) p.grammar_solo_copy else null)
++            else
++                p.solo_copy;
++            if (offer) |choose| {
++                if (e.alone and s.drafts and s.logprobs == null and s.draft_hint == null and
+                     (e.cfg.root_copies or !e.cfg.context_copies) and limit > 0)
+                     return .{ .tokens = choose(p.ptr, s.context.items, limit, base) };
+             }
+@@ -585,7 +590,7 @@
+     const ds = try accept.depths(a, parents);
+     const positions = try a.alloc(u64, rows);
+     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
+-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks };
++    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks, .checked_copy = p.checked_copy };
+ }
+
+ pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -464,11 +464,12 @@
+             if (st.learner) |predictor| predictor.stage(w, g.start, st.held[0..st.n], g.tokens[1..], draws);
+         };
+         for (windows, segs, choices) |w, g, draws| {
+-            if (w.held != 0 or w.tokens.len == 0 or w.parents != null or w.masks.len != 0 or
+-                w.stream.force.items.len != 0 or w.stream.grammar != null) continue;
++            if (w.held != 0 or w.tokens.len == 0 or w.parents != null or w.stream.force.items.len != 0) continue;
++            if (w.checked_copy == null and (w.masks.len != 0 or w.stream.grammar != null)) continue;
+             const q = @import("lookup.zig").Proposer.of(w.stream.proposer) orelse continue;
+-            if (q.req.rewrite.pending != null)
+-                q.req.rewrite.verified(g.start, w.tokens, q.req.out.items, draws);
++            const n: usize = if (w.checked_copy) |count| count else w.tokens.len;
++            if (n != 0 and q.req.rewrite.pending != null)
++                q.req.rewrite.verified(g.start, w.tokens[0..n], q.req.out.items, draws[0 .. n + 1]);
+         }
+         for (windows) |w| {
+             const st = try x.get(w.stream);
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -51,6 +51,7 @@
+     copy_drafter: bool = false,
+     rewrite: u32 = 0,
+     template_draft: bool = false,
++    grammar_copy: u32 = 0,
+     /// a served copy past the verbatim bar (`skipsDrafter`) carries its window: no DSpark pass is asked for it
+     skip_draft: bool = false,
+     lookup: bool = true,
+@@ -90,9 +91,12 @@
+         if (s.rewrite > 0 and !s.copy_drafter) return error.CopyRewriteRequiresCopyDrafter;
+         s.template_draft = try @import("sys").environment.read(bool, "TF_DSV41_C1_TEMPLATE_DRAFT", false);
+         if (s.template_draft and !s.copy_drafter) return error.TemplateRequiresCopyDrafter;
++        s.grammar_copy = try @import("sys").environment.read(u32, "TF_DSV41_GRAMMAR_COPY", 0);
++        if (s.grammar_copy != 0 and !s.copy_drafter) return error.GrammarCopyRequiresCopyDrafter;
+         s.plan = plan or s.copy_drafter;
+         s.min_match = try @import("sys").environment.read(i64, "TF_DSV41_LOOKUP_MIN", s.min_match);
+         s.max_rows = try @import("sys").environment.read(i64, "TF_DSV41_MAX_ROWS", default_max_rows);
++        if (s.grammar_copy == 2 and s.max_rows < 5) return error.GrammarTemplateNeedsFiveRows;
+         s.skip_draft = try @import("sys").environment.read(bool, "TF_DSV41_COPY_SKIP_DRAFT", false);
+         return s;
+     }
+@@ -555,7 +559,13 @@
+     }
+
+     pub fn proposer(x: *Proposer) lanes.proposer.Proposer {
+-        return .{ .ptr = x, .vtable = &vtable, .solo_copy = if (x.planner.set.template_draft) solo else null };
++        return .{
++            .ptr = x,
++            .vtable = &vtable,
++            .solo_copy = if (x.planner.set.template_draft) solo else null,
++            .check_grammar_copy = x.planner.set.grammar_copy != 0,
++            .grammar_solo_copy = if (x.planner.set.grammar_copy == 2) solo else null,
++        };
+     }
+
+     fn solo(ptr: *anyopaque, context: []const u32, limit: i64, base: []const u32) []const u32 {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 171, 94, 39, 66 }, counts);
++    try t.expectEqual([4]usize{ 171, 95, 39, 66 }, counts);
++    for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_GRAMMAR_COPY", raw, true);
++    for ([_][]const u8{ "-1", "3", "1.0", "yes" }) |raw| try check("TF_DSV41_GRAMMAR_COPY", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -41,6 +41,8 @@
+     wire = withSetting(wire, 34, @intFromBool(template));
+     const cut_in = try env.read(bool, "TF_DSV41_VISION_CUT_IN", false);
+     wire = withSetting(wire, 35, @intFromBool(cut_in));
++    const grammar_copy = try env.read(u32, "TF_DSV41_GRAMMAR_COPY", 0);
++    wire = withSetting(wire, 36, @intCast(grammar_copy)); // bits 36 and 37
+     try agree(plan, fitted.protocol(wire));
+     const knobs = @import("serve_knobs.zig");
+     if (match_f) {
+@@ -72,6 +74,21 @@
+             try knobs.promptTail(&knobs.env) != .verify or try env.read(u32, "TF_DSV41_SLOTS", 1) < 2 or
+             try env.read(u64, "TF_DSV41_PREFILL_OLDEST_PCT", 0) != 0) return error.InvalidEnvironment;
+     }
++    if (grammar_copy != 0) {
++        try agree(plan, settingsWire(&trialRaw, 297, &.{
++            "TF_DSV41_DRAFTS",          "TF_DSV41_LOOKUP",          "TF_DSV41_COPY_DRAFTER",     "TF_DSV41_MAX_ROWS",
++            "TF_DSV41_LOOKUP_MIN",      "TF_DSV41_LOOKUP_PLAN",     "TF_DSV41_COPY_SKIP_DRAFT",  "TF_DSV41_COPY_REWRITE",
++            "TF_DSV41_SLOTS",           "TF_DSV41_ROWS_CAP",        "TF_DSV41_LANE_ALLOC",       "TF_DSV41_JOIN_DRAFTS",
++            "TF_DSV41_HYBRID_SPARK",    "TF_DSV41_HYBRID_CONTAINS", "TF_DSV41_HYBRID_MAX_ROWS",  "TF_DSV41_HYBRID_FULL_HISTORY",
++            "TF_DSV41_CED_DRAFT_VALID", "TF_DSV41_CED_DEVICE",      "TF_DSV41_CED_REPLAY_IMAGE", "TF_DSV41_PREDICTION",
++            "TF_DSV41_GRAMMAR",         "TF_DSV41_TOOL_GRAMMAR",    "TENSORFOLD_TOOL_GRAMMAR",   "TF_DSV41_GRAMMAR_TOKENIZER",
++        }));
++        if (!try env.read(bool, "TF_DSV41_DRAFTS", false) or !try env.read(bool, "TF_DSV41_COPY_DRAFTER", false) or
++            plan.world != 2 or !std.mem.eql(u8, trialRaw("TF_DSV41_GRAMMAR") orelse "1", "1") or
++            !try @import("draft/lookup.zig").Settings.lookupEnabled(trialRaw("TF_DSV41_LOOKUP")) or
++            (grammar_copy == 2 and try env.read(u64, "TF_DSV41_MAX_ROWS", 16) < 5))
++            return error.InvalidEnvironment;
++    }
+     if (gap_flags != 0) try agree(plan, gapWire(&@import("serve_knobs.zig").env));
+     if (front != .off) try agree(plan, fs.settingsWire(&@import("serve_knobs.zig").env));
+ }
+@@ -81,6 +98,15 @@
+     var mine = identity;
+     mine[1] += 16 * @as(i64, pair) + 64 * @as(i64, learn) + 512 * @as(i64, rewrite) + 4096 * @as(i64, @intFromBool(full));
+     return mine;
++}
++
++/// Preserve an explicit blank. For example, empty LOOKUP means off but unset means on.
++fn trialRaw(name: []const u8) ?[]const u8 {
++    var buf: [96]u8 = undefined;
++    std.debug.assert(name.len < buf.len);
++    @memcpy(buf[0..name.len], name);
++    buf[name.len] = 0;
++    return @import("sys").environment.Process.get(.{}, buf[0..name.len :0]);
+ }
+
+ /// Additional settings only after every rank enabled the same trial.
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -68,6 +68,7 @@
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_DSV41_GRAMMAR_COPY", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 check copies, 2 also offer structured C1 templates" },
+     .{ .name = "TF_DSV41_C1_TEMPLATE_DRAFT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_DSV41_DS_HEAD2", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (default 0, 1 enables the two-step draft head up to TF_DSV41_DS_HEAD2_MAX_ROWS)" },
+     .{ .name = "TF_DSV41_LANE_ALLOC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

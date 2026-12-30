@@ -1,0 +1,693 @@
+Subject: [PATCH] ArcFlash 0298 split long decode index queries on TP2 for TensorFold 1ce28b9630b8
+ArcFlash original changes. Apache-2.0. Rebased on the v1.7 integration series at 36bad31.
+Default off. Keep each query on the stock scorer and selector. Exchange the final position IDs only.
+
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -850,6 +850,7 @@
+ | `TF_DSV41_GRAPH_LOG` | 0 or 1 |
+ | `TF_DSV41_GREEDY_GPU` | 0 or 1 |
+ | `TF_DSV41_IDX_IOTA` | 0 or 1 |
++| `TF_DSV41_IDX_ROWS` | Default 0. Split long decode selection by query across TP2. Set 1 for 16, 24, 32, 48 and 64 rows, 2 to add 6, 8 and 12. Applies at emitted bucket ends 131072 through 1048576 on a complete EXL3 backbone with at least two slots and INDEX_BOUND=1. No layer trace or stage. Requires matching settings on both ranks. Adds eight selection gathers per eligible window. Automatic trial tables use `idx-rows-calib-zig-*.json` so older readers skip them. Prefill is independent. |
+ | `TF_DSV41_IDX_SPLIT` | 0, off, auto, 1 or on, in any case (unset or blank: off) |
+ | `TF_DSV41_IMAGES` | native or 0 |
+ | `TF_DSV41_INDEX_BUDGET_MIB` | a whole MiB count from 1 to 4096 |
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -182,12 +182,15 @@
+         // the row table is Batch's own buffer: Runner.bind leaves an external role alone (its address set in init)
+         try f.runner.external(rowmode.table_role, 0);
+         const a = f.arena.allocator();
++        var max_bucket: u32 = 0;
+         for (rowtab.buckets) |R| {
+             if (R > cap) break;
+             const cs = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), R, f.opts.limit - R, true);
+             try p.add(try rowmode.transform(a, cs, R, .{ .slots = nslots, .rmax = cap, .pts = k.slot.max_pages }));
++            max_bucket = R;
+             f.head_rows = @max(f.head_rows, R);
+         }
++        try @import("idx_split.zig").reserveRows(p, rowOptions(f), f.cfg, max_bucket);
+     }
+
+     pub fn pending(b: *const Batch, slot: u32) ?Pend {
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -192,6 +192,7 @@
+     rows: bool = false,
+     /// TF_DSV41_IDX_SPLIT (idx_split.zig): a TP2 prefill's index selection split by rows, the int32 rows gathered
+     idx_split: @import("idx_split.zig").Mode = .off,
++    idx_rows: u32 = 0, // TF_DSV41_IDX_ROWS splits long row-mode index selections only
+
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+@@ -691,7 +692,19 @@
+         o.rope_rows < n or start > o.rope_rows - n) return error.InvalidBlock;
+     _ = partition.outputGroups(cfg.o_groups, o.rank, o.world) catch return error.InvalidBlock;
+     try @import("block_admission.zig").options(cfg, o, layers, n);
+-    return .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start };
++    var effective = o;
++    if (o.idx_rows != 0) {
++        // Disaggregated stages may export w.cand. Keep the full list in all partial programs.
++        if (!o.rows or o.front_stage or o.trace or !o.index_bound or o.world != 2 or cfg.format != .exl3 or
++            layers.len != 40 or cfg.layers != 40 or cfg.index_topk != 512 or cfg.candidate_source != 20 or
++            cfg.candidate_blocks != 2048 or cfg.candidate_block_size != 8 or cfg.index_heads != 32 or cfg.index_dim != 128)
++            effective.idx_rows = 0;
++        for (layers, 0..) |l, i| if (l != i) {
++            effective.idx_rows = 0;
++            break;
++        };
++    }
++    return .{ .a = a, .cfg = cfg, .w = w, .o = effective, .n = n, .start = start };
+ }
+
+ /// exl3 expert_loads.k2_range: the instance covering a layer's half-bit widths [lo, hi].
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -95,6 +95,40 @@
+         try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
+     } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
+     try e.rope(qi, IH, ID, ID - 64);
++}
++
++const ix = @import("idx_split.zig");
++
++fn queryPart(e: *const Emitter) ix.Part {
++    return ix.rowsPart(e.o.idx_rows, e.o.world, e.o.rank, e.o.rows, e.n, e.end());
++}
++
++fn gatherRows(e: *Emitter, sel: Arg, n: i64) !void {
++    const k: i64 = e.cfg.index_topk;
++    if (2 * n < e.n or n >= e.n or k != 512) return error.Unsupported;
++    try e.glue("ix_gather", &.{ sel, try e.buf("L.ix.gather", .{}, .i32, &.{ 2, n, k }), .{ .i = n } });
++}
++
++/// Ownership is by query. The two layer-20 candidate panels remain local across
++/// all four rescans. Only the sorted final position IDs cross the wire.
++fn selectPart(e: *Emitter, L: u32, qi: Arg, iw: Arg, src: u32, ratio: i64, nk: i64, cand: Arg, part: ix.Part) !void {
++    const n = part.rows;
++    const a = part.start;
++    const cb: i64 = e.cfg.candidate_blocks;
++    const k: i64 = e.cfg.index_topk;
++    const all = try e.selection(L);
++    const sel: [2]Arg = .{
++        try e.view(all[0].t.role, .i32, &.{ n, k }, &.{ k, 1 }, all[0].t.offset + a * k * 4),
++        // Local counts are scratch. Recount all rows from the assembled indices below.
++        try e.view(all[1].t.role, .i32, &.{n}, &.{1}, all[1].t.offset),
++    };
++    const cp = try e.view(cand.t.role, .i32, &.{ n, cb }, &.{ cb, 1 }, a * cb * 4);
++    const p = try e.blockPos(0, a, n);
++    const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
++    try e.scoreRows(qi, iw, src, ratio, a, n, p, nk, sc, if (e.cfg.mode(L) == .reindex) cp else null);
++    try topkRange(e, L, sc, cp, nk, ratio, e.o.index_bound, n, sel, p);
++    try gatherRows(e, all[0], n);
++    try e.glue("counts", &.{ all[0], all[1], try e.buf("w.pos64", .{}, .i64, &.{e.n}), .{ .i = ratio } });
+ }
+
+ /// The indexer behind `indexQuery`: scores over the keys, top-k (and a candidate source's blocks).
+@@ -116,6 +150,11 @@
+         const nvis = @max(nk, 1);
+         if (!e.o.rows and n > 16 and nvis >= ft.stream_min and !e.cfg.isCandidateSource(L) and @popCount(e.cfg.index_topk) == 1) return error.Unsupported;
+         if (n * nvis * 12 > e.o.index_budget) return e.blocked(L, qi, iw, src, ratio, nvis);
++    }
++    const part = queryPart(e);
++    if (part.rows != n) {
++        if (iota) return error.Unsupported;
++        return selectPart(e, L, qi, iw, src, ratio, nk, cand, part);
+     }
+     const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
+     if (!iota) try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex) cand else null);
+@@ -195,14 +234,17 @@
+     const cand_src = e.cfg.isCandidateSource(L);
+     const cand = try e.buf("w.cand", .{}, .i32, &.{ n, cb });
+     const st: i64 = if (n > 16) @max(16, @divFloor(e.o.index_budget, nvis * 12)) else n;
+-    var a: i64 = 0;
++    const part = queryPart(e);
++    var base: i64 = 0;
+     var j: usize = 0;
+-    while (a < n) : ({
+-        a += st;
++    while (base < n) : ({
++        base += st;
+         j += 1;
+     }) {
+-        const rows = @min(st, n - a);
+-        const p = if (st >= n) try e.pos() else try e.blockPos(j, a, rows);
++        const sub = ix.clipRows(part, base, @min(st, n - base)) orelse continue;
++        const a = sub.start;
++        const rows = sub.rows;
++        const p = if (st >= n and part.rows == n) try e.pos() else try e.blockPos(j, a, rows);
+         const nk = if (st >= n or e.o.rows) nvis else @max(@divFloor(e.start + a + rows, ratio), 1);
+         const sc = try e.buf("L.scores", .{}, .f32, &.{ rows, nk });
+         try e.scoreRows(qi, iw, src, ratio, a, rows, p, nk, sc, null);
+@@ -227,6 +269,7 @@
+         });
+         try e.glue("topk", &.{ bk, try e.view(cand.t.role, .i32, &.{ rows, cb }, &.{ cb, 1 }, a * cb * 4), .{ .i = cb } });
+     }
++    if (part.rows != n) try gatherRows(e, sel[0], part.rows);
+     try e.glue("counts", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = ratio } });
+ }
+
+@@ -244,13 +287,15 @@
+
+ /// `topk`; `bound` (TF_DSV41_INDEX_BOUND): dense select and candidate blocks as the row-bounded twins, same bytes.
+ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool) !void {
+-    const n = e.n;
++    return topkRange(e, L, scores, cand, nk, ratio, bound, e.n, try e.selection(L), try e.pos());
++}
++
++fn topkRange(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64, bound: bool, n: i64, sel: [2]Arg, p: Arg) !void {
+     const dtopk = if (bound) "_dtopk_b" else "_dtopk";
+     const reindex = e.cfg.mode(L) == .reindex;
+     const twin = bound and !reindex;
+     const topk_ext = if (twin) "tf_dsv41_topk_b_v1.topk" else "tf_dsv41_attn_cuda_v1.topk";
+     const cbs: i64 = e.cfg.candidate_block_size;
+-    const sel = try e.selection(L);
+     const k: i64 = e.cfg.index_topk;
+     const pl = topkPlan(nk, null);
+     if (pl[1] > (if (twin) topk_stream_ept else topk_max_ept)) {
+@@ -259,7 +304,7 @@
+         try e.triton(dtopk, .{ n, 1, 1 }, &.{
+             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+             .{ .name = "P", .arg = scores },             .{ .name = "p_stride", .arg = .{ .i = 0 } },
+-            .{ .name = "POS", .arg = try e.pos() },      .{ .name = "NK", .arg = .{ .i = nk } },
++            .{ .name = "POS", .arg = p },                .{ .name = "NK", .arg = .{ .i = nk } },
+             .{ .name = "OUT", .arg = sel[0] },           .{ .name = "o_stride", .arg = .{ .i = k } },
+             .{ .name = "CNT", .arg = sel[1] },           .{ .name = "RATIO", .arg = .{ .i = ratio } },
+             .{ .name = "K", .arg = .{ .i = k } },        .{ .name = "MODE", .arg = .{ .i = 0 } },
+@@ -277,7 +322,7 @@
+             return e.triton(dtopk, .{ n, 1, 1 }, &.{
+                 .{ .name = "S", .arg = scores },              .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+                 .{ .name = "P", .arg = scores },              .{ .name = "p_stride", .arg = .{ .i = 0 } },
+-                .{ .name = "POS", .arg = try e.pos() },       .{ .name = "NK", .arg = .{ .i = nb } },
++                .{ .name = "POS", .arg = p },                 .{ .name = "NK", .arg = .{ .i = nb } },
+                 .{ .name = "OUT", .arg = cand },              .{ .name = "o_stride", .arg = .{ .i = cand.t.stride[0] } },
+                 .{ .name = "CNT", .arg = cand },              .{ .name = "RATIO", .arg = .{ .i = ratio } },
+                 .{ .name = "K", .arg = .{ .i = cb } },        .{ .name = "MODE", .arg = .{ .i = 2 } },
+@@ -291,7 +336,7 @@
+         var one: std.ArrayList(Arg) = .empty;
+         try one.appendSlice(e.a, &job);
+         try one.appendSlice(e.a, &job);
+-        try one.appendSlice(e.a, &.{ .{ .i = 1 }, try e.pos(), .{ .i = ratio }, .{ .i = cbs }, .{ .i = n }, .{ .i = bp[0] } });
++        try one.appendSlice(e.a, &.{ .{ .i = 1 }, p, .{ .i = ratio }, .{ .i = cbs }, .{ .i = n }, .{ .i = bp[0] } });
+         return e.ext(topk_ext, one.items);
+     }
+     var jobs: [2][8]Arg = undefined;
+@@ -305,6 +350,6 @@
+     var args: std.ArrayList(Arg) = .empty;
+     try args.appendSlice(e.a, &jobs[0]);
+     try args.appendSlice(e.a, &jobs[1]);
+-    try args.appendSlice(e.a, &.{ .{ .i = if (blocks) 2 else 1 }, try e.pos(), .{ .i = ratio }, .{ .i = if (blocks or reindex) cbs else 1 }, .{ .i = n }, .{ .i = pl[0] } });
++    try args.appendSlice(e.a, &.{ .{ .i = if (blocks) 2 else 1 }, p, .{ .i = ratio }, .{ .i = if (blocks or reindex) cbs else 1 }, .{ .i = n }, .{ .i = pl[0] } });
+     try e.ext(topk_ext, args.items);
+ }
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -211,6 +211,7 @@
+         .ds_head2_max_rows = try @import("sys").environment.read(u32, "TF_DSV41_DS_HEAD2_MAX_ROWS", 16),
+         .engram_x8_tp = try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_X8_TP", false),
+         .qkv_cols = try @import("sys").environment.read(bool, "TF_DSV41_QKV_COLS", false),
++        .idx_rows = m.f.opts.idx_rows,
+         .kv_bulk_prefix = try @import("sys").environment.read(bool, "TF_DSV41_KV_BULK_PREFIX", false),
+         .lin3 = try @import("sys").environment.read(bool, "TF_DSV41_LIN3", false),
+         .x3ld_issue = try @import("sys").environment.read(bool, "TF_DSV41_X3LD_ISSUE", false),
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -239,6 +239,8 @@
+         var load_cache = @import("core").checkpoint.cache.Load.begin(io, world > 1);
+         defer load_cache.deinit();
+         try @import("session_protocol.zig").preflight(&m.session.plan);
++        if (cuda_stage.isStaged(o) and try @import("sys").environment.read(u32, "TF_DSV41_IDX_ROWS", 0) != 0)
++            return error.UnsupportedIndexRows;
+         const pack12: dk.pack12.Parts = @bitCast(try @import("serve_knobs.zig").pack12(&@import("serve_knobs.zig").env));
+         var so = try sg.optionsFromEnv();
+         if (o.stage_rank != null) so.enabled = false;
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -20,6 +20,7 @@
+     ds_head2_max_rows: u32 = 16,
+     engram_x8_tp: bool = false,
+     qkv_cols: bool = false,
++    idx_rows: u32 = 0,
+     kv_bulk_prefix: bool = false,
+     lin3: bool = false,
+     x3ld_issue: bool = false,
+@@ -125,7 +126,13 @@
+     } = .{},
+ };
+
+-/// The directory's reference-engine `calib-*.json` for `want`'s engine shape; null: none.
++/// Older readers ignore unknown JSON fields. Keep the experimental files outside
++/// their calib-*.json scan so a rollback cannot inherit the split's prices.
++fn tablePrefix(want: Shape) []const u8 {
++    return if (want.idx_rows == 0) "calib-" else "idx-rows-calib-";
++}
++
++/// Find the directory's reference-engine entry for the requested shape.
+ pub fn pick(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape) !?[]u8 {
+     return pickOf(gpa, io, dir, want, .python);
+ }
+@@ -142,7 +149,7 @@
+     var it = d.iterate();
+     while (try it.next(io)) |e| {
+         if (e.kind != .file and e.kind != .sym_link) continue;
+-        if (!std.mem.startsWith(u8, e.name, "calib-") or !std.mem.endsWith(u8, e.name, ".json")) continue;
++        if (!std.mem.startsWith(u8, e.name, tablePrefix(want)) or !std.mem.endsWith(u8, e.name, ".json")) continue;
+         const path = try std.fs.path.join(gpa, &.{ dir, e.name });
+         var keep = false;
+         defer if (!keep) gpa.free(path);
+@@ -155,6 +162,7 @@
+         if (m.shape.world != want.world or m.shape.slots < want.slots or m.shape.dspark != want.dspark or m.shape.id != want.id) continue;
+         if (m.shape.ds_head2_max_rows != want.ds_head2_max_rows or m.shape.lin2_rot != want.lin2_rot) continue;
+         if (m.shape.engram_x8_tp != want.engram_x8_tp) continue;
++        if (m.shape.idx_rows != want.idx_rows) continue;
+         if (m.shape.qkv_cols != want.qkv_cols) continue;
+         if (m.shape.kv_bulk_prefix != want.kv_bulk_prefix) continue;
+         if (m.shape.lin3 != want.lin3) continue;
+@@ -180,7 +188,7 @@
+     return best;
+ }
+
+-/// A Zig measurement's file: calib-zig-<shape SHA-256, 16 hex>.json (one per shape; a new one replaces it).
++/// Keep the legacy file name for the unsplit shape and one file per measured trial shape.
+ pub fn zigName(buf: []u8, want: Shape) ![]const u8 {
+     var key: [384]u8 = undefined;
+     var w = std.Io.Writer.fixed(&key);
+@@ -190,6 +198,7 @@
+     if (want.ds_head2_max_rows != 16 or want.lin2_rot)
+         try w.print(" ds_head2_max_rows={d} lin2_rot={d}", .{ want.ds_head2_max_rows, @intFromBool(want.lin2_rot) });
+     if (want.engram_x8_tp) try w.writeAll(" engram_x8_tp=1");
++    if (want.idx_rows != 0) try w.print(" idx_rows={d}", .{want.idx_rows});
+     if (want.qkv_cols) try w.writeAll(" qkv_cols=1");
+     if (want.kv_bulk_prefix) try w.writeAll(" kv_bulk_prefix=1");
+     if (want.lin3) try w.writeAll(" lin3=1");
+@@ -199,7 +208,7 @@
+     if (want.x3ld_mix8) try w.writeAll(" x3ld_mix8=1");
+     var h: [32]u8 = undefined;
+     std.crypto.hash.sha2.Sha256.hash(w.buffered(), &h, .{});
+-    return std.fmt.bufPrint(buf, "calib-zig-{x}.json", .{h[0..8]});
++    return std.fmt.bufPrint(buf, "{s}zig-{x}.json", .{ tablePrefix(want), h[0..8] });
+ }
+
+ /// What a Zig measurement stores beside its table (meta: method, seconds; rank 0's kept rows).
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -466,3 +466,34 @@
+         try t.expectEqual(@as(f64, @floatFromInt(n + 1)) / 1000, hit.costs.draft);
+     }
+ }
++
++test "CUDA draft costs isolate each index row mode and legacy entries" {
++    const t = std.testing;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    var buf: [256]u8 = undefined;
++    const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++    const knobs: calib_env.Knobs = .{ .mode = "zig", .dir = root };
++    var costs = try costs_mod.defaults(gpa, 64);
++    defer costs.deinit(gpa);
++    var shape: calib_env.Shape = .{ .slots = 8, .world = 2, .dspark = true, .context = 1048576, .lin3 = true, .qkv_cols = true, .ds_head2_max_rows = 40 };
++    for ([_]u32{ 0, 1, 2 }) |m| {
++        shape.idx_rows = m;
++        var miss = try calib_env.load(gpa, io, knobs, shape, 64);
++        defer miss.deinit(gpa);
++        try t.expectEqual(calib_env.Source.measure, miss.source);
++        costs.draft = @floatFromInt(5 + m);
++        const file = try calib_env.store(gpa, io, root, shape, costs, .{ .method = .{}, .seconds = 1 }, 1);
++        defer gpa.free(file);
++        const name = std.fs.path.basename(file);
++        try t.expectEqual(m == 0, std.mem.startsWith(u8, name, "calib-"));
++        try t.expectEqual(m != 0, std.mem.startsWith(u8, name, "idx-rows-calib-zig-"));
++    }
++    for ([_]u32{ 2, 0, 1 }) |m| {
++        shape.idx_rows = m;
++        var hit = try calib_env.load(gpa, io, knobs, shape, 64);
++        defer hit.deinit(gpa);
++        try t.expectEqual(calib_env.Source.cached, hit.source);
++        try t.expectEqual(@as(f64, @floatFromInt(5 + m)), hit.costs.draft);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 171, 95, 39, 66 }, counts);
++    try t.expectEqual([4]usize{ 171, 96, 39, 66 }, counts);
++    for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, true);
++    for ([_][]const u8{ "-1", "3", "1.0", "yes" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_GRAMMAR_COPY", raw, true);
+     for ([_][]const u8{ "-1", "3", "1.0", "yes" }) |raw| try check("TF_DSV41_GRAMMAR_COPY", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+diff --git a/zig/src/families/deepseek_v41/idx_split.zig b/zig/src/families/deepseek_v41/idx_split.zig
+--- a/zig/src/families/deepseek_v41/idx_split.zig
++++ b/zig/src/families/deepseek_v41/idx_split.zig
+@@ -133,3 +133,62 @@
+     if (tmp_elems < @as(usize, @intCast(2 * c.big() * cols))) return error.BadGlue;
+     return c;
+ }
++
++const rows_name = "TF_DSV41_IDX_ROWS";
++
++pub fn rowsMode(get: *const fn ([]const u8) ?[]const u8) !u32 {
++    return @import("sys").environment.value(u32, rows_name, get(rows_name), 0);
++}
++
++pub const Part = struct { start: i64, rows: i64 };
++
++/// Both ranks derive the very same transfer count at all eight sites. The six-row
++/// bucket overlaps two queries so every offset into an i64 row column stays 16B
++/// aligned relative to row zero. Cut.plan drops rank one's first two results.
++pub fn rowsPart(mode_rows: u32, world: u32, rank: u32, row_mode: bool, n: i64, limit: i64) Part {
++    const no: Part = .{ .start = 0, .rows = n };
++    if (mode_rows < 1 or mode_rows > 2 or world != 2 or rank >= world or !row_mode or limit < 131072 or limit > 1048576) return no;
++    switch (n) {
++        16, 24, 32, 48, 64 => {},
++        6, 8, 12 => if (mode_rows != 2) return no,
++        else => return no,
++    }
++    const count = @divFloor(n + 3, 4) * 2;
++    return .{ .start = if (rank == 0) 0 else n - count, .rows = count };
++}
++
++/// Clip a stock row block to this rank. Keep the same pointer specialization
++/// of POS and SL on odd budget steps too. At most one extra row on rank one
++/// restores the stock block's 16B alignment class. Its output is overwritten.
++pub fn clipRows(part: Part, a: i64, rows: i64) ?Part {
++    const end = @min(a + rows, part.start + part.rows);
++    const lo = @max(a, part.start);
++    if (lo >= end) return null;
++    const start = lo - @mod(lo - a, 2);
++    return .{ .start = start, .rows = end - start };
++}
++
++/// A shorter whole-row search can exceed the deepest half-row sample, even
++/// with identical cache geometry. Reserve a closed upper bound for both.
++pub fn reserveRows(p: *@import("buffers.zig").Plan, o: @import("block.zig").Options, cfg: *const @import("config.zig").Config, rows: u32) !void {
++    if (o.idx_rows == 0 or o.world != 2 or !o.rows or o.front_stage or rows < (if (o.idx_rows == 2) @as(u32, 6) else 16) or o.limit < 131072) return;
++    const n: i64 = rows;
++    const cap: i64 = o.limit;
++    const full = n * cap;
++    const budget = @divFloor(o.index_budget, 12);
++    // A blocked launch has at most max(16, floor(budget / NK)) rows.
++    const dense = @min(full, @max(16 * cap, budget));
++    const cb: i64 = cfg.candidate_blocks;
++    const bs: i64 = cfg.candidate_block_size;
++    try p.hold("L.scores", @intCast(4 * @max(dense, n * cb * bs)));
++    try p.hold("w.cand", @intCast(n * cb * 4));
++    try p.hold("L.ix.gather", @intCast(@max(n, 8) * cfg.index_topk * 4));
++    if (full > budget) {
++        try p.hold("L.ix.keys", @intCast(8 * dense));
++        try p.hold("L.ix.bkeys", @intCast(8 * (@divFloor(dense, bs) + n)));
++    }
++    for (0..(rows + 15) / 16) |i| {
++        var buf: [40]u8 = undefined;
++        try p.hold(try std.fmt.bufPrint(&buf, "L.ix.pos{d}", .{i}), 4);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/idx_split_test.zig b/zig/src/families/deepseek_v41/idx_split_test.zig
+--- a/zig/src/families/deepseek_v41/idx_split_test.zig
++++ b/zig/src/families/deepseek_v41/idx_split_test.zig
+@@ -519,3 +519,181 @@
+     const diff = if (r1 >= r0) r1 - r0 else r0 - r1;
+     try testing.expect(diff * 1000 < (r0 + r1) * 3);
+ }
++
++test "index rows: only complete row programs at admissible buckets, equal transfers and aligned subviews" {
++    for (0..129) |nr| for ([_]u32{ 0, 1, 2, 3 }) |m| {
++        const r: i64 = @intCast(nr);
++        const no: xs.Part = .{ .start = 0, .rows = r };
++        const eligible = switch (nr) {
++            16, 24, 32, 48, 64 => m == 1 or m == 2,
++            6, 8, 12 => m == 2,
++            else => false,
++        };
++        for ([_]u32{ 0, 1 }) |rank| {
++            try testing.expectEqual(no, xs.rowsPart(m, 2, rank, false, r, 131072));
++            try testing.expectEqual(no, xs.rowsPart(m, 2, rank, true, r, 131071));
++            try testing.expectEqual(no, xs.rowsPart(m, 2, rank, true, r, 1048577));
++            try testing.expectEqual(no, xs.rowsPart(m, 1, 0, true, r, 131072));
++            try testing.expectEqual(no, xs.rowsPart(m, 3, rank, true, r, 131072));
++            try testing.expectEqual(no, xs.rowsPart(m, 2, 2, true, r, 131072));
++            const part = xs.rowsPart(m, 2, rank, true, r, 131072);
++            if (!eligible) {
++                try testing.expectEqual(no, part);
++                continue;
++            }
++            try testing.expectEqual(part, xs.rowsPart(m, 2, rank, true, r, 1048576));
++            try testing.expect(part.rows * 2 == r + @as(i64, if (r == 6) 2 else 0));
++            try testing.expectEqual(@as(i64, 0), @mod(part.start, 2));
++            const tmp: usize = @intCast(2 * part.rows * 512);
++            try testing.expectError(error.BadGlue, xs.glueCut(2, r, part.rows, 512, 512, tmp - 1));
++            const cut = try xs.glueCut(2, r, part.rows, 512, 512, tmp);
++            const plan = cut.plan(rank);
++            try testing.expectEqual(part.start, plan.send);
++            try testing.expectEqual(part.rows, plan.count);
++            const peer = xs.rowsPart(m, 2, 1 - rank, true, r, 131072);
++            try testing.expectEqual(plan.dst, peer.start + plan.src - @as(i64, 1 - rank) * plan.count);
++            try testing.expectEqual(r, plan.rows + cut.mine(rank)[1] - cut.mine(rank)[0]);
++            for (16..65) |st_| {
++                const st: i64 = @intCast(st_);
++                var a: i64 = 0;
++                var covered_rows: i64 = 0;
++                while (a < r) : (a += st) {
++                    const k = xs.clipRows(part, a, @min(st, r - a)) orelse continue;
++                    try testing.expect(k.start >= a and k.start + k.rows <= @min(r, a + st));
++                    try testing.expectEqual(@mod(a, 2), @mod(k.start, 2));
++                    try testing.expect(k.start >= part.start - 1);
++                    try testing.expectEqual(part.start + covered_rows, @max(k.start, part.start));
++                    covered_rows += k.start + k.rows - @max(k.start, part.start);
++                }
++                try testing.expectEqual(part.rows, covered_rows);
++            }
++        }
++    };
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const f = try Fix.init(a);
++    var o = longOpts(16);
++    o.rows = true;
++    o.world = 2;
++    o.index_bound = true;
++    o.idx_rows = 2;
++    const e = try block.initWindow(a, &f.cfg, &f.w, o, &.{2}, 16, 131056);
++    try testing.expectEqual(0, e.o.idx_rows);
++}
++
++test "index rows: full selection and candidate slices, row table and recount at all eight sites" {
++    var layers: [40]u32 = undefined;
++    for (&layers, 0..) |*v, l| v.* = @intCast(l);
++    for ([_]u32{ 6, 8, 12, 16, 24, 32, 48, 64 }) |rows| for ([_]u32{ 0, 1 }) |rank| {
++        for ([_]i64{ 32768, 131072, 262144, 1048576 }) |depth| {
++            var arena = std.heap.ArenaAllocator.init(testing.allocator);
++            defer arena.deinit();
++            const a = arena.allocator();
++            const f = try Fix.init(a);
++            var o = longOpts(rows);
++            o.rank = rank;
++            o.world = 2;
++            o.rows = true;
++            o.branches = true;
++            o.index_bound = true;
++            o.idx_rows = if (rows < 16) 2 else 1;
++            o.pool = .{ .comp_pages = 8194, .ik_pages = 16385, .pts = 4096, .split = true, .early = true, .union_cap = 256 << 20 };
++            const base = try block.emit(a, &f.cfg, &f.w, o, &layers, rows, depth - rows, true);
++            const cs = try @import("rowmode.zig").transform(a, base, rows, .{ .slots = 8, .rmax = 64, .pts = 4096 });
++            if (depth < 131072) {
++                o.idx_rows = 0;
++                try expectSame(base, try block.emit(a, &f.cfg, &f.w, o, &layers, rows, depth - rows, true));
++                continue;
++            }
++            const part = xs.rowsPart(o.idx_rows, 2, rank, true, rows, depth);
++            var p: buffers.Plan = .{ .a = a };
++            try p.add(cs);
++            try testing.expectEqual(@as(u64, @intCast(2 * part.rows * 512 * 4)), p.sizes.get("L.ix.gather").?);
++            var sites: usize = 0;
++            var extent: i64 = 0;
++            for (cs, 0..) |c, i| {
++                if (std.mem.eql(u8, c.name, "_scores") or std.mem.eql(u8, c.name, "_scores_b")) {
++                    const q = argOf(c, "QI").?.t;
++                    const r = q.shape[0];
++                    const off = @divExact(q.offset, 8192);
++                    try testing.expectEqual(part.start + extent, @max(off, part.start));
++                    try testing.expect(off >= part.start - 1 and off + r <= part.start + part.rows);
++                    try testing.expectEqual(off * 64, argOf(c, "W").?.t.offset);
++                    try testing.expectEqual(512 + off * 8, argOf(c, "POS").?.t.offset);
++                    try testing.expectEqual(1024 + off * 8, argOf(c, "SL").?.t.offset);
++                    try testing.expectEqual(r, argOf(c, "POS").?.t.shape[0]);
++                    try testing.expectEqual(sites >= 4, argOf(c, "GATHER").?.b);
++                    if (sites >= 4) try testing.expectEqual(off * 8192, c.args[6].arg.t.offset);
++                    extent += off + r - @max(off, part.start);
++                } else if (std.mem.startsWith(u8, c.name, "tf_") and std.mem.endsWith(u8, c.name, ".topk")) {
++                    try testing.expectEqual(512 + part.start * 8, c.args[17].arg.t.offset);
++                    try testing.expectEqual(part.rows, c.args[20].arg.i);
++                    try testing.expectEqual(2048 * part.start, c.args[2].arg.t.offset);
++                    try testing.expectEqual(0, c.args[3].arg.t.offset);
++                    if (sites == 3) try testing.expectEqual(part.start * 8192, c.args[10].arg.t.offset);
++                    if (sites >= 4) try testing.expectEqual(part.start * 8192, c.args[1].arg.t.offset);
++                } else if (std.mem.eql(u8, c.name, "glue.ix_gather")) {
++                    try testing.expectEqual(part.rows, extent);
++                    try testing.expectEqual(part.rows, c.args[2].arg.i);
++                    try testing.expectEqual(rows, c.args[0].arg.t.shape[0]);
++                    const count = cs[i + 1];
++                    try testing.expectEqualStrings("glue.counts", count.name);
++                    try testing.expectEqual(@as(i64, 512), count.args[2].arg.t.offset);
++                    try testing.expectEqual(rows, count.args[2].arg.t.shape[0]);
++                    try testing.expectEqual(@as(i64, if (sites < 3) 2 else 1), count.args[3].arg.i);
++                    try testing.expectEqual(c.side, count.side);
++                    extent = 0;
++                    sites += 1;
++                }
++            }
++            try testing.expectEqual(@as(usize, 8), sites);
++            try testing.expectEqual(@as(i64, 0), extent);
++        }
++    };
++}
++
++test "index rows: short full searches fit even when the deepest sample is split" {
++    var layers: [40]u32 = undefined;
++    for (&layers, 0..) |*v, l| v.* = @intCast(l);
++    for ([_]u32{ 0, 1 }) |rank| for ([_]i64{ 16, 64, 256 }) |budget| {
++        var arena = std.heap.ArenaAllocator.init(testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const f = try Fix.init(a);
++        var o = longOpts(64);
++        o.rank = rank;
++        o.world = 2;
++        o.rows = true;
++        o.index_bound = true;
++        o.idx_rows = 1;
++        o.index_budget = budget << 20;
++        o.limit = 131072;
++        o.pool = .{ .comp_pages = 8194, .ik_pages = 16385, .pts = 4096, .split = true, .early = true, .union_cap = 256 << 20 };
++        const row = @import("rowmode.zig");
++        const spec = row.Spec{ .slots = 8, .rmax = 64, .pts = 4096 };
++        var p: buffers.Plan = .{ .a = a };
++        const long = try block.emit(a, &f.cfg, &f.w, o, &layers, 64, o.limit - 64, true);
++        try p.add(try row.transform(a, long, 64, spec));
++        // At 128K the 64 MiB budget gives 42-row blocks. Rank 0 owns
++        // [0,32). Rank 1 uses [32,42) and [42,64), at most 22 rows.
++        if (budget == 64) {
++            const peak_rows: u64 = if (rank == 0) 32 else 22;
++            try testing.expectEqual(peak_rows * 131072 * 4, p.sizes.get("L.scores").?);
++        }
++        try xs.reserveRows(&p, o, &f.cfg, 64);
++        for ([_]i64{ 4096, 32768, 81920, 92160, 129024, 131071, 131072 }) |end| {
++            var sub = std.heap.ArenaAllocator.init(testing.allocator);
++            defer sub.deinit();
++            const g = sub.allocator();
++            const prog = try block.emit(g, &f.cfg, &f.w, o, &layers, 64, end - 64, true);
++            var need: buffers.Plan = .{ .a = g };
++            try need.add(try row.transform(g, prog, 64, spec));
++            if (budget == 64 and end == 81920) try testing.expectEqual(@as(u64, 20 << 20), need.sizes.get("L.scores").?);
++            for (need.sizes.keys(), need.sizes.values()) |role, bytes| {
++                if (!std.mem.startsWith(u8, role, "L.ix.") and !std.mem.eql(u8, role, "w.cand") and !std.mem.eql(u8, role, "L.scores")) continue;
++                try testing.expect((p.sizes.get(role) orelse 0) >= bytes);
++            }
++        }
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -131,7 +131,12 @@
+         }
+         if (eq(c.name, "tf_dsv41_attn_cuda_v1.topk") or eq(c.name, "tf_dsv41_topk_b_v1.topk")) {
+             if (args.len < 22) return error.BadCall;
+-            args[17].arg = w.col(.pos);
++            const pos = args[17].arg;
++            const sub = if (pos == .t and pos.t.role == .buf) w.blocks.get(pos.t.role.buf) else null;
++            if (sub) |b| {
++                if (args[20].arg != .i or args[20].arg.i != b.n) return error.BadCall;
++            }
++            args[17].arg = if (sub) |b| w.colOf(.pos, b) else w.col(.pos);
+             return out;
+         }
+         return out;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -89,6 +89,12 @@
+     f.opts.index_tp_shard = try pk.indexTpShardFor(&env, f.opts.world);
+     // TF_DSV41_IDX_SPLIT: the ranks agreed on it at the TP bootstrap (cuda_model.zig: tp.Config.family)
+     f.opts.idx_split = try idx_split.mode(&env);
++    f.opts.idx_rows = try idx_split.rowsMode(&env);
++    if (f.opts.idx_rows != 0) {
++        if (f.opts.world != 2 or f.opts.front_stage or f.opts.trace or !f.opts.index_bound or f.opts.format != .exl3)
++            return error.UnsupportedIndexRows;
++        try f.cfg.validateRelease();
++    }
+     f.opts.idx_iota = try idxIota(&env);
+     f.opts.rg_tc = try pk.rgTc(&env);
+     f.opts.rg_tc_min_rows = try pk.rgTcMinRows(&env);
+@@ -213,6 +219,7 @@
+     if (f.opts.idx_iota) log.info("index iota: an index layer whose top-k takes all its entries skips its query and scores", .{});
+     if (f.opts.x3ld_compact_tiles) log.info("x3ld compact member tiles enabled above 16 decode rows", .{});
+     if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into the decode expert streamer (TF_DSV41_X3LD_EPI)", .{});
++    if (f.opts.idx_rows != 0) log.info("index rows: TP2 query split at 128K..1M emitted ends (TF_DSV41_IDX_ROWS={d})", .{f.opts.idx_rows});
+     if (f.opts.idx_split != .off) log.info("index split: prefill selections split by rows over the two ranks ({t}: {s}), int32 rows gathered", .{ f.opts.idx_split, if (f.opts.idx_split == .auto) "rows x keys past 4,096 x 65,536" else "every segment of 256 rows or more" });
+     if (f.opts.stream_rb == 1) log.info("stream top-k: _stream_pf (the next tile's key loads issued ahead)", .{});
+     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -43,6 +43,8 @@
+     wire = withSetting(wire, 35, @intFromBool(cut_in));
+     const grammar_copy = try env.read(u32, "TF_DSV41_GRAMMAR_COPY", 0);
+     wire = withSetting(wire, 36, @intCast(grammar_copy)); // bits 36 and 37
++    const idx_rows = try env.read(u32, "TF_DSV41_IDX_ROWS", 0);
++    wire = withSetting(wire, 38, @intCast(idx_rows)); // bits 38 and 39
+     try agree(plan, fitted.protocol(wire));
+     const knobs = @import("serve_knobs.zig");
+     if (match_f) {
+@@ -87,6 +89,27 @@
+             plan.world != 2 or !std.mem.eql(u8, trialRaw("TF_DSV41_GRAMMAR") orelse "1", "1") or
+             !try @import("draft/lookup.zig").Settings.lookupEnabled(trialRaw("TF_DSV41_LOOKUP")) or
+             (grammar_copy == 2 and try env.read(u64, "TF_DSV41_MAX_ROWS", 16) < 5))
++            return error.InvalidEnvironment;
++    }
++    if (idx_rows != 0) {
++        // Row graphs and eager decode both use emitStart. A different bucket
++        // on one peer can cross 128K and change the collective schedule.
++        try agree(plan, settingsWire(&trialRaw, 298, &.{
++            "TF_DSV41_CONTEXT",           "TF_DSV41_SLOTS",            "TF_DSV41_ROWS_CAP",
++            "TF_DSV41_INDEX_BOUND",       "TF_DSV41_INDEX_BUDGET_MIB", "TF_DSV41_IDX_IOTA",
++            "TF_DSV41_INDEX_TP_SHARD",    "TF_DSV41_IDX_SPLIT",        "TF_DSV41_GRAPHS",
++            "TF_DSV41_GRAPHS_MAX",        "TF_DSV41_GRAPHS_PRIME",     "TF_DSV41_GRAPH_BUCKET",
++            "TF_DSV41_GRAPH_BUCKET_GROW", "TF_DSV41_GRAPH_ROWS_MAX",   "TF_DSV41_GRAPH_FLOOR",
++            "TF_DSV41_GRAPH_FLOOR_GIB",   "TF_DSV41_GRAPH_COST_MIB",   "TF_DSV41_ROUND_GRAPH",
++            "TF_DSV41_BRANCHES",          "TF_DSV41_BRANCHES_PRIO",    "TF_DSV41_SEARCH_FIRST",
++            "TF_DSV41_CED_DEVICE",        "TF_DSV41_CED_REPLAY_IMAGE", "TF_DSV41_CED_DRAFT_VALID",
++            "TF_DSV41_DRAFTS",            "TF_DSV41_SLOT_DRAFTS",      "TF_DSV41_DRAFT_GRAPHS",
++            "TF_DSV41_KV_SPLIT",          "TF_DSV41_KV_SPLIT_COMPACT", "TF_DSV41_KV_SPLIT_EARLY",
++            "TF_DSV41_KV_SPLIT_HISTORY",  "TF_DSV41_KV_SPLIT_DEDUP",   "TF_DSV41_KV_MIRROR",
++            "TF_DSV41_POOL_TOKENS",       "TF_DSV41_LAYER_HASH",
++        }));
++        if (plan.world != 2 or !try knobs.indexBound(&knobs.env) or try env.read(u32, "TF_DSV41_SLOTS", 1) < 2 or
++            (try @import("layer_hash.zig").prefixPath(knobs.env("TF_DSV41_LAYER_HASH"))) != null)
+             return error.InvalidEnvironment;
+     }
+     if (gap_flags != 0) try agree(plan, gapWire(&@import("serve_knobs.zig").env));
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -90,6 +90,7 @@
+     .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_HISTORY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_IDX_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 split long decode buckets 16..64, 2 include 6/8/12" },
+     .{ .name = "TF_DSV41_IDX_SPLIT", .scope = .dsv41, .kind = .word, .trim = " \t", .ignore_case = true, .words = &.{ "0", "off", "auto", "1", "on" }, .forms = "0, off, auto, 1 or on, in any case (unset or blank: off)" },
+     .{ .name = "TF_DSV41_IDX_IOTA", .scope = .dsv41, .kind = .flag, .trim = " ", .blank_default = false, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROT_FOLD", .scope = .dsv41, .kind = .word, .trim = " \t\r\n", .words = &.{ "0", "1", "2", "3" }, .forms = "0, 1, 2 or 3 (bit 0 wo_a -> wo_b, bit 1 attention -> wo_a)" },

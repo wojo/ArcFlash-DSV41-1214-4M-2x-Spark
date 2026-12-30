@@ -1,0 +1,744 @@
+Subject: [PATCH] ArcFlash 0302 Compact 33 to 40 live target rows with a guarded LIN3 tail for TensorFold 1ce28b9630b8
+Reuses the Apache TensorFold linear. Physical row-mode windows only. Keep draft planning unchanged. Default off.
+
+diff --git a/zig/kernels/cuda/exl3_block/lin3.cuh b/zig/kernels/cuda/exl3_block/lin3.cuh
+--- a/zig/kernels/cuda/exl3_block/lin3.cuh
++++ b/zig/kernels/cuda/exl3_block/lin3.cuh
+@@ -4,11 +4,12 @@
+
+ namespace dsv41_dense3 {
+
+-template <int K2, int WK, bool Fold>
++template <int K2, int WK, bool Fold, int M = 48>
+ __device__ __forceinline__ void triple48(const LinTable& tab, int y_dtype, const RotOut& ro) {
+     static_assert(K2 == 8 || K2 == 12 || K2 == 16);
+     static_assert(WK == 4 || WK == 8);
+-    constexpr int M = 48, RH = 8, Tiles = 3, CB = 2;
++    static_assert(M == 48 || M == 40);
++    constexpr int RH = 8, Tiles = 3, CB = 2;
+     constexpr int SK = WK == 4 ? 8 : 1, wk = WK;
+     extern __shared__ __align__(16) float red[];
+     __shared__ int last;
+@@ -50,7 +51,13 @@
+ #pragma unroll
+         for (int u = 0; u < Tiles; ++u) {
+             const half* x0 = xh + (size_t)(16 * u + g) * K;
+-            load_a(x0, x0 + (size_t)8 * K, kt0 + i, t, a[u]);
++            // High half of the very last tile is discarded. Never form a pointer past the input.
++            if constexpr (M == 40) {
++                const half* hi = xh + (size_t)min(16 * u + g + 8, 39) * K;
++                load_a(x0, hi, kt0 + i, t, a[u]);
++            } else {
++                load_a(x0, x0 + (size_t)8 * K, kt0 + i, t, a[u]);
++            }
+         }
+ #pragma unroll
+         for (int j = 0; j < 8; j += 2) {
+@@ -70,7 +77,7 @@
+     // Retain the original per-tile counter, split order, rounding and rotation.
+ #pragma unroll
+     for (int tile = 0; tile < Tiles; ++tile) {
+-        const int m0 = 16 * tile, R = 16;
++        const int m0 = 16 * tile, R = M == 48 ? 16 : min(16, M - m0);
+         const int pass = m0 >> 4;
+         for (int rlo = 0; rlo < R; rlo += 8) {
+             const int rn = min(R - rlo, 8);
+@@ -160,3 +167,21 @@
+ DSV41_DECLARE_LIN3(12)
+ DSV41_DECLARE_LIN3(16)
+ #undef DSV41_DECLARE_LIN3
++
++#define DSV41_DECLARE_LIN3_R40(B)                                                                               \
++    extern "C" __global__ void __launch_bounds__(128, 1) tf_dsv41_lin3_r40_w4_##B(                              \
++        const dsv41_x3seg::LinTable tab, int dt, int) {                                                         \
++        dsv41_dense3::triple48<B, 4, false, 40>(tab, dt, {});                                                   \
++    }                                                                                                           \
++    extern "C" __global__ void __launch_bounds__(256, 1) tf_dsv41_lin3_r40_w8_##B(                              \
++        const dsv41_x3seg::LinTable tab, int dt, int) {                                                         \
++        dsv41_dense3::triple48<B, 8, false, 40>(tab, dt, {});                                                   \
++    }                                                                                                           \
++    extern "C" __global__ void __launch_bounds__(128, 1) tf_dsv41_lin3_r40_rot_##B(                             \
++        const dsv41_x3seg::LinTable tab, int dt, int, const dsv41_dense3::RotOut ro) {                          \
++        dsv41_dense3::triple48<B, 4, true, 40>(tab, dt, ro);                                                    \
++    }
++DSV41_DECLARE_LIN3_R40(8)
++DSV41_DECLARE_LIN3_R40(12)
++DSV41_DECLARE_LIN3_R40(16)
++#undef DSV41_DECLARE_LIN3_R40
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -72,6 +72,15 @@
+     pending("dsv41_lin2", "tf_dsv41_lin3_w8_12", 256, 32768, 1, false),
+     pending("dsv41_lin2", "tf_dsv41_lin3_w8_16", 256, 32768, 1, false),
+     pending("dsv41_lin2", "tf_dsv41_lin3_w8_8", 256, 32768, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_rot_12", 128, 16384, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_rot_16", 128, 16384, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_rot_8", 128, 16384, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_w4_12", 128, 16384, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_w4_16", 128, 16384, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_w4_8", 128, 16384, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_w8_12", 256, 32768, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_w8_16", 256, 32768, 1, false),
++    pending("dsv41_lin2", "tf_dsv41_lin3_r40_w8_8", 256, 32768, 1, false),
+     pending("dsv41_pfdense_k16", "tf_dsv41_pfd_shared16_combine", 256, 65536, 1, true),
+     pending("dsv41_pfdense_k16", "tf_dsv41_pfd_shared16_dual", 256, 49152, 1, true),
+     pending("dsv41_x3gm3", "tf_dsv41_x3gm_fp8_dn_v2_ahead_k6", 512, 69632, 1, true),
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -322,6 +322,7 @@
+ }
+
+ pub const Ops = struct {
++    target40: bool = false,
+     f: *const Functions,
+     s: cuda.Stream,
+
+@@ -441,7 +442,7 @@
+         var use_lin2 = false;
+         if (o.f.lin2) |l2| if (l2.mode.lanes and lin2.multiTile(M) and width_ok) {
+             f = l2.lanes[ki][if (wk == 8) 1 else 0]; // TF_DSV41_LIN2: one weight pass per 32 rows (M=17..64)
+-            if (l2.select48(&tab, M, k2, wk, false)) |triple| f = triple;
++            if (l2.selectTriple(&tab, M, k2, wk, false, o.target40)) |triple| f = triple;
+             use_lin2 = true;
+         };
+         try o.tableLaunchSmem(f, tab, y_dtype, M, programs, wk, if (use_lin2) redSmem(wk, M) else lanesRedSmem(wk, M), pdl);
+diff --git a/zig/src/cuda/exl3_block_lin2.zig b/zig/src/cuda/exl3_block_lin2.zig
+--- a/zig/src/cuda/exl3_block_lin2.zig
++++ b/zig/src/cuda/exl3_block_lin2.zig
+@@ -22,7 +22,7 @@
+ }
+
+ /// TF_DSV41_LIN2[_PF|_WK|_CLUSTER]: lin2.cu's one-pass 17-32-row variants of the dense linears; bad values refused.
+-pub const Lin2Mode = struct { lanes: bool = false, linear: bool = false, pf: bool = true, wk4: bool = true, wk8: bool = true, cluster: bool = false, triple: bool = false };
++pub const Lin2Mode = struct { lanes: bool = false, linear: bool = false, pf: bool = true, wk4: bool = true, wk8: bool = true, cluster: bool = false, triple: bool = false, verify40: bool = false };
+
+ /// TF_DSV41_LIN2_CLUSTER's value: unset / empty / 0 off, 1 on, anything else refused.
+ pub fn lin2Cluster(v: ?[]const u8) !bool {
+@@ -84,6 +84,7 @@
+
+ pub const Lin2 = struct {
+     triple: ?[3 * triple_widths.len]cuda.Function = null,
++    tail: ?[3 * triple_widths.len]cuda.Function = null,
+
+     module: cuda.Module,
+     mode: Lin2Mode,
+@@ -92,6 +93,16 @@
+     /// TF_DSV41_LIN2_CLUSTER: lanesc at lanesc_cfgs (resolved only with the knob: an older lin2 fatbin still loads)
+     lanesc: [dense3_k2s.len][lanesc_cfgs.len]cuda.Function = undefined,
+
++    /// Only row-mode target programs explicitly tagged at construction can request the compact tail.
++    pub fn selectTriple(self: *const Lin2, tab: *const LinTable, rows: usize, k2: u32, wk: usize, fold: bool, compact: bool) ?cuda.Function {
++        if (!compact) return self.select48(tab, rows, k2, wk, fold);
++        if (rows != 40 or !self.mode.verify40 or !self.mode.triple) return null;
++        const set = if (self.tail) |*t| t else return null;
++        if (!(if (wk == 8) self.mode.wk8 else self.mode.wk4)) return null;
++        // Same packing, strides, segment widths, split count and rotation constraints as the 48-row entry.
++        return set[tripleIndex(tab, 48, k2, wk, fold) orelse return null];
++    }
++
+     pub fn select48(self: *const Lin2, tab: *const LinTable, rows: usize, k2: u32, wk: usize, fold: bool) ?cuda.Function {
+         const set = if (self.triple) |*t| t else return null;
+         if (!(if (wk == 8) self.mode.wk8 else self.mode.wk4)) return null;
+@@ -110,6 +121,7 @@
+         if (mode.cluster) inline for (dense3_k2s, 0..) |k2, i| inline for (lanesc_cfgs, 0..) |c, j| {
+             l.lanesc[i][j] = try module.function(lanescSymbol(k2, c[0], c[1], c[2]));
+         };
++        if (mode.verify40 and !mode.triple) return error.Verify40RequiresLin3;
+         if (mode.triple) {
+             if (!mode.lanes) return error.Lin3RequiresLin2Lanes;
+             var set: [3 * triple_widths.len]cuda.Function = undefined;
+@@ -117,6 +129,12 @@
+                 set[3 * i + j] = try module.function(std.fmt.comptimePrint("tf_dsv41_lin3_{s}_{d}", .{ tag, k2 }));
+             };
+             l.triple = set;
++            if (mode.verify40) {
++                inline for (triple_widths, 0..) |k2, i| inline for (.{ "w4", "w8", "rot" }, 0..) |tag, j| {
++                    set[3 * i + j] = try module.function(std.fmt.comptimePrint("tf_dsv41_lin3_r40_{s}_{d}", .{ tag, k2 }));
++                };
++                l.tail = set;
++            }
+         }
+         return l;
+     }
+@@ -185,6 +203,21 @@
+                 x.stride_k = 32 * k2;
+                 x.stride_nb = 320 * x.stride_k;
+             }
++            var driver: cuda.Driver = undefined;
++            var l2: Lin2 = .{ .module = undefined, .mode = .{ .lanes = true, .triple = true, .verify40 = true }, .lanes = undefined, .linear = undefined };
++            var handle: [9]cuda.Function = undefined;
++            for (&handle, 0..) |*dst, h| dst.* = .{ .d = &driver, .handle = @ptrFromInt(200 + h) };
++            l2.tail = handle;
++            for (&handle, 0..) |*dst, h| dst.* = .{ .d = &driver, .handle = @ptrFromInt(300 + h) };
++            l2.triple = handle;
++            const marked = l2.selectTriple(&tab, 40, k2, wk, false, true).?;
++            try t.expectEqual(200 + ix * 3 + j, @intFromPtr(marked.handle.?));
++            try t.expectEqual(300 + ix * 3 + j, @intFromPtr(l2.selectTriple(&tab, 48, k2, wk, false, false).?.handle.?));
++            try t.expect(l2.selectTriple(&tab, 40, k2, wk, false, false) == null); // unmarked drafter
++            try t.expect(l2.selectTriple(&tab, 48, k2, wk, false, true) == null);
++            try t.expect((l2.selectTriple(&tab, 40, k2, wk, true, true) != null) == (wk == 4));
++            l2.mode.verify40 = false;
++            try t.expect(l2.selectTriple(&tab, 40, k2, wk, false, true) == null);
+             try t.expectEqual(@as(?usize, ix * 3 + j), tripleIndex(&tab, 48, k2, wk, false));
+             try t.expectEqual(if (wk == 4) @as(?usize, ix * 3 + 2) else null, tripleIndex(&tab, 48, k2, wk, true));
+             for (0..65) |r| if (r != 48) {
+diff --git a/zig/src/cuda/exl3_block_rot.zig b/zig/src/cuda/exl3_block_rot.zig
+--- a/zig/src/cuda/exl3_block_rot.zig
++++ b/zig/src/cuda/exl3_block_rot.zig
+@@ -110,7 +110,7 @@
+     const shared = wk * @min(M, 8) * 128 * 4;
+     var launch_fn = f.select(ki, ci, M);
+     if (f.paired != null) if (o.f.lin2) |*l2| {
+-        if (l2.select48(&tab, M, k2, wk, true)) |triple| launch_fn = triple;
++        if (l2.selectTriple(&tab, M, k2, wk, true, o.target40)) |triple| launch_fn = triple;
+     };
+     try cuda.launch.launch(launch_fn, .{ .grid = .{ .x = @intCast(programs), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wk * 32) }, .shared = @intCast(shared), .pdl = pdl }, o.s, &a);
+ }
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -7,7 +7,6 @@
+ const dspark_emit = @import("dspark_emit.zig");
+ const check = @import("calls_check.zig");
+ const graphs = @import("graphs.zig");
+-const rowtab = @import("rowtab.zig");
+ const rowmode = @import("rowmode.zig");
+ const triton_call = @import("triton_call.zig");
+ const Config = @import("config.zig").Config;
+@@ -411,7 +410,7 @@
+     if (sv.slots > 1) {
+         var o = sv.o;
+         o.rows = true;
+-        for (rowtab.buckets) |R| {
++        for (@import("verify40.zig").execution(sv.cap, false, true)) |R| {
+             if (R > sv.cap) break;
+             for (ends) |e| {
+                 const start = @as(i64, @intCast(e)) + 1 - R;
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -14,6 +14,7 @@
+ const graphs = @import("graphs.zig");
+ const round_graph = @import("round_graph.zig");
+ const rowtab = @import("rowtab.zig");
++const verify40 = @import("verify40.zig");
+ const rowmode = @import("rowmode.zig");
+ const slots_mod = @import("slots.zig");
+ const iface = @import("draft/iface.zig");
+@@ -47,6 +48,7 @@
+     /// rows a slot's window holds at most under the cap: the stashes' stride a slot
+     seg: u32,
+     settings: graphs.Settings,
++    compact: bool = false,
+     tab: Table,
+     /// each ratio-2 kv source's projection rows of pending slots, [S, seg, 2D] bf16 (a round split over forwards)
+     stash: std.ArrayList(Stash) = .empty,
+@@ -106,6 +108,7 @@
+         assembled = true;
+         const moved = try gap.Settings.fromEnv();
+         if (moved.bits() != 0) b.gaps = .{ .set = moved };
++        b.compact = try verify40.enabled(f.opts, cap, s);
+         if (try WinProf.fromEnv()) b.prof = try gpa.create(WinProf);
+         if (b.prof) |p| p.* = .{};
+         @memset(b.pend, null);
+@@ -191,6 +194,7 @@
+             f.head_rows = @max(f.head_rows, R);
+         }
+         try @import("idx_split.zig").reserveRows(p, rowOptions(f), f.cfg, max_bucket);
++        if (try verify40.requested()) try verify40.plan(f, p, nslots, cap, k.slot.max_pages);
+     }
+
+     pub fn pending(b: *const Batch, slot: u32) ?Pend {
+@@ -231,7 +235,8 @@
+         try rowtab.check(mix, b.ss.n, @intCast(f.opts.limit));
+         const n = rowtab.totalRows(mix);
+         if (ids.len != n) return error.BadWindow;
+-        const R = rowtab.bucketRows(n, b.cap) orelse return error.RowsCap;
++        const R = verify40.physical(n, b.cap, b.compact) orelse return error.RowsCap;
++        if (b.prof) |profile| profile.observe(mix.len, n, R);
+         try b.ss.deactivate();
+         for (mix) |m| if (m.start != b.ss.states[m.slot].pos or b.pend[m.slot] != null) return error.NotAChain;
+         if (b.ss.leads()) try b.send(mix, ids, more);
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -49,7 +49,7 @@
+     const a = f.arena.allocator();
+     const start = graphs.emitStart(key.rows, key.ctx, s, @intCast(f.opts.limit));
+     const one = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), key.rows, start, true);
+-    const cs = try rowmode.transform(a, one, key.rows, .{ .slots = b.ss.n, .rmax = b.cap, .pts = f.kv.?.slot.max_pages });
++    const cs = try rowmode.transform(a, one, key.rows, .{ .slots = b.ss.n, .rmax = b.cap, .pts = f.kv.?.slot.max_pages, .target40 = b.compact and key.rows == 40 });
+     const prog: Program = .of(cs, b.rg);
+     try b.programs.put(b.gpa, key, prog);
+     return prog;
+diff --git a/zig/src/families/deepseek_v41/batch_prof.zig b/zig/src/families/deepseek_v41/batch_prof.zig
+--- a/zig/src/families/deepseek_v41/batch_prof.zig
++++ b/zig/src/families/deepseek_v41/batch_prof.zig
+@@ -10,6 +10,15 @@
+     ns: [nsteps]u64 = @splat(0),
+     n: [nsteps]u64 = @splat(0),
+     windows: u64 = 0,
++    // Only allocated with the existing host profiler. Never record tokens, slot IDs or request contents.
++    census: [9][@import("rowtab.zig").rows_max + 1]u64 = @splat(@splat(0)),
++    charged: [9][@import("rowtab.zig").rows_max + 1]u64 = @splat(@splat(0)),
++
++    pub fn observe(p: *WinProf, windows: usize, real: u32, physical: u32) void {
++        const i = if (windows <= 8) windows else 0;
++        p.census[i][real] += 1;
++        p.charged[i][real] += physical;
++    }
+
+     pub fn fromEnv() !bool {
+         return @import("sys").environment.read(bool, "TF_DSV41_WIN_PROF", false);
+@@ -46,6 +55,9 @@
+     };
+
+     pub fn log(p: *const WinProf, rank: u32) void {
++        for (&p.census, 0..) |*hist, i| for (hist, 0..) |n, real| {
++            if (n > 0) std.log.scoped(.dsv41).info("target windows rank={d} segments={d} live={d} calls={d} physical_sum={d}", .{ rank, i, real, n, p.charged[i][real] });
++        };
+         var buf: [1024]u8 = undefined;
+         var w: std.Io.Writer = .fixed(&buf);
+         for (std.enums.values(Step)) |st| {
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -251,16 +251,16 @@
+     const drafts = if (dev) |d| d.want == .graphs and d.cache.settings.on else false;
+     const block = if (drafts) m.f.cfg.dspark_block else 0;
+     const t0 = ph.nowNs();
+-    try primeSlots(&m.gt, m.draftPass(), m.slots, ids, cap, block);
++    try primeSlots(&m.gt, m.draftPass(), m.slots, ids, cap, block, if (m.rows) |b| b.compact else false);
+     log.info("dsv41 graph priming finished in {d:.1} ms (context bucket 0, {d} slots)", .{ @as(f64, @floatFromInt(ph.nowNs() - t0)) / 1e6, m.slots });
+ }
+
+-fn primeSlots(gt: anytype, pass: ?iface.Pass, n: usize, ids: []const u32, cap: u32, block: usize) !void {
++fn primeSlots(gt: anytype, pass: ?iface.Pass, n: usize, ids: []const u32, cap: u32, block: usize, compact: bool) !void {
+     const store = gt.sessions;
+     gt.sessions = null;
+     defer gt.sessions = store;
+     const tgt = gt.target();
+-    const result = primeWindows(tgt, gt, pass, n, ids, cap, block);
++    const result = primeWindows(tgt, gt, pass, n, ids, cap, block, compact);
+     // Even a partial prefill or failed capture must release every slot before reattaching the store.
+     var failure: ?anyerror = null;
+     for (0..n) |i| {
+@@ -274,7 +274,7 @@
+     if (failure) |err| return err;
+ }
+
+-fn primeWindows(tgt: iface.Target, gt: anytype, pass: ?iface.Pass, n: usize, ids: []const u32, cap: u32, block: usize) !void {
++fn primeWindows(tgt: iface.Target, gt: anytype, pass: ?iface.Pass, n: usize, ids: []const u32, cap: u32, block: usize, compact: bool) !void {
+     const per_slot = @min(cm.slot_rows, ids.len - 2);
+     const start = ids.len - per_slot;
+     const lens: [iface.max_slots]usize = @splat(start + 1);
+@@ -286,8 +286,9 @@
+     var outs: [iface.max_slots][]u32 = undefined;
+     const draws: [cm.slot_rows]u64 = @splat(0);
+     // Narrow keys are used last, so a small LRU cache retains them.
+-    for (0..graphs.row_buckets.len) |j| {
+-        const rows = graphs.row_buckets[graphs.row_buckets.len - 1 - j];
++    const ladder = @import("verify40.zig").execution(cap, true, compact);
++    for (0..ladder.len) |j| {
++        const rows = ladder[ladder.len - 1 - j];
+         if (rows > cap or rows > ids.len or rows > n * per_slot) continue;
+         var left: usize = rows;
+         var count: usize = 0;
+@@ -418,18 +419,18 @@
+     var buf: [64]u32 = undefined;
+     const ids = cm.fallbackIds(1000, &buf);
+     var x: Mock = .{};
+-    try primeSlots(&x, x.pass(), x.slots, ids, 64, 5);
++    try primeSlots(&x, x.pass(), x.slots, ids, 64, 5, false);
+     try x.clean();
+     try t.expectEqualSlices(usize, &.{ 64, 48, 32, 24, 16, 12, 9, 8, 7, 6, 5, 4, 3, 2, 1 }, &x.widths);
+     try t.expectEqual(dsd.check_passes + x.slots, x.proposals);
+     for (x.resets) |r| try t.expectEqual(@as(usize, 2), r);
+     var small: Mock = .{ .slots = 1 };
+-    try primeSlots(&small, null, 1, ids, 10, 0);
++    try primeSlots(&small, null, 1, ids, 10, 0, false);
+     try small.clean();
+     try t.expectEqualSlices(usize, &.{ 9, 8, 7, 6, 5, 4, 3, 2, 1 }, small.widths[0..small.windows]);
+     inline for (.{ .prefill, .window, .draft, .release }, .{ error.TestPrefill, error.TestWindow, error.TestDraft, error.TestRelease }) |stage, err| {
+         var bad: Mock = .{ .fail = stage };
+-        try t.expectError(err, primeSlots(&bad, bad.pass(), bad.slots, ids, 64, 5));
++        try t.expectError(err, primeSlots(&bad, bad.pass(), bad.slots, ids, 64, 5, false));
+         try bad.clean();
+         for (bad.resets) |r| try t.expect(r >= 1);
+     }
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -109,7 +109,7 @@
+     @import("catalog_geometry.zig").dense(try dk.dense.Functions.resolve(m[4], m[5], m[6]));
+     @import("catalog_geometry.zig").denseM8(try dk.dense.M8.resolve(m[6]));
+     @import("catalog_geometry.zig").rot(try dk.dense.Rot.resolve(m[6], true));
+-    @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .triple = true }));
++    @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .triple = true, .verify40 = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").attnRot(try dk.attn_rot.Rot.resolve(m[7], 262144));
+     var pf = try dk.attn_pf.Set.resolve(m[7], 262144);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -196,7 +196,7 @@
+     if (f.dn_v2_acc16) |v| note(v.f, g.dn_v2_threads, g.dn_v2_smem, 1);
+ }
+ pub fn lin2(f: dk.dense.Lin2) void {
+-    if (f.triple) |set| for (set, 0..) |fun, i| {
++    inline for (.{ f.triple, f.tail }) |program| if (program) |set| for (set, 0..) |fun, i| {
+         const wk: u32 = if (i % 3 == 1) 8 else 4;
+         note(fun, wk * 32, wk * 4096, 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 174, 96, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 175, 96, 39, 67 }, counts);
++    try check("TF_DSV41_VERIFY40", "1", true);
++    try check("TF_DSV41_VERIFY40", "2", false);
+     for ([_][]const u8{ "0", "1", " 1\t" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, true);
+     for ([_][]const u8{ "2", "yes", "on" }) |raw| try check("TF_DSV41_PAGE_SORT", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, true);
+diff --git a/zig/src/families/deepseek_v41/idx_split.zig b/zig/src/families/deepseek_v41/idx_split.zig
+--- a/zig/src/families/deepseek_v41/idx_split.zig
++++ b/zig/src/families/deepseek_v41/idx_split.zig
+@@ -149,7 +149,7 @@
+     const no: Part = .{ .start = 0, .rows = n };
+     if (mode_rows < 1 or mode_rows > 2 or world != 2 or rank >= world or !row_mode or limit < 131072 or limit > 1048576) return no;
+     switch (n) {
+-        16, 24, 32, 48, 64 => {},
++        16, 24, 32, 40, 48, 64 => {},
+         6, 8, 12 => if (mode_rows != 2) return no,
+         else => return no,
+     }
+diff --git a/zig/src/families/deepseek_v41/idx_split_test.zig b/zig/src/families/deepseek_v41/idx_split_test.zig
+--- a/zig/src/families/deepseek_v41/idx_split_test.zig
++++ b/zig/src/families/deepseek_v41/idx_split_test.zig
+@@ -525,7 +525,7 @@
+         const r: i64 = @intCast(nr);
+         const no: xs.Part = .{ .start = 0, .rows = r };
+         const eligible = switch (nr) {
+-            16, 24, 32, 48, 64 => m == 1 or m == 2,
++            16, 24, 32, 40, 48, 64 => m == 1 or m == 2,
+             6, 8, 12 => m == 2,
+             else => false,
+         };
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -180,6 +180,8 @@
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+             lm.triple = try @import("sys").environment.value(bool, "TF_DSV41_LIN3", env("TF_DSV41_LIN3"), false);
++            lm.verify40 = try @import("sys").environment.value(bool, "TF_DSV41_VERIFY40", env("TF_DSV41_VERIFY40"), false);
++            if (lm.verify40 and !lm.triple) return error.Verify40RequiresLin3;
+             if (lm.triple and !lm.lanes) return error.Lin3RequiresLin2Lanes;
+             break :blk lm;
+         });
+@@ -268,6 +270,7 @@
+         errdefer m.unload();
+         k.dense.lin2 = try dense.Lin2.resolve(m, mode);
+         std.log.scoped(.dsv41).info("lin2: 17-32-row {s} launches as two-tile variants (one pass over the weights){s}{s}", .{ if (mode.lanes and mode.linear) "dense3 and linear.cu" else if (mode.lanes) "dense3" else "linear.cu", if (mode.linear and !mode.pf) ", linear2 without the k-step prefetch" else "", if (mode.lanes and !mode.wk8) ", lanes2 at 4-warp CTAs only" else if (mode.lanes and !mode.wk4) ", lanes2 at 8-warp CTAs only" else "" });
++        if (mode.verify40) std.log.scoped(.dsv41).info("verified LIN3 compact symbols loaded for target rows 33..40", .{});
+         if (mode.triple) std.log.scoped(.dsv41).info("lin3 enabled for compatible 48-row dense projections", .{});
+         if (mode.cluster) std.log.scoped(.dsv41).info("lin2: dense3's split-K launches of up to 32 rows reduce their partials in a cluster's shared memory (TF_DSV41_LIN2_CLUSTER)", .{});
+     }
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -191,7 +191,16 @@
+     }
+     if (is(ext, "tensorfold_exl3_linear_v4")) return linearExt(k.linears(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_x3seg_v3")) return segExt(k.linears(s), func, args, kwargs, false);
+-    if (is(ext, "tf_dsv41_dense3_v1")) return segExt(k.linears(s), func, args, kwargs, true);
++    if (is(ext, "tf_dsv41_dense3_v1")) {
++        var linears = k.linears(s);
++        if (is(func, "linear40")) {
++            const two = linears.f.lin2 orelse return error.Unsupported;
++            if (two.tail == null) return error.Unsupported;
++            linears.target40 = true;
++            return segExt(linears, "linear", args, kwargs, true);
++        }
++        return segExt(linears, func, args, kwargs, true);
++    }
+     if (is(ext, "tensorfold_exl3_experts_v1")) return expertsExt(k.experts(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_x3ld_v1") or is(ext, "tf_dsv41_x3pf_v1")) return groupedExt(k.experts(s), ext, func, args, kwargs);
+     if (is(ext, "tf_dsv41_x3gm_v1")) return x3gmExt(k.experts(s), func, args, kwargs, k.gm_v3, k.gm_ahead, k.gm_fp8);
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -11,6 +11,7 @@
+ pub const table_role = "s.rows.tab";
+
+ pub const Spec = struct {
++    target40: bool = false,
+     /// stacked slots
+     slots: u32,
+     /// the row table's columns hold this many rows
+@@ -193,6 +194,10 @@
+     defer w.blocks.deinit(a);
+     const out = try a.alloc(calls.Call, cs.len);
+     for (cs, out) |c, *o| o.* = try w.call(c);
++    if (s.target40) {
++        if (R != 40 or s.rmax < 48) return error.BadVerify40;
++        try @import("verify40.zig").protect(a, out);
++    }
+     return out;
+ }
+
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -53,7 +53,47 @@
+     wire = withSetting(wire, 42, @intFromBool(wide_stores));
+     const sort_pages = try env.read(bool, "TF_DSV41_PAGE_SORT", false);
+     wire = withSetting(wire, 43, @intFromBool(sort_pages));
++    const verify40 = try env.read(bool, "TF_DSV41_VERIFY40", false);
++    wire = withSetting(wire, 44, @intFromBool(verify40));
+     try agree(plan, fitted.protocol(wire));
++    if (verify40) try agree(plan, settingsWire(&trialRaw, 302, &.{
++        "TF_DSV41_R1",
++        "TF_DSV41_LIN2",
++        "TF_DSV41_LIN2_WK",
++        "TF_DSV41_LIN2_PF",
++        "TF_DSV41_LIN2_ROT",
++        "TF_DSV41_LIN3",
++        "TF_DSV41_ROT_FOLD",
++        "TF_DSV41_CONTEXT",
++        "TF_DSV41_SLOTS",
++        "TF_DSV41_ROWS_CAP",
++        "TF_DSV41_DRAFTS",
++        "TF_DSV41_INDEX_BOUND",
++        "TF_DSV41_INDEX_BUDGET_MIB",
++        "TF_DSV41_IDX_ROWS",
++        "TF_DSV41_IDX_IOTA",
++        "TF_DSV41_INDEX_TP_SHARD",
++        "TF_DSV41_IDX_SPLIT",
++        "TF_DSV41_KV_SPLIT",
++        "TF_DSV41_KV_SPLIT_COMPACT",
++        "TF_DSV41_KV_SPLIT_EARLY",
++        "TF_DSV41_GRAPHS",
++        "TF_DSV41_GRAPHS_MAX",
++        "TF_DSV41_GRAPHS_PRIME",
++        "TF_DSV41_GRAPH_BUCKET",
++        "TF_DSV41_GRAPH_BUCKET_GROW",
++        "TF_DSV41_GRAPH_ROWS_MAX",
++        "TF_DSV41_GRAPH_FLOOR",
++        "TF_DSV41_ROUND_GRAPH",
++        "TF_DSV41_LAYER_HASH",
++        "TF_DSV41_QKV_COLS",
++        "TF_DSV41_BRANCHES",
++        "TF_DSV41_EXL3_HEAD",
++        "TF_DSV41_MHC_PFDEC",
++        "TF_DSV41_FRONT_SPLIT",
++        "TF_DSV41_EXPERT_TOPP",
++        "TF_DSV41_PACK12",
++    }));
+     const knobs = @import("serve_knobs.zig");
+     if (match_f) {
+         try agree(plan, settingsWire(&knobs.env, 292, &.{
+diff --git a/zig/src/families/deepseek_v41/verify40.zig b/zig/src/families/deepseek_v41/verify40.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/verify40.zig
+@@ -0,0 +1,182 @@
++//! Compact target verification after packing. The logical buckets, slot prices and DSpark programs stay fixed.
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const rows = @import("rowtab.zig");
++const graphs = @import("graphs.zig");
++const eq = std.mem.eql;
++
++pub fn requested() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_VERIFY40", false);
++}
++
++pub fn enabled(o: @import("block.zig").Options, cap: u32, s: graphs.Settings) !bool {
++    if (!try requested()) return false;
++    if (!o.r1 or o.format != .exl3 or o.world != 2 or o.rank >= 2 or o.front_stage or o.trace or
++        cap < 48 or s.bucket < 48 or o.limit < 48) return error.UnsupportedVerify40;
++    return true;
++}
++
++const cut = std.mem.indexOfScalar(u32, &rows.buckets, 48).?;
++const with_tail = rows.buckets[0..cut].* ++ [_]u32{40} ++ rows.buckets[cut..].*;
++const warm_tail = with_tail[0 .. graphs.row_buckets.len + 1];
++comptime {
++    std.debug.assert(eq(u32, &graphs.row_buckets, rows.buckets[0..graphs.row_buckets.len]));
++}
++
++/// Asset enumeration includes both plans in the same build. An undersized cap never gains a new bucket.
++pub fn execution(cap: u32, prime: bool, on: bool) []const u32 {
++    if (on and cap >= 48) return if (prime) warm_tail else &with_tail;
++    return if (prime) &graphs.row_buckets else &rows.buckets;
++}
++
++pub fn physical(n: u32, cap: u32, on: bool) ?u32 {
++    const usual = rows.bucketRows(n, cap) orelse return null;
++    return if (on and usual == 48 and n <= 40) 40 else usual;
++}
++
++/// Include every reachable context end without keeping the temporary programs alive.
++pub fn plan(f: *@import("forward.zig").Forward, p: *@import("buffers.zig").Plan, nslots: u32, cap: u32, pts: i64) !void {
++    const block = @import("block.zig");
++    var opts = f.opts;
++    opts.rows = true;
++    const s = try graphs.Settings.fromEnvOr(f.graphs_default);
++    _ = try enabled(f.opts, cap, s);
++    // Score blocks can hit larger scratch spans before the deepest context. Include every graph end.
++    var ctx: u32 = 0;
++    while (true) : (ctx += 1) {
++        var pa = std.heap.ArenaAllocator.init(f.gpa);
++        defer pa.deinit();
++        const pool = pa.allocator();
++        const start = graphs.emitStart(40, ctx, s, @intCast(f.opts.limit));
++        const cs = try block.emit(pool, f.cfg, f.widths, opts, try f.backbone(pool), 40, start, true);
++        try p.add(try @import("rowmode.zig").transform(pool, cs, 40, .{ .slots = nslots, .rmax = cap, .pts = pts, .target40 = true }));
++        if (start + 40 >= f.opts.limit) break;
++    }
++}
++
++// These are disjoint window buffers in Runner.bind, with the same pitches as at M=48. Bound every
++// non-library view into one of these buffers to the low 40 rows, including side-stream slices and lists.
++fn pitch(name: []const u8) ?i64 {
++    const names = [_][]const u8{ "L.engram.rows", "L.engram.kv", "w.out", "L.lat", "L.comp", "L.ix_k", "L.ix_w", "w.L2.comp", "w.L8.comp", "w.L14.comp" };
++    const strides = [_]i64{ 6144, 25600, 5120, 512, 512, 128, 32, 1024, 1024, 1024 };
++    for (names, strides) |n, rs| if (eq(u8, n, name)) return rs;
++    return null;
++}
++
++const Roles = std.StringHashMapUnmanaged(void);
++fn bounded(active: *const Roles, x: calls.Arg) error{BadVerify40}!void {
++    switch (x) {
++        .list => |xs| for (xs) |v| try bounded(active, v),
++        .t, .opaque_table => |t| {
++            if (t.role != .buf or !active.contains(t.role.buf)) return;
++            const rs = pitch(t.role.buf) orelse return error.BadVerify40;
++            if (t.dt != .bf16 or t.shape.len != 2 or t.stride.len != 2 or t.offset < 0 or @mod(t.offset, 2) != 0 or
++                t.stride[0] != rs or t.stride[1] != 1 or t.shape[0] < 1 or t.shape[0] > 40 or t.shape[1] < 1 or
++                t.shape[1] > rs or @mod(t.offset, rs * 2) + 2 * t.shape[1] > rs * 2 or
++                @divTrunc(t.offset, rs * 2) > 40 - t.shape[0])
++            {
++                return error.BadVerify40;
++            }
++        },
++        else => {},
++    }
++}
++
++fn pair(x: []const u8, y: []const u8, w: []const u8, n: i64) bool {
++    if (eq(u8, x, "L.lat")) return eq(u8, y, "L.ix_k") and n == 128 and std.mem.endsWith(u8, w, ".attn.ix_wk.plain");
++    if (eq(u8, x, "L.engram.rows"))
++        return eq(u8, y, "L.engram.kv") and n == 25600 and std.mem.endsWith(u8, w, ".engram.wkv.plain");
++    if (!eq(u8, x, "w.out")) return false;
++    if (eq(u8, y, "L.ix_w")) return n == 32 and std.mem.endsWith(u8, w, ".attn.ix_wp");
++    if (!std.mem.endsWith(u8, y, ".comp") or n != 512) return false;
++    return std.mem.endsWith(u8, w, ".attn.comp_wkv.plain") or std.mem.endsWith(u8, w, ".attn.comp_wgate.plain");
++}
++
++/// Keep the full, initialized 48-row library allocation and algorithm. All other consumers use only rows 0..39.
++/// The same transformed program is passed to the buffer planner and to replay before capture.
++fn widen(a: std.mem.Allocator, c: *calls.Call) !void {
++    if (c.args.len != 8) return error.BadVerify40;
++    const args = try a.dupe(calls.Named, c.args);
++    for (args[0..3]) |v| if (v.arg != .t) return error.BadVerify40;
++    for (args[3..]) |v| if (v.arg != .i) return error.BadVerify40;
++    const x = &args[0].arg.t;
++    const w = args[1].arg.t;
++    const y = &args[2].arg.t;
++    const n = args[4].arg.i;
++    const k = args[5].arg.i;
++    if (x.role != .buf or w.role != .weight or y.role != .buf or args[3].arg.i != 40 or
++        pitch(x.role.buf) == null or pitch(y.role.buf) == null or !pair(x.role.buf, y.role.buf, w.role.weight, n) or
++        w.dt != (if (n == 32) calls.Dt.f32 else calls.Dt.bf16) or w.offset != 0 or
++        !eq(i64, w.shape, &.{ n, k }) or !eq(i64, w.stride, &.{ k, 1 }) or x.offset != 0 or
++        !eq(i64, x.shape, &.{ 40, k }) or !eq(i64, y.shape, &.{ 40, n }) or
++        x.stride[0] != k or k != args[6].arg.i or y.stride[0] != args[7].arg.i) return error.BadVerify40;
++    x.shape = try a.dupe(i64, &.{ 48, k });
++    y.shape = try a.dupe(i64, &.{ 48, n });
++    args[3].arg.i = 48;
++    c.args = args;
++}
++
++pub fn protect(a: std.mem.Allocator, cs: []calls.Call) !void {
++    // BeastLlama can route Engram through half-width EXL3 plus gather. Protect only the roles
++    // widened by an actual library call on this pack.
++    var active: Roles = .empty;
++    defer active.deinit(a);
++    for (cs) |c| if (eq(u8, c.name, "tf_dsv41_plain_bf16.gemm")) {
++        if (c.args.len != 8) return error.BadVerify40;
++        for ([_]usize{ 0, 2 }) |idx| {
++            const x = c.args[idx].arg;
++            if (x != .t or x.t.role != .buf) return error.BadVerify40;
++            try active.put(a, x.t.role.buf, {});
++        }
++    };
++    for (cs) |*c| {
++        for (c.args) |v| try bounded(&active, v.arg);
++        if (eq(u8, c.name, "tf_dsv41_plain_bf16.gemm")) try widen(a, c);
++        if (eq(u8, c.name, "tf_dsv41_plain_bf16.gemm_f32")) return error.BadVerify40;
++        if (eq(u8, c.name, "tf_dsv41_dense3_v1.linear")) c.name = "tf_dsv41_dense3_v1.linear40";
++    }
++}
++
++test "target execution 40 leaves admission and the warm ladder intact off" {
++    const t = std.testing;
++    for (0..130) |limit| for (0..130) |count| {
++        const cap: u32 = @intCast(limit);
++        const n: u32 = @intCast(count);
++        const old = rows.bucketRows(n, cap);
++        try t.expectEqual(old, physical(n, cap, false));
++        const want: ?u32 = if (n >= 33 and n <= 40 and cap >= 48) 40 else old;
++        try t.expectEqual(want, physical(n, cap, true));
++        try t.expectEqual(cap >= 48, std.mem.indexOfScalar(u32, execution(cap, false, true), 40) != null);
++    };
++    try t.expectEqualSlices(u32, &graphs.row_buckets, execution(64, true, false));
++    try t.expectEqualSlices(u32, &.{ 32, 40, 48, 64 }, execution(64, true, true)[12..]);
++    try t.expectEqualSlices(u32, &rows.buckets, execution(128, false, false));
++}
++
++test "target execution 40 rejects stale library extents and tail aliases" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var args = [_]calls.Named{
++        .{ .arg = .{ .t = .{ .role = .{ .buf = "w.out" }, .dt = .bf16, .shape = &.{ 40, 5120 }, .stride = &.{ 5120, 1 } } } },
++        .{ .arg = .{ .t = .{ .role = .{ .weight = "L2.attn.ix_wp" }, .dt = .f32, .shape = &.{ 32, 5120 }, .stride = &.{ 5120, 1 } } } },
++        .{ .arg = .{ .t = .{ .role = .{ .buf = "L.ix_w" }, .dt = .bf16, .shape = &.{ 40, 32 }, .stride = &.{ 32, 1 } } } },
++        .{ .arg = .{ .i = 40 } },
++        .{ .arg = .{ .i = 32 } },
++        .{ .arg = .{ .i = 5120 } },
++        .{ .arg = .{ .i = 5120 } },
++        .{ .arg = .{ .i = 32 } },
++    };
++    const site: calls.Call = .{ .triton = false, .name = "tf_dsv41_plain_bf16.gemm", .args = &args };
++    var extra = args[2];
++    extra.arg.t.offset = 64;
++    var list = [_]calls.Call{ site, .{ .triton = false, .name = "consumer", .args = &.{extra} } };
++    try std.testing.expectError(error.BadVerify40, protect(a, &list));
++    list[0] = site;
++    args[7].arg.i = 64;
++    try std.testing.expectError(error.BadVerify40, protect(a, list[0..1]));
++    args[7].arg.i = 32;
++    try protect(a, list[0..1]);
++    try std.testing.expectEqual(48, list[0].args[2].arg.t.shape[0]);
++    try std.testing.expectEqual(40, args[2].arg.t.shape[0]);
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -87,6 +87,7 @@
+     .{ .name = "TF_DSV41_QKV_COLS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_BULK_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },
++    .{ .name = "TF_DSV41_VERIFY40", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (compact target windows with 33 to 40 live rows, TP2 LIN3, default 0)" },
+     .{ .name = "TF_DSV41_PAGE_SORT", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (sort 2 MiB VMM physical pages by kind during TF_DSV41_ARENA=pack weight load; default 0)" },
+     .{ .name = "TF_DSV41_IX_WP_KERNEL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the search's head weights by our own kernel for 2-12 rows where cuBLASLt sums in one chain, cuBLASLt elsewhere; default 0)" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

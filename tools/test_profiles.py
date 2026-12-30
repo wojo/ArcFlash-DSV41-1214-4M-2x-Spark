@@ -65,6 +65,276 @@ class Profiles(unittest.TestCase):
         return self.bash("-euc", 'source scripts/config.sh; check_session_fairness; check_session_disk_knobs; check_prefill_rows; '
                          'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
 
+    def test_v170_plus_runtime_only(self):
+        keys = "VERIFY40 IDX_BLK8 IDX_DIRECT COPY_CHAIN COPY_DOT PREFILL_LONG_512 PREFILL_PACE2".split()
+        default_on = {"COPY_CHAIN", "COPY_DOT"}
+        cmd = ('source scripts/config.sh; check_prefill_rows; arc_trial_check; '
+               'dsv41_engine_env AOT_ENV; dsv41_engine_env ENGINE_ENV; arc_trial_apply; '
+               'printf "%s\\n" "${AOT_ENV[@]}" --serve-- "${ENGINE_ENV[@]}"')
+        for profile in ("sprint", "quality", "rb-quality", "balanced", "strict"):
+            active = profile in ("sprint", "quality", "rb-quality")
+            base = self.bash("-euc", cmd, PROFILE=profile).splitlines()
+            off_base = self.bash("-euc", cmd, PROFILE=profile, **{k: "0" for k in keys}).splitlines()
+            values = {k: "1" for k in keys}
+            values["IDX_BLK8"] = "2"
+            for k in keys:
+                arg = f"TF_DSV41_{k}=1"
+                if active and k in default_on:
+                    self.assertIn(arg, base, (profile, k))
+                else:
+                    self.assertFalse(any(x.startswith(f"TF_DSV41_{k}=") for x in base), (profile, k))
+                self.assertFalse(any(x.startswith(f"TF_DSV41_{k}=") for x in off_base), (profile, k))
+            for raw in ("", "TF_DSV41_"):
+                self.assertEqual(off_base, self.bash("-euc", cmd, PROFILE=profile, **{raw+k: "0" for k in keys}).splitlines())
+                got = self.bash("-euc", cmd, PROFILE=profile, **{raw+k:v for k,v in values.items()}).splitlines()
+                i = got.index("--serve--")
+                self.assertEqual(got[:i], off_base[:i])
+                for k, v in values.items():
+                    arg = f"TF_DSV41_{k}={v}"
+                    self.assertNotIn(arg, off_base)
+                    self.assertEqual(got.count(arg), 1)
+                    got.remove(arg)
+                self.assertEqual(off_base, got)
+        for k in keys:
+            alias = "TF_DSV41_" + k
+            for env in ({k: "bad:1"}, {k: "3"}, {alias: ""}, {k: "0", alias: "1"}, {"EXTRA_TF_ENV": alias+"=1"}):
+                with self.subTest(key=k, env=env), self.assertRaises(subprocess.CalledProcessError):
+                    self.bash("-euc", cmd, **env)
+        for env in (dict(VERIFY40="1", ROWS_CAP="32"), dict(VERIFY40="1", LIN3="0"),
+                    dict(VERIFY40="1", EXTRA_TF_ENV="TF_DSV41_LAYER_HASH=a"), dict(IDX_DIRECT="1", PARALLEL="1"),
+                    dict(IDX_BLK8="1", INDEX_BOUND="0"), dict(COPY_DOT="1", COPY_REWRITE="3"),
+                    dict(COPY_CHAIN="1", EXTRA_TF_ENV="TF_DSV41_LANE_ALLOC=1"), dict(COPY_CHAIN="1", DRAFTS="0"),
+                    dict(PREFILL_PACE2="1", PARALLEL="2"), dict(PREFILL_LONG_512="1", PREFILL_PIECES="0")):
+            with self.subTest(env=env), self.assertRaises(subprocess.CalledProcessError):
+                self.bash("-euc", cmd, **env)
+
+    def test_v170_mega_modes(self):
+        values = dict(DRAFT_TOPK="1", CHOOSE="par", PF_MHC_STORES="1", PAGE_SORT="1")
+        default_on = {"DRAFT_TOPK", "CHOOSE", "PF_MHC_STORES"}
+        for profile in ("quality", "rb-quality", "sprint", "strict", "balanced", "turbo"):
+            active = profile in ("quality", "rb-quality", "sprint", "turbo")
+            base = self.engine(PROFILE=profile)
+            off_args = {k: ("serial" if k == "CHOOSE" else "0") for k in values}
+            off_base = self.engine(PROFILE=profile, **off_args)
+            for k, v in values.items():
+                key = "TF_DSV41_" + k + "="
+                if active and k in default_on:
+                    self.assertEqual([x for x in base if x.startswith(key)], [key + v], (profile, k))
+                else:
+                    self.assertFalse(any(x.startswith(key) for x in base), (profile, k))
+                self.assertFalse(any(x.startswith(key) for x in off_base), (profile, k))
+            for prefix in ("", "TF_DSV41_"):
+                off = {prefix + k: ("serial" if k == "CHOOSE" else "0") for k in values}
+                self.assertEqual(off_base, self.engine(PROFILE=profile, **off))
+                on = self.engine(PROFILE=profile, **{prefix+k: v for k, v in values.items()})
+                for k, v in values.items():
+                    key = "TF_DSV41_" + k + "="
+                    self.assertEqual([x for x in on if x.startswith(key)], [key + v])
+        for value in ("0", "off"):
+            self.assertEqual(self.engine(CHOOSE="serial"), self.engine(CHOOSE=value))
+
+    def test_v170_mega_reject_before_restart(self):
+        for fail in (dict(DRAFT_TOPK="1", DRAFTS="0"), dict(CHOOSE="par", DRAFTS="0"),
+                     dict(DRAFT_TOPK="1", TF_DSV41_DRAFT_GRAPHS="0"),
+                     dict(CHOOSE="par", EXTRA_TF_ENV="TF_DSV41_DRAFT_GRAPHS=0"),
+                     dict(PAGE_SORT="1", ARENA="vmm"), dict(PAGE_SORT="1", TF_DSV41_ARENA="plain"),
+                     dict(PAGE_SORT="1", EXTRA_TF_ENV="TF_DSV41_ARENA=0")):
+            with self.subTest(fail=fail), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(**fail)
+        for k in ("DRAFT_TOPK", "CHOOSE", "PF_MHC_STORES", "PAGE_SORT"):
+            raw = "TF_DSV41_" + k
+            for fail in ({k:"2"}, {raw:"2"}, {k:"0", raw:("par" if k == "CHOOSE" else "1")},
+                         dict(EXTRA_TF_ENV=raw+"=0")):
+                with self.subTest(fail=fail), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**fail)
+
+    def test_v170_mega_ambiguous_engram(self):
+        idx = self.root / "model.safetensors.index.json"
+        for data in ("{", "[]", '{"weight_map":null}', '{"weight_map":{"layers.1.engram.wkv.weight":null}}',
+                     '{"weight_map":{"layers.1.engram.wkv.weight":"1","layers.2.engram.wkv.weight_scale_inv":"2"}}',
+                     '{"weight_map":{"layers.1.engram.wkv.weight":"1","layers.2.engram.wkv.q_weight":"2"}}'):
+            idx.write_text(data)
+            env = self.engine(PROFILE="quality", MODEL_DIR=str(self.root))
+            for flag in ("ENGRAM_X8", "ENGRAM_X8_TP", "ENGRAM_OWN_PF"):
+                self.assertNotIn(f"TF_DSV41_{flag}=1", env)
+
+    def test_v170_structured_grammar_copy(self):
+        key = "TF_DSV41_GRAMMAR_COPY"
+        for profile in ("quality", "rb-quality", "sprint", "turbo", "balanced", "strict"):
+            active = profile in ("quality", "rb-quality", "sprint", "turbo")
+            base = self.engine(PROFILE=profile)
+            self.assertEqual([v for v in base if v.startswith(key + "=")], [key + "=2"] if active else [])
+            off_base = self.engine(PROFILE=profile, GRAMMAR_COPY="0")
+            self.assertFalse(any(v.startswith(key + "=") for v in off_base))
+            for alias in ("GRAMMAR_COPY", key):
+                for mode in ("0", "1", "2"):
+                    got = self.engine(PROFILE=profile, **{alias: mode})
+                    additions = [] if mode == "0" else [key + "=" + mode]
+                    self.assertEqual([v for v in got if v.startswith(key + "=")], additions)
+                    self.assertEqual([v for v in got if v not in additions], off_base)
+        for kv in ({"GRAMMAR_COPY": "3"}, {key: "yes"}, {"GRAMMAR_COPY": "1", key: "2"},
+                   {"EXTRA_TF_ENV": key + "=2"}, {"GRAMMAR_COPY": "2", "LOOKUP_MAX_ROWS": "4"},
+                   {"GRAMMAR_COPY": "2", "EXTRA_TF_ENV": "TF_DSV41_MAX_ROWS=3"},
+                   *({"GRAMMAR_COPY": "1", k: "0"} for k in ("GRAMMAR", "DRAFTS", "LOOKUP", "COPY_DRAFTER")),
+                   *({"GRAMMAR_COPY": "1", "EXTRA_TF_ENV": "TF_DSV41_" + k + "=0"}
+                     for k in ("GRAMMAR", "DRAFTS", "LOOKUP", "COPY_DRAFTER"))):
+            with self.subTest(kv=kv), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(PROFILE="turbo", **kv)
+
+    def test_v170_structured_index_rows(self):
+        key = "TF_DSV41_IDX_ROWS"
+        for profile in ("quality", "rb-quality", "sprint", "turbo"):
+            base = self.engine(PROFILE=profile)
+            self.assertFalse(any(v.startswith(key + "=") for v in base))
+            for alias in ("IDX_ROWS", key):
+                for mode in ("0", "1", "2"):
+                    got = self.engine(PROFILE=profile, **{alias: mode})
+                    additions = [] if mode == "0" else [key + "=" + mode]
+                    self.assertEqual([v for v in got if v.startswith(key + "=")], additions)
+                    self.assertEqual([v for v in got if v not in additions], base)
+        for kv in ({"IDX_ROWS": "3"}, {key: "yes"}, {"IDX_ROWS": "1", key: "2"},
+                   {"EXTRA_TF_ENV": key + "=2"}, {"IDX_ROWS": "2", "PARALLEL": "1"},
+                   {"IDX_ROWS": "1", "INDEX_BOUND": "0"}, {"IDX_ROWS": "2", "TF_DSV41_LAYER_HASH": "trace"},
+                   *({"IDX_ROWS": "1", "EXTRA_TF_ENV": "TF_DSV41_" + k}
+                     for k in ("SLOTS=1", "LAYER_HASH=path", "INDEX_BOUND=0", "ROWS_CAP=8", "CONTEXT=32", "INDEX_BUDGET_MIB=32"))):
+            with self.subTest(kv=kv), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(PROFILE="turbo", **kv)
+
+    def test_v170_structured_switch_reset(self):
+        local = self.root / "scripts/local.sh"
+        keys = ("GRAMMAR_COPY", "IDX_ROWS", "DRAFT_TOPK", "CHOOSE", "PF_MHC_STORES", "PAGE_SORT")
+        local.write_text("PROFILE=quality\nPORT=9000\n" + "".join(
+            f"export {key}=1\nTF_DSV41_{key}=1\n" for key in keys))
+        self.bash("scripts/switch.sh", "strict", "--no-restart")
+        self.assertIn("PORT=9000", local.read_text())
+        self.assertIn("PROFILE=strict", local.read_text())
+        for key in keys:
+            self.assertNotIn(key, local.read_text())
+
+    def test_v170_batch2_defaults_and_aliases(self):
+        names = ("PACK12_L2PF_F", "C1_TEMPLATE_DRAFT", "VISION_CUT_IN")
+        for profile in ("turbo", "quality", "sprint", "rb-quality", "balanced", "strict"):
+            env = dict(PROFILE=profile, PARALLEL="8", PACK12="both", COPY_REWRITE="4")
+            default = self.engine(**env)
+            expected = {
+                "PACK12_L2PF_F": profile in ("turbo", "quality", "sprint", "rb-quality"),
+                "C1_TEMPLATE_DRAFT": profile in ("turbo", "quality", "sprint", "rb-quality"),
+                "VISION_CUT_IN": profile in ("turbo", "quality"),
+            }
+            for k in names:
+                self.assertEqual(any(v == "TF_DSV41_" + k + "=1" for v in default), expected[k], (profile, k))
+            baseline = self.engine(**env, **{k: "0" for k in names})
+            for k in names:
+                self.assertFalse(any(v.startswith("TF_DSV41_" + k + "=") for v in baseline))
+            for prefix in ("", "TF_DSV41_"):
+                self.assertEqual(baseline, self.engine(**env, **{prefix + k: "0" for k in names}))
+                flags = self.engine(**env, **{prefix + k: "1" for k in names})
+                additions = ["TF_DSV41_" + k + "=1" for k in names]
+                self.assertEqual([v for v in flags if v in additions], additions)
+                self.assertEqual([v for v in flags if v not in additions], baseline)
+
+    def test_v170_batch2_switch_resets_stale_flags(self):
+        local = self.root / "scripts/local.sh"
+        names = ("PACK12_L2PF_F", "C1_TEMPLATE_DRAFT", "VISION_CUT_IN")
+        local.write_text("PROFILE=quality\nPORT=9000\n" + "".join(
+            f"export {k}=1\nTF_DSV41_{k}=1\n" for k in names))
+        self.bash("scripts/switch.sh", "strict", "--no-restart")
+        text = local.read_text()
+        self.assertIn("PORT=9000", text)
+        self.assertIn("PROFILE=strict", text)
+        for k in names:
+            self.assertNotIn(k, text)
+
+    def test_v170_batch2_reject_before_restart(self):
+        bad = [
+            dict(PACK12="off", PACK12_L2PF_F="1"), dict(PACK12_L2PF_F="1", PACK12="mhc"),
+            dict(PACK12_L2PF_F="1", PACK12="router", L2PF="0"),
+            dict(C1_TEMPLATE_DRAFT="1", LOOKUP="0"), dict(C1_TEMPLATE_DRAFT="1", COPY_DRAFTER="0"),
+            dict(C1_TEMPLATE_DRAFT="1", LOOKUP_MAX_ROWS="4"), dict(C1_TEMPLATE_DRAFT="1", EXTRA_TF_ENV="TF_DSV41_MAX_ROWS=2"),
+            dict(C1_TEMPLATE_DRAFT="1", DRAFTS="0"), dict(VISION_CUT_IN="1", OWN_PREFILL="0"),
+            dict(VISION_CUT_IN="1", PREFILL_PIECES="0"), dict(VISION_CUT_IN="1", PARALLEL="1"),
+            dict(VISION_CUT_IN="1", PREFILL_OLDEST_PCT="10"),
+        ]
+        for key, extra in (("PACK12_L2PF_F", "L2PF=0"),
+                           ("C1_TEMPLATE_DRAFT", "COPY_DRAFTER=0"), ("VISION_CUT_IN", "PROMPT_TAIL=prefill")):
+            alias = "TF_DSV41_" + key
+            bad.extend(({key: "2"}, {alias: "yes"}, {alias: "0", key: "1", "PACK12": "router"},
+                        {"EXTRA_TF_ENV": alias + "=1"}, {key: "1", "PACK12": "router", "EXTRA_TF_ENV": "TF_DSV41_" + extra}))
+        for kv in bad:
+            with self.subTest(kv=kv), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(PROFILE="turbo", **kv)
+
+    def test_v170_defaults_and_aliases(self):
+        knobs = dict(ENGRAM_OFF_PLAN="1", GAP="1", FRONT_SPLIT="mhc,wkv", PACK12="both",
+                     DENSE_K12_W8="1", L2PF_X_MB="9")
+        for profile in ("quality", "rb-quality", "sprint", "turbo", "balanced", "strict"):
+            default = self.engine(PROFILE=profile)
+            active = profile in ("quality", "rb-quality", "sprint", "turbo")
+            wkv = profile in ("sprint", "turbo")
+            self.assertEqual([x for x in default if x.startswith("TF_DSV41_PACK12=")],
+                             ["TF_DSV41_PACK12=both"] if active else [], profile)
+            self.assertEqual([x for x in default if x.startswith("TF_DSV41_FRONT_SPLIT=")],
+                             ["TF_DSV41_FRONT_SPLIT=wkv"] if wkv else [], profile)
+            for name in ("ENGRAM_OFF_PLAN", "GAP", "DENSE_K12_W8", "L2PF_X_MB"):
+                self.assertFalse(any(v.startswith("TF_DSV41_" + name + "=") for v in default), (profile, name))
+            baseline = self.engine(PROFILE=profile, ENGRAM_OFF_PLAN="0", GAP="0",
+                                   FRONT_SPLIT="off", PACK12="off", PACK12_L2PF_F="0", DENSE_K12_W8="0")
+            for name in knobs:
+                self.assertFalse(any(v.startswith("TF_DSV41_" + name + "=") for v in baseline))
+            for prefix in ("", "TF_DSV41_"):
+                out = self.engine(PROFILE=profile, **{prefix + k: v for k, v in knobs.items()})
+                for k, v in dict(knobs, MHC_DEFER_AT="off", COEF_LATE="0", QKV_COLS="0").items():
+                    self.assertEqual([x for x in out if x.startswith("TF_DSV41_" + k + "=")],
+                                     ["TF_DSV41_" + k + "=" + v])
+                for k in ("R1", "LIN3", "DENSE_PDL", "L2PF_MB", "CED_DEVICE", "CED_DRAFT_VALID",
+                          "DRAFT_CHAIN", "EXPERT_TOPP", "PF_EXPERT_TOPP"):
+                    self.assertEqual([x for x in baseline if x.startswith("TF_DSV41_" + k + "=")],
+                                     [x for x in out if x.startswith("TF_DSV41_" + k + "=")])
+
+    def test_v170_independent_trials(self):
+        args = self.engine(PROFILE="turbo", FRONT_SPLIT="mhc")
+        self.assertIn("TF_DSV41_QKV_COLS=1", args)
+        self.assertIn("TF_DSV41_COEF_LATE=0", args)
+        self.assertIn("TF_DSV41_MHC_DEFER_AT=off", args)
+        args = self.engine(PROFILE="turbo", FRONT_SPLIT="wkv")
+        self.assertIn("TF_DSV41_QKV_COLS=0", args)
+        self.assertIn("TF_DSV41_MHC_DEFER_AT=exchange", args)
+        self.assertIn("TF_DSV41_COEF_LATE=1", args)
+        for mb in ("1", "9", "12", "16", "128"):
+            args = self.engine(PROFILE="quality", L2PF_X_MB=mb)
+            self.assertIn("TF_DSV41_L2PF_X_MB=" + mb, args)
+            self.assertIn("TF_DSV41_L2PF_MB=12", args)
+        for part in ("router", "mhc", "both"):
+            args = self.engine(PROFILE="rb-quality", PACK12=part)
+            self.assertIn("TF_DSV41_PACK12=" + part, args)
+
+    def test_v170_reject_before_restart(self):
+        for kv in [dict(ENGRAM_OFF_PLAN="all"), dict(GAP="2"), dict(TF_DSV41_PACK12="other"),
+                   dict(FRONT_SPLIT="all"), dict(FRONT_SPLIT="wkv", QKV_COLS="1"),
+                   dict(FRONT_SPLIT="mhc,wkv", TF_DSV41_QKV_COLS="1"),
+                   dict(FRONT_SPLIT="mhc", MHC_DEFER_AT="exchange"),
+                   dict(FRONT_SPLIT="mhc", COEF_LATE="1"),
+                   dict(FRONT_SPLIT="wkv", KV_NORM_STORE="0"),
+                   dict(FRONT_SPLIT="wkv", EXTRA_TF_ENV="TF_DSV41_KV_NORM_STORE=0"),
+                   dict(DENSE_K12_W8="2"), dict(DENSE_K12_W8="1", R1="0"),
+                   dict(L2PF_X_MB="9", L2PF="0"), dict(LOOP_GUARD_STOP="1", LOOP_GUARD="0"),
+                   dict(LOOP_GUARD_STOP="yes"), dict(EXTRA_TF_ENV="TF_DSV41_GAP=0"),
+                   *(dict(L2PF_X_MB=n) for n in ("0", "09", "9.0", "129", "-1", "2+2"))]:
+            with self.subTest(kv=kv), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(PROFILE="turbo", **kv)
+
+    def test_v170_loop_guard_flags(self):
+        # Run only these array appends in an isolated shell. Never execute start.sh.
+        snippet = "\n".join(line for line in (ROOT / "start.sh").read_text().splitlines()
+                            if line.startswith('[[ "$LOOP_GUARD') and 'SERVE+=' in line)
+        self.assertEqual(len(snippet.splitlines()), 2)
+        cmd = 'source scripts/config.sh\ncheck_wave_knobs\nSERVE=(probe)\n' + snippet + '\nprintf "%s\\n" "${SERVE[@]}"'
+        self.assertEqual(self.bash("-euc", cmd).splitlines(), ["probe", "--loop-guard"])
+        self.assertEqual(self.bash("-euc", cmd, LOOP_GUARD="0").splitlines(), ["probe"])
+        self.assertEqual(self.bash("-euc", cmd, LOOP_GUARD_STOP="1").splitlines(),
+                         ["probe", "--loop-guard", "--loop-guard-stop"])
+
+
     def test_wave_defaults_and_individual_rollback(self):
         # In WAVE_WINNERS order.
         expected = {
@@ -88,16 +358,17 @@ class Profiles(unittest.TestCase):
         off_val = lambda k: "1" if k == "CED_DEVICE_WAYS" else "0"
         for profile, values in expected.items():
             with self.subTest(profile=profile):
-                args = self.engine(PROFILE=profile)
+                base_env = dict(PROFILE=profile, FRONT_SPLIT="off")
+                args = self.engine(**base_env)
                 active = [k + str(v) for k, v in zip(flags, values) if v]
                 self.assertCountEqual([a for a in args if a.startswith(flags)], active)
                 for prefix in ("", "TF_DSV41_"):
-                    off = self.engine(PROFILE=profile, **{prefix + k: off_val(k) for k in WAVE_WINNERS})
+                    off = self.engine(**base_env, **{prefix + k: off_val(k) for k in WAVE_WINNERS})
                     self.assertEqual(off, [a for a in args if not a.startswith(flags)])
                     for k in WAVE_WINNERS:
                         disabled = cascades.get(k, (k,))
                         removed = tuple(f"TF_DSV41_{key}=" for key in disabled)
-                        self.assertEqual(self.engine(PROFILE=profile, **{prefix + k: off_val(k)}),
+                        self.assertEqual(self.engine(**base_env, **{prefix + k: off_val(k)}),
                                          [a for a in args if not a.startswith(removed)])
 
     def test_wave_overrides_and_aliases(self):
@@ -544,6 +815,57 @@ class Profiles(unittest.TestCase):
         for driver in ("HEAD_DRIVER", "PEER_DRIVER"):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.bash("-euc", cmd, **{**pinned, driver: "580.196.07"})
+
+    def test_quality_engram_auto_by_checkpoint_format(self):
+        plain_dir = self.root / "plain-model"
+        plain_dir.mkdir()
+        (plain_dir / "model.safetensors.index.json").write_text(
+            '{"weight_map":{"layers.1.engram.wkv.weight":"a.safetensors","layers.14.engram.wkv.weight":"b.safetensors"}}'
+        )
+        exl3_dir = self.root / "exl3-model"
+        exl3_dir.mkdir()
+        (exl3_dir / "model.safetensors.index.json").write_text(
+            '{"weight_map":{"layers.1.engram.wkv.trellis":"a.safetensors","layers.1.engram.wkv.suh":"a.safetensors"}}'
+        )
+        fp8_dir = self.root / "fp8-model"
+        fp8_dir.mkdir()
+        (fp8_dir / "model.safetensors.index.json").write_text(
+            '{"weight_map":{"layers.1.engram.wkv.weight":"a.safetensors","layers.1.engram.wkv.scale":"a.safetensors"}}'
+        )
+
+        # Plain-BF16 engram.wkv (Mia 2.92bpw / Plus-Ten 2.8bpw): auto-enables bit-exact X8 + TP shard + own prefill
+        # while keeping quality's fidelity and memory guardrails intact.
+        plain = self.engine(PROFILE="quality", MODEL_DIR=str(plain_dir))
+        for flag in (
+            "TF_DSV41_ENGRAM_X8=1",
+            "TF_DSV41_ENGRAM_X8_TP=1",
+            "TF_DSV41_ENGRAM_OWN_PF=1",
+            "TF_DSV41_MHC_PF_FP8_COMM=0",
+            "TF_DSV41_ENC_CQSP64_START=4",
+            "TF_DSV41_PREFILL_DECODE_ROWS=4096",
+            "TF_DSV41_PREFILL_SHARE=0.92",
+        ):
+            self.assertIn(flag, plain)
+        self.assertFalse(any(a.startswith("TF_DSV41_EXPERT_TOPP=") for a in plain))
+
+        # EXL3 (BeastLlama 3.00bpw), FP8, and absent index stay off (zero change to BeastLlama quality).
+        for model_dir in (str(exl3_dir), str(fp8_dir), str(self.root / "missing-model")):
+            args = self.engine(PROFILE="quality", MODEL_DIR=model_dir)
+            for flag in ("TF_DSV41_ENGRAM_X8=1", "TF_DSV41_ENGRAM_X8_TP=1", "TF_DSV41_ENGRAM_OWN_PF=1"):
+                self.assertNotIn(flag, args, model_dir)
+
+        # rb-quality stays unchanged even on a plain-BF16 checkpoint.
+        rb = self.engine(PROFILE="rb-quality", MODEL_DIR=str(plain_dir))
+        for flag in ("TF_DSV41_ENGRAM_X8=1", "TF_DSV41_ENGRAM_X8_TP=1", "TF_DSV41_ENGRAM_OWN_PF=1"):
+            self.assertNotIn(flag, rb)
+
+        # Explicit overrides always beat auto on a plain-BF16 checkpoint.
+        off = self.engine(PROFILE="quality", MODEL_DIR=str(plain_dir), ENGRAM_X8="0", ENGRAM_OWN_PF="0")
+        for flag in ("TF_DSV41_ENGRAM_X8=1", "TF_DSV41_ENGRAM_X8_TP=1", "TF_DSV41_ENGRAM_OWN_PF=1"):
+            self.assertNotIn(flag, off)
+        no_tp = self.engine(PROFILE="quality", MODEL_DIR=str(plain_dir), ENGRAM_X8_TP="0")
+        self.assertIn("TF_DSV41_ENGRAM_X8=1", no_tp)
+        self.assertNotIn("TF_DSV41_ENGRAM_X8_TP=1", no_tp)
 
     def test_switch_clears_all_preset_keys(self):
         config = (self.root / "scripts/config.sh").read_text().split('case "$PROFILE" in')[1].split("esac")[0]

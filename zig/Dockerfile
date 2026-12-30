@@ -129,13 +129,19 @@ RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM}${CUDA_TOOLKIT_TAG}
     mkdir -p /opt/tensorfold/share/doc/tensorfold /opt/tensorfold/lib
     /usr/local/cuda/bin/nvcc -fatbin -O3 -std=c++17 "-gencode=arch=compute_${SM},code=sm_${SM}" \
         -o /opt/tensorfold/share/tp_mailbox.fatbin zig/src/fabric/tp/mailbox.cu
-    /opt/zig/zig build dsv41-serve \
+    # Link the optional GB10 sorter against the development stub. The installed driver is supplied at run time.
+    /usr/local/cuda/bin/nvcc -O3 -std=c++20 "-gencode=arch=compute_${SM},code=sm_${SM}" \
+        -Xcompiler -fPIC -shared zig/kernels/cuda/deepseek_v41/page_sort/tf_page_sort.cu \
+        -o /opt/tensorfold/lib/libtfpagesort.so -L/usr/local/cuda/lib64/stubs -lcuda
+    test -s /opt/tensorfold/lib/libtfpagesort.so
+    cp -a zig/kernels/cuda/deepseek_v41/page_sort/LICENSE.ds41-fast /opt/tensorfold/share/doc/tensorfold/
+    /opt/zig/zig build dsv41-serve dsv41-test \
         -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
         -Dtp-fatbin=/opt/tensorfold/share/tp_mailbox.fatbin "-Dsm=${SM}" \
         -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4
     /opt/zig/zig build dsv41-assets dsv41-engram-pack \
         -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4
-    for tool in tensorfold-dsv41 tf-dsv41 tf-dsv41-token-map tf-dsv41-assets tf-dsv41-engram-pack; do
+    for tool in tensorfold-dsv41 tf-dsv41 tf-dsv41-test tf-dsv41-token-map tf-dsv41-assets tf-dsv41-engram-pack; do
         test -x "/opt/tensorfold/bin/$tool"
     done
     /opt/zig/zig build grammar -Dxgrammar=/deps/xgrammar -Doptimize=ReleaseFast --prefix /grammar -j4

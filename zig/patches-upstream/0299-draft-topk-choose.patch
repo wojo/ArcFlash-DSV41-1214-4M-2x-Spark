@@ -1,0 +1,557 @@
+Subject: [PATCH] ArcFlash 0299 Tile DSpark candidates and parallelize the speculative token choice for TensorFold 1ce28b9630b8
+Adapted from @volfco, MiaAI-Lab PR #371 (de9f9a047ee419995a81087b093766154aaa8687), Apache-2.0.
+Use the pinned engine's exact local top 64 before Markov. Preserve the host choice. Default off.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -440,6 +440,8 @@
+ | `TF_DSV41_DRAFT_TEMP_ADAPT` | tool, test | other |
+ | `TF_DSV41_DRAFT_TEMP_SCALE` | tool, test | other |
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
++| `TF_DSV41_CHOOSE` | tool, test | other |
++| `TF_DSV41_DRAFT_TOPK` | tool, test | other |
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_DS_HEAD2` | tool, test | other |
+ | `TF_DSV41_C1_TEMPLATE_DRAFT` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -822,6 +822,8 @@
+ | `TF_DSV41_DRAFTS` | 0 or 1 |
+ | `TF_DSV41_DRAFT_ATTN_SPLIT_ROWS` | a whole row count from 0 to 128 (default 0) |
+ | `TF_DSV41_DRAFT_TIMED` | 0 or 1 |
++| `TF_DSV41_CHOOSE` | Default `serial` (also `0` or `off`). Set `par` on both TP2 ranks for parallel exponentials and keyed draws in the speculative GPU token choice. The host still decides the accepted token. |
++| `TF_DSV41_DRAFT_TOPK` | Default 0. Set 1 on both TP2 ranks to accelerate the fixed 64 local DSpark candidates per row. Applies before request-specific sampling, including greedy passes, where each rank has 64 through 65,536 columns. Keeps the same candidate width, logits and ordering. |
+ | `TF_DSV41_ENGRAM_AIO` | 0 or 1 |
+ | `TF_DSV41_ENGRAM_POLL` | 0 or 1 |
+ | `TF_DSV41_ENGRAM_PREFETCH` | 0 or 1 |
+diff --git a/zig/kernels/cuda/deepseek_v41/choose_par.cuh b/zig/kernels/cuda/deepseek_v41/choose_par.cuh
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/choose_par.cuh
+@@ -0,0 +1,94 @@
++// Adapted from @volfco, Mia PR #371, Apache-2.0. The host still decides acceptance.
++// TF_DSV41_CHOOSE=par: vs_choose_kernel with its FP64 work shared among the block's 256 threads.
++
++// The same arguments, keys, pairwise total, running sum and first-wins pick.
++#pragma once
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_vs_choose_par(const float* __restrict__ g, int W, int n, int k, int count, unsigned long long seed, long long pos0,
++                    int top_k, double temp, double top_p, double min_p, long long* __restrict__ out) {
++    using namespace dsv41_glue;
++    __shared__ unsigned long long keys[VS_MAX];
++    __shared__ double work[1024];
++    __shared__ int s_keep;
++    const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, C = W * k;
++    if (C > VS_MAX) { if (t == 0) out[r] = -1; return; }
++    for (int i = t; i < C; i += VS_NT) {
++        const int w = i / k, j = i - w * k;
++        const float* row = g + ((long long)w * n + r) * 2 * k;
++        const unsigned int bits = __float_as_uint(row[j] + 0.0f);
++        const unsigned int mono = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
++        keys[i] = ((unsigned long long)mono << 32) | (0xFFFFFFFFull - __float_as_uint(row[k + j]));
++    }
++    int m = 1;
++    while (m < C) m <<= 1;
++    for (int i = C + t; i < m; i += VS_NT) keys[i] = 0;
++    __syncthreads();
++    for (int size = 2; size <= m; size <<= 1)
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = t; i < m; i += VS_NT) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const unsigned long long a = keys[i], b = keys[j];
++                    if ((i & size) == 0 ? a < b : a > b) { keys[i] = b; keys[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    const bool cut = top_p > 0.0 && top_p < 1.0;
++    if (!(temp > 0.0) || (top_k == 0 && cut)) {                // greedy: the first; a nucleus row: the host's statistics
++        if (t == 0) out[r] = temp > 0.0 ? -1 : (long long)(0xFFFFFFFFull - (keys[0] & 0xFFFFFFFFull));
++        return;
++    }
++    const int width = (count > 0 && count < C) ? count : C;
++    const int kk = min(max(top_k != 0 ? min(top_k, width) : width, 1), 1024);
++    const double tt = temp > 1e-6 ? temp : 1e-6;
++    const double s0 = (double)vs_value(keys[0]) / tt;
++    const double floor_ = s0 + (min_p > 0.0 ? log(min_p) : -INFINITY);
++
++    // every thread its own candidates: weights, one running sum, scores, then the best of all, the first of a tie
++    if (cut) {
++        for (int j = t; j < kk; j += VS_NT) work[j] = exp((double)vs_value(keys[j]) / tt - s0);
++        __syncthreads();
++    }
++    if (t == 0) {
++        int keep = kk;
++        if (cut) {
++            const double total = vs_pairwise<3>(work, kk);
++            double cum = 0.0;
++            int below = 0;
++            for (int j = 0; j < kk; j++) {
++                cum += work[j] / total;
++                if (cum < top_p) below++;
++            }
++            keep = below + 1;
++        }
++        s_keep = keep < kk ? keep : kk;
++    }
++    __syncthreads();
++    const int lim = s_keep;
++    double score = -INFINITY;
++    int best = 0;                                              // no score above -inf: the first, as the walk leaves it
++    bool nan0 = false;
++    for (int j = t; j < lim; j += VS_NT) {
++        double x = (double)vs_value(keys[j]) / tt;
++        if (min_p > 0.0 && x < floor_) continue;
++        x -= log(-log(vs_uniform(seed, (unsigned long long)(pos0 + r), 0xFFFFFFFFull - (keys[j] & 0xFFFFFFFFull))));
++        if (j == 0) nan0 = !(x == x);                          // nothing beats a first score that is NaN
++        if (x > score) { score = x; best = j; }
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        const double x = __shfl_xor_sync(0xFFFFFFFFu, score, o);
++        const int b = __shfl_xor_sync(0xFFFFFFFFu, best, o);
++        if (x > score || (x == score && b < best)) { score = x; best = b; }
++    }
++    if (lane == 0) { work[t >> 5] = score; keys[1024 + (t >> 5)] = (unsigned long long)best; }
++    __syncthreads();
++    if (t != 0) return;
++    for (int w = 1; w < VS_NT / 32; ++w) {
++        const int b = (int)keys[1024 + w];
++        if (work[w] > score || (work[w] == score && b < best)) { score = work[w]; best = b; }
++    }
++    if (nan0 || !(score > -INFINITY)) best = 0;
++    out[r] = (long long)(0xFFFFFFFFull - (keys[best] & 0xFFFFFFFFull));
++}
+diff --git a/zig/kernels/cuda/deepseek_v41/draft_topk.cuh b/zig/kernels/cuda/deepseek_v41/draft_topk.cuh
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/draft_topk.cuh
+@@ -0,0 +1,177 @@
++// ArcFlash adaptation of the radix selector and warp merges from @volfco, Mia PR #371.
++// Apache-2.0. Keep the fixed 64 per rank before Markov, including their original FP32 bits.
++#pragma once
++namespace dsv41_draft_topk {
++using u64 = unsigned long long;
++constexpr int COLS = 2048, LISTS = 32, K = 64;
++
++__device__ __forceinline__ u64 larger(u64 a, u64 b) { return a > b ? a : b; }
++__device__ __forceinline__ u64 smaller(u64 a, u64 b) { return a > b ? b : a; }
++
++// One compare step of the key at position i with the key stride lanes away; desc: the larger to the lower position.
++__device__ __forceinline__ void step(u64& k, int i, int stride, bool desc) {
++    const u64 o = __shfl_xor_sync(0xFFFFFFFFu, k, stride);
++    k = ((i & stride) == 0) == desc ? larger(k, o) : smaller(k, o);
++}
++
++// A bitonic warp-wide list into falling order: k0 at position lane, k1 (two: 64 keys) at 32 + lane.
++__device__ __forceinline__ void merge_list(u64& k0, u64& k1, bool two) {
++    const int lane = threadIdx.x & 31;
++    if (two) {
++        const u64 a = larger(k0, k1);
++        k1 = smaller(k0, k1);
++        k0 = a;
++    }
++    for (int stride = 16; stride > 0; stride >>= 1) {
++        step(k0, lane, stride, true);
++        if (two) step(k1, lane, stride, true);
++    }
++}
++
++// Any warp-wide list of 32 or 64 keys into falling order.
++__device__ __forceinline__ void sort_list(u64& k0, u64& k1, bool two) {
++    const int lane = threadIdx.x & 31;
++    for (int size = 2; size <= 32; size <<= 1)
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            step(k0, lane, stride, (lane & size) == 0);
++            if (two) step(k1, lane, stride, ((32 + lane) & size) == 0);
++        }
++    if (two) merge_list(k0, k1, true);
++}
++
++// Falling lists of P keys at s[j * P] (P 32 or 64): their best P into list 0, the block's 8 warps side by side.
++__device__ __forceinline__ void merge_tree(u64* s, int lists, int P) {
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const bool two = P > 32;
++    for (int gap = 1; gap < lists; gap <<= 1) {
++        for (int i = warp; i * 2 * gap + gap < lists; i += 8) {
++            u64* a = s + i * 2 * gap * P;
++            const u64* b = a + gap * P;
++            u64 k0 = larger(a[lane], b[P - 1 - lane]);
++            u64 k1 = two ? larger(a[32 + lane], b[31 - lane]) : 0ull;
++            merge_list(k0, k1, two);
++            a[lane] = k0;
++            if (two) a[32 + lane] = k1;
++        }
++        __syncthreads();
++    }
++}
++
++// The radix select's state in shared memory: keys with (key & mask) >= prefix are in, need more lie under the prefix.
++struct Digits {
++    int hist[256];
++    u64 prefix, mask;
++    int need, done, n;
++};
++
++// One count for all lanes of a warp with the same digit.
++__device__ __forceinline__ void count_digit(int* hist, bool in, int digit) {
++    const int v = in ? digit : 256;
++    const unsigned int same = __match_any_sync(0xFFFFFFFFu, v);
++    if (in && (threadIdx.x & 31) == __ffs((int)same) - 1) atomicAdd(&hist[digit], __popc(same));
++}
++
++// The digit with the need-th largest key by warp 0: a lane has eight bins, the lane where the count reaches need walks them.
++__device__ __forceinline__ void find_digit(Digits& d, int shift, u64 prefix, u64 mask) {
++    if (threadIdx.x >= 32) return;
++    const int lane = threadIdx.x, need = d.need;
++    int own = 0;
++    for (int i = 0; i < 8; ++i) own += d.hist[255 - 8 * lane - i];
++    int upto = own;
++    for (int o = 1; o < 32; o <<= 1) {
++        const int u = __shfl_up_sync(0xFFFFFFFFu, upto, o);
++        if (lane >= o) upto += u;
++    }
++    __syncwarp();
++    int rest = need - (upto - own);
++    if (rest <= 0 || (rest > own && lane != 31)) return;
++    int i = 255 - 8 * lane;
++    const int last = i - 7;
++    for (; i > last && d.hist[i] < rest; --i) rest -= d.hist[i];
++    d.prefix = prefix | ((u64)i << shift);
++    d.mask = mask | ((u64)255 << shift);
++    d.done = d.hist[i] == rest;
++    d.need = rest;
++}
++
++// The need largest of a block's keys (8 a thread, all distinct, more than need of them): the threshold in d.
++__device__ __forceinline__ void select_keys(Digits& d, const u64* keys, int need) {
++    const int tid = threadIdx.x;
++    if (tid == 0) { d.prefix = 0ull; d.mask = 0ull; d.need = need; d.done = 0; }
++    __syncthreads();
++    for (int shift = 56; shift >= 0; shift -= 8) {
++        d.hist[tid] = 0;
++        __syncthreads();
++        const u64 prefix = d.prefix, mask = d.mask;
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            const u64 u = keys[sl];
++            count_digit(d.hist, u != 0ull && (u & mask) == prefix, (int)((u >> shift) & 255));
++        }
++        __syncthreads();
++        find_digit(d, shift, prefix, mask);
++        __syncthreads();
++        if (d.done) break;
++    }
++}
++
++// One CTA per tile. Zero sorts behind every real key, even negative infinity or a NaN.
++// The original ds_key breaks ties by absolute column and canonicalizes both signs of zero.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_topk_tiles(const float* __restrict__ lg, long long ld, int V, int chunks, u64* __restrict__ lists) {
++    __shared__ Digits d;
++    __shared__ u64 picked[K];
++    const int tid = threadIdx.x, r = blockIdx.x / chunks;
++    const int base = (blockIdx.x % chunks) * COLS;
++    const float* row = lg + (long long)r * ld;
++    u64 keys[8];
++#pragma unroll
++    for (int sl = 0; sl < 8; ++sl) {
++        const int col = base + tid + 256 * sl;
++        keys[sl] = col < V ? dsv41_glue::ds_key(row[col], col) : 0ull;
++    }
++    if (tid < K) picked[tid] = 0;
++    u64 prefix = 0, mask = 0;
++    if (V - base > K) {
++        select_keys(d, keys, K);
++        prefix = d.prefix;
++        mask = d.mask;
++    }
++    if (tid == 0) d.n = 0;
++    __syncthreads();
++#pragma unroll
++    for (int sl = 0; sl < 8; ++sl) {
++        const u64 u = keys[sl];
++        if (u && (u & mask) >= prefix) {
++            const int at = atomicAdd(&d.n, 1);
++            if (at < K) picked[at] = u;
++        }
++    }
++    __syncthreads();
++    if (tid < 32) {
++        u64 a = picked[tid], b = picked[32 + tid];
++        sort_list(a, b, true);
++        u64* out = lists + (long long)blockIdx.x * K;
++        out[tid] = a;
++        out[32 + tid] = b;
++    }
++}
++
++// A second launch on the same stream is the grid barrier. No counters survive graph replay.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_topk_reduce(const float* __restrict__ lg, long long ld, int chunks, int id0,
++                     const u64* __restrict__ lists, float* __restrict__ out) {
++    __shared__ u64 keys[LISTS * K];
++    const int tid = threadIdx.x, r = blockIdx.x;
++    const u64* src = lists + (long long)r * chunks * K;
++    for (int i = tid; i < chunks * K; i += 256) keys[i] = src[i];
++    __syncthreads();
++    merge_tree(keys, chunks, K);
++    if (tid < K) {
++        const int col = (int)(0xFFFFFFFFull - (keys[tid] & 0xFFFFFFFFull));
++        float* row = out + (long long)r * (2 * K);
++        row[tid] = lg[(long long)r * ld + col];
++        row[K + tid] = __int_as_float(id0 + col);
++    }
++}
++}  // namespace dsv41_draft_topk
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -694,3 +694,6 @@
+ }  // namespace dsv41_glue
+
+ #include "ds_head2.cuh"  // TF_DSV41_DS_HEAD2: the drafter's head in two steps
++
++#include "choose_par.cuh"
++#include "draft_topk.cuh"
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -375,6 +375,10 @@
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue20positions_dev_kernelEPKiiPiPxS2_", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue20positions_dev_kernelEPKiiPiPxS2_", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 12, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue16widen_f32_kernelEPKtPfx", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue16widen_f32_kernelEPKtPfx", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 30, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue15ds_cands_kernelEPKfxiiiPf", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue15ds_cands_kernelEPKfxiiiPf", .threads = 1024, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 44, .static = 2080, .bound = 1024 } }, .later_pending = true, .geometry_pending = false },
++    // Mia #371 port. Record geometry here. Compiled usage awaits the target build.
++    .{ .launch = .{ .name = "dsv41_glue dsv41_ds_topk_tiles", .image = "dsv41_glue", .symbol = "dsv41_ds_topk_tiles", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = registry.none, .later_pending = true },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_ds_topk_reduce", .image = "dsv41_glue", .symbol = "dsv41_ds_topk_reduce", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = registry.none, .later_pending = true },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_vs_choose_par", .image = "dsv41_glue", .symbol = "dsv41_vs_choose_par", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = registry.none, .later_pending = true },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue16pick_pack_kernelEPKfPKxixPd", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue16pick_pack_kernelEPKfPKxixPd", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 14, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue17pick_merge_kernelEPKdiiPKxxPx", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue17pick_merge_kernelEPKdiiPKxxPx", .threads = 1024, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 23, .static = 0, .bound = 1024 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue15ds_stage_kernelEPKxiPxPiiiixiiiiiii", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue15ds_stage_kernelEPKxiPxPiiiixiiiiiii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -64,7 +64,7 @@
+     for (f.glue) |fun| note(fun, 256, 0, 1);
+     for (f.pfglue, 0..) |fun, i| note(fun, if (i == 0) 1024 else 256, 0, 1);
+     if (f.ds_cands) |fun| note(fun, 1024, 0, 1);
+-    inline for (.{ "pick_pack", "ds_stage", "ds_stage_rows", "vs_choose" }) |name| if (@field(f, name)) |fun| {
++    inline for (.{ "pick_pack", "ds_stage", "ds_stage_rows", "vs_choose", "vs_choose_par", "ds_topk_tiles", "ds_topk_reduce" }) |name| if (@field(f, name)) |fun| {
+         note(fun, 256, 0, 1);
+     };
+     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -239,6 +239,16 @@
+         var load_cache = @import("core").checkpoint.cache.Load.begin(io, world > 1);
+         defer load_cache.deinit();
+         try @import("session_protocol.zig").preflight(&m.session.plan);
++        const tile_drafts = try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TOPK", false);
++        const parallel_choice = try @import("sys").environment.read(u8, "TF_DSV41_CHOOSE", 0) == 1;
++        if (tile_drafts or parallel_choice) {
++            const ops = &m.kernels.ops;
++            const ready = (!tile_drafts or (ops.ds_topk_tiles != null and ops.ds_topk_reduce != null)) and
++                (!parallel_choice or ops.vs_choose_par != null);
++            try @import("session_protocol.zig").agreeSampling(&m.session.plan, ready);
++            if (parallel_choice) ops.vs_choose = ops.vs_choose_par;
++            if (m.tcfg.rank == 0) std.log.scoped(.dsv41).info("draft selection: TP2 tiles={any}, parallel choice={any}", .{ tile_drafts, parallel_choice });
++        }
+         if (cuda_stage.isStaged(o) and try @import("sys").environment.read(u32, "TF_DSV41_IDX_ROWS", 0) != 0)
+             return error.UnsupportedIndexRows;
+         const pack12: dk.pack12.Parts = @bitCast(try @import("serve_knobs.zig").pack12(&@import("serve_knobs.zig").env));
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -55,6 +55,8 @@
+     rows_max: usize,
+     conf: bool,
+     send: cuda.DeviceBuffer,
++    /// Optional scratch follows all send rows, so the existing graph key already covers its address.
++    draft_tiles: bool = false,
+     gathered: cuda.DeviceBuffer,
+     /// pinned: gathered fp32 [rows_max][W][2 k] region-major, then the head hidden bf16 [rows_max][D]
+     host: cuda.HostBuffer,
+@@ -80,7 +82,9 @@
+         const W: usize = comm.world();
+         const pk = rows_max * 2 * k * 4;
+         const max = try @import("sys").environment.read(u32, "TF_DSV41_DRAFT_GRAPHS_MAX", 32);
+-        var send = try cuda.DeviceBuffer.alloc(d, pk);
++        const draft_tiles = W == 2 and k == dk.ops.glue.draft_keep and try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TOPK", false);
++        const extra = if (draft_tiles) rows_max * dk.ops.glue.draft_row_bytes else 0;
++        var send = try cuda.DeviceBuffer.alloc(d, pk + extra);
+         errdefer send.free();
+         var gathered = try cuda.DeviceBuffer.alloc(d, pk * W);
+         errdefer gathered.free();
+@@ -106,6 +110,7 @@
+             .rows_max = rows_max,
+             .conf = conf,
+             .send = send,
++            .draft_tiles = draft_tiles,
+             .gathered = gathered,
+             .host = host,
+             .done = done,
+@@ -371,7 +376,13 @@
+         const ops = r.kernels.others(r.stream);
+         const send = x.send.ptr + at * 2 * k * 4;
+         const dst = x.gathered.ptr + at * 2 * k * 4 * x.world;
+-        try ops.dsCandidates(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, send);
++        const logits = try r.tensorAddr(logits_t);
++        if (x.draft_tiles and dk.ops.glue.draftFits(x.world, V, k)) {
++            const step = dk.ops.glue.draft_row_bytes;
++            const offset = x.rows_max * 2 * k * 4 + at * step;
++            if (offset + rows * step > x.send.len) return error.Shape;
++            try ops.dsTopk(logits, V, rows, V, x.vocab_lo, send, x.send.ptr + offset);
++        } else try ops.dsCandidates(logits, V, rows, V, k, x.vocab_lo, send);
+         try x.comm.allGather(send, dst, rows * 2 * k, .f32, r.stream.handle);
+         if (x.chain) |ch| try ch.layout(r, x.gathered.ptr, x.world, rows, k, at, try r.tensorAddr(hid_t));
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + at * 2 * k * 4 * x.world, dst, pk * x.world, r.stream.handle), "cuMemcpyDtoHAsync");
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 171, 96, 39, 66 }, counts);
++    try t.expectEqual([4]usize{ 172, 96, 39, 67 }, counts);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, true);
+     for ([_][]const u8{ "-1", "3", "1.0", "yes" }) |raw| try check("TF_DSV41_IDX_ROWS", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_GRAMMAR_COPY", raw, true);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -90,6 +90,30 @@
+     a.add(@as(i32, @intCast(id0)));
+     a.add(out);
+     try o.go(f, .{ rows, 1, 1 }, 1024, 0, null, &a);
++}
++
++/// Rank-local TP2 selection before the unchanged all-gather. Scratch is the tail of send.
++pub fn dsTopk(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, id0: u32, out: u64, tmp: u64) !void {
++    if (!glue.draftFits(2, V, glue.draft_keep) or ld < V or tmp == 0 or tmp % 8 != 0) return error.Shape;
++    if (rows == 0) return;
++    const tiles = o.f.ds_topk_tiles orelse return error.Unsupported;
++    const reduce = o.f.ds_topk_reduce orelse return error.Unsupported;
++    const chunks = (V + glue.draft_tile - 1) / glue.draft_tile;
++    var a: cuda.Args = .{};
++    a.add(lg);
++    a.add(@as(i64, @intCast(ld)));
++    a.add(@as(i32, @intCast(V)));
++    a.add(@as(i32, @intCast(chunks)));
++    a.add(tmp);
++    try o.go(tiles, .{ rows * chunks, 1, 1 }, 256, 0, null, &a);
++    var b: cuda.Args = .{};
++    b.add(lg);
++    b.add(@as(i64, @intCast(ld)));
++    b.add(@as(i32, @intCast(chunks)));
++    b.add(@as(i32, @intCast(id0)));
++    b.add(tmp);
++    b.add(out);
++    try o.go(reduce, .{ rows, 1, 1 }, 256, 0, null, &b);
+ }
+
+ /// DSpark's one-slot statics from the device pick `pick` into "w.ds.i64" / "w.ds.i32" at offsets `off`.
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -105,6 +105,9 @@
+     ds_stage_rows: ?cuda.Function = null,
+     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
+     vs_choose: ?cuda.Function = null,
++    ds_topk_tiles: ?cuda.Function = null,
++    ds_topk_reduce: ?cuda.Function = null,
++    vs_choose_par: ?cuda.Function = null,
+     /// glue.cu's native sm_121 Engram _fuse_dec epilogue (Mia 0132: TF_DSV41_CUDA_FUSE_DEC); optional
+     engram_fuse_dec: ?cuda.Function = null,
+     /// ds_head2.cuh (TF_DSV41_DS_HEAD2): the drafter's head in two steps; null in a fatbin built before it
+@@ -215,6 +218,9 @@
+         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
++        f.ds_topk_tiles = m_glue.function("dsv41_ds_topk_tiles") catch null;
++        f.ds_topk_reduce = m_glue.function("dsv41_ds_topk_reduce") catch null;
++        f.vs_choose_par = m_glue.function("dsv41_vs_choose_par") catch null;
+         f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
+         f.ds_head2_wide24x3 = null;
+         f.ds_head2_wide40x3 = null;
+@@ -342,6 +348,14 @@
+     pub const ds_cands_sym: [:0]const u8 = "_ZN10dsv41_glue15ds_cands_kernelEPKfxiiiPf";
+     /// the most candidates a rank (the kernel's shared sort)
+     pub const ds_cands_max = 128;
++    pub const draft_tile: usize = 2048;
++    pub const draft_lists: usize = 32;
++    pub const draft_keep: usize = 64;
++    pub const draft_row_bytes = draft_lists * draft_keep * @sizeOf(u64);
++
++    pub fn draftFits(world: usize, V: usize, k: usize) bool {
++        return world == 2 and k == draft_keep and V >= k and V <= draft_lists * draft_tile;
++    }
+     /// DSpark's statics from the device pick (optional, as ds_cands)
+     pub const ds_stage_sym: [:0]const u8 = "_ZN10dsv41_glue15ds_stage_kernelEPKxiPxPiiiixiiiiiii";
+     pub const ds_accept_rows_sym: [:0]const u8 = "_ZN10dsv41_glue21ds_accept_rows_kernelEPKxS1_S1_iPx";
+@@ -670,6 +684,7 @@
+     pub const kitLogits = glue_ops.kitLogits;
+     pub const positions = glue_ops.positions;
+     pub const dsCandidates = glue_ops.dsCandidates;
++    pub const dsTopk = glue_ops.dsTopk;
+     pub const dsStage = glue_ops.dsStage;
+     pub const dsAcceptRows = glue_ops.dsAcceptRows;
+     pub const dsStageRows = glue_ops.dsStageRows;
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -45,6 +45,10 @@
+     wire = withSetting(wire, 36, @intCast(grammar_copy)); // bits 36 and 37
+     const idx_rows = try env.read(u32, "TF_DSV41_IDX_ROWS", 0);
+     wire = withSetting(wire, 38, @intCast(idx_rows)); // bits 38 and 39
++    const tiles = try env.read(bool, "TF_DSV41_DRAFT_TOPK", false);
++    const parallel_choice = try env.read(u8, "TF_DSV41_CHOOSE", 0);
++    wire = withSetting(wire, 40, @intFromBool(tiles));
++    wire = withSetting(wire, 41, parallel_choice);
+     try agree(plan, fitted.protocol(wire));
+     const knobs = @import("serve_knobs.zig");
+     if (match_f) {
+@@ -112,6 +116,15 @@
+             (try @import("layer_hash.zig").prefixPath(knobs.env("TF_DSV41_LAYER_HASH"))) != null)
+             return error.InvalidEnvironment;
+     }
++    if (tiles or parallel_choice != 0) {
++        try agree(plan, settingsWire(&trialRaw, 299, &.{
++            "TF_DSV41_DRAFTS",     "TF_DSV41_DRAFT_GRAPHS",     "TF_DSV41_SLOT_DRAFTS",       "TF_DSV41_DS_HEAD2",
++            "TF_DSV41_SLOTS",      "TF_DSV41_DRAFT_CHAIN",      "TF_DSV41_CED_DRAFT_VALID",   "TF_DSV41_SESSIONS",
++            "TF_DSV41_SPEC_DRAFT", "TF_DSV41_SLOT_DRAFT_GROUP", "TF_DSV41_DS_HEAD2_MAX_ROWS", "TF_DSV41_DS_HEAD2_WIDE3",
++        }));
++        if (plan.world != 2 or !try env.read(bool, "TF_DSV41_DRAFTS", false) or
++            try env.read(u8, "TF_DSV41_DRAFT_GRAPHS", 0) == 0) return error.InvalidEnvironment;
++    }
+     if (gap_flags != 0) try agree(plan, gapWire(&@import("serve_knobs.zig").env));
+     if (front != .off) try agree(plan, fs.settingsWire(&@import("serve_knobs.zig").env));
+ }
+@@ -155,6 +168,11 @@
+ /// A peer that failed its readback cannot look like a successful rank with zero eligible matrices.
+ pub fn agreePacked(plan: *tp.planlink.PlanLink, ok: bool, digest: u64) !void {
+     try agree(plan, .{ if (ok) 0x44535634_50313259 else 0x44535634_5031324e, @bitCast(digest) });
++}
++
++pub fn agreeSampling(plan: *tp.planlink.PlanLink, ready: bool) !void {
++    try agree(plan, .{ 0x44535634_53504c31, @intFromBool(ready) });
++    if (!ready) return error.SamplingKernelsUnavailable;
+ }
+
+ fn agree(plan: *tp.planlink.PlanLink, mine: [2]i64) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -67,6 +67,8 @@
+     .{ .name = "TF_DSV41_PREFILL_PIECES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_DSV41_GRAMMAR_COPY", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 check copies, 2 also offer structured C1 templates" },
+     .{ .name = "TF_DSV41_C1_TEMPLATE_DRAFT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

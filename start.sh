@@ -377,6 +377,7 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
 [[ "${THINKING_RESERVE:-0}" == 0 ]] || SERVE+=(--thinking-reserve "$THINKING_RESERVE")
 [[ "$LOOP_GUARD" != 1 ]] || SERVE+=(--loop-guard)
+[[ "$LOOP_GUARD_STOP" != 1 ]] || SERVE+=(--loop-guard-stop)
 [[ "$TOOL_THINK_CLOSE" != 1 ]] || SERVE+=(--tool-think-close)
 [[ -z "$TEMPERATURE" ]] || SERVE+=(--temperature "$TEMPERATURE")
 [[ -z "$TOP_P" ]] || SERVE+=(--top-p "$TOP_P")

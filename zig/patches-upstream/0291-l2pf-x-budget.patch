@@ -1,0 +1,229 @@
+Subject: [PATCH] ArcFlash 0291 l2pf-x-budget for TensorFold 1ce28b9630b8
+Upstream: MiaAI-Lab PR #364 by @volfco (https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/364)
+Upstream source: Site X tuning experiment in PR #364
+Source diff SHA-256: c092d3d560efa2ac68edddff1b1b780c5e5c28dc5a57e4eecea83919ab74daea
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0.
+Modified for ArcFlash v1.7-dev, base 36bad31b8f8447598755eded3dbd400ae613ef6d.
+Wire a site-specific X/xc prefetch cap into allocation and upload. Inherit the global cap when unset. Other prefetch sites retain their existing budgets.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -451,6 +451,7 @@
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CPU` | tool, test | other |
+ | `TF_DSV41_ENGRAM_OFF_PLAN` | tool, test | other |
++| `TF_DSV41_L2PF_X_MB` | tool, test | other |
+ | `TF_DSV41_DENSE_K12_W8` | tool, test | other |
+ | `TF_DSV41_ENGRAM_DEDUP` | tool, test | other |
+ | `TF_DSV41_ENGRAM_DIR` | tool, test | loads |
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -685,6 +685,7 @@
+ | `TF_DSV41_ENGRAM_DEDUP` | 0 or 1 (1 decodes each unique Engram row once and copies to duplicate outputs; default 0) |
+ | `TF_DSV41_ENGRAM_CPU` | auto or off (default off). auto: the Engram gate's worker leaves the launch thread's pinned core for the other fast cores |
+ | `TF_DSV41_ENGRAM_OFF_PLAN` | 0 or 1 (default 0). On Linux move fallback Engram I/O readers off the plan, RoCE and bulk CPUs within the saved CPU set. No effect on io_uring or AIO. |
++| `TF_DSV41_L2PF_X_MB` | With L2PF on, 1..128 whole MiB for the x and xc tables only. Unset inherits L2PF_MB (12 MiB by default). |
+ | `TF_DSV41_DENSE_K12_W8` | 0 by default. 1 trials eight-warp split-K on eligible six-bit R1 EXL3 decode groups on 48 SMs, up to 16 rows. Requires a separate output parity check. |
+ | `TF_DSV41_ENGRAM_SPIN_US` | a whole count of microseconds from 0 to 20000 (default 0): how long the gate's worker watches for the next round before sleeping (requires `TF_DSV41_ENGRAM_CPU=auto`) |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -81,6 +81,7 @@
+     mhc_pf_rows: i64 = 0,
+     /// TF_DSV41_L2PF_MB (bytes), _CHUNK_KB, _PACE_GBPS, _PACE_CTAS; the GPU's SMs (a segments launch's grid bound)
+     l2pf_budget: u64 = 12 << 20,
++    l2pf_x_bytes: u64 = 0,
+     l2pf_chunk: i64 = 32768,
+     l2pf_pace_gbps: f64 = 150,
+     l2pf_pace_ctas: i64 = 2,
+@@ -521,6 +522,10 @@
+
+     /// What a site prefetches, in read order: a weight, a projection's trellis words, or an expert entry's trellis.
+     pub const L2Src = struct { kind: enum { weight, words, expert }, name: []const u8, index: u32 = 0, bytes: u64, offset: u64 = 0 };
++    pub fn budgetFor(o: Options, site: L2Site) u64 {
++        return if (site == .x and o.l2pf_x_bytes != 0) o.l2pf_x_bytes else o.l2pf_budget;
++    }
++
+     pub const L2Site = enum { o, f, x };
+
+     pub const linSrcs = block_prefetch.linSrcs;
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -89,7 +89,11 @@
+
+ /// l2pf.take: spans of `sizes` in order within the budget, the last one's head.
+ pub fn take(e: *const Emitter, sizes: []const u64) i64 {
+-    var left = e.o.l2pf_budget;
++    return tableRows(e.o.l2pf_budget, sizes);
++}
++
++pub fn tableRows(budget: u64, sizes: []const u64) i64 {
++    var left = budget;
+     var rows: i64 = 0;
+     for (sizes) |s| {
+         if (left < 16) break;
+@@ -134,5 +138,5 @@
+ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
+     const role = if (e.qkvCols(nxt)) try e.fmt("s.L{d}.pf.xc", .{nxt}) else try e.fmt("s.L{d}.pf.x", .{nxt});
+-    try e.paced(role, e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
++    try e.paced(role, tableRows(Emitter.budgetFor(e.o, .x), try e.srcSizes(try e.l2pfSources(nxt, .x))));
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 168, 93, 39, 66 }, counts);
++    try t.expectEqual([4]usize{ 168, 94, 39, 66 }, counts);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -39,6 +39,7 @@
+ pub fn apply(o: *block.Options, read: Get) !void {
+     const env = @import("sys").environment;
+     if (try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0) == 0) return;
++    o.l2pf_x_bytes = try xBytes(read);
+     if (read("TF_DSV41_L2PF_MB")) |v| {
+         const mb = try env.value(f64, "TF_DSV41_L2PF_MB", v, mib(o.l2pf_budget));
+         const bytes = (@as(u64, @intFromFloat(@round(mb * (1 << 20)))) / 16) * 16;
+@@ -65,6 +66,7 @@
+     var s: Settings = .{};
+     s.mode = @fromBackingInt(@intCast(try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0)));
+     if (s.mode == .off) return s;
++    if (o.l2pf_x_bytes != try xBytes(read)) return error.InvalidEnvironment;
+     s.rows = try env.value(u32, "TF_DSV41_L2PF_ROWS", read("TF_DSV41_L2PF_ROWS"), s.rows);
+     const reals = [_]struct { name: [:0]const u8, want: f64, tol: f64 }{
+         .{ .name = "TF_DSV41_L2PF_MB", .want = mib(o.l2pf_budget), .tol = 1e-4 },
+@@ -209,8 +211,9 @@
+             }
+         }
+         var spans: std.ArrayList(Span) = .empty;
+-        try take(&spans, a, srcs, at, f.opts.l2pf_budget);
+-        const want = rowsOf(srcs, f.opts.l2pf_budget);
++        const budget = block.Emitter.budgetFor(f.opts, site);
++        try take(&spans, a, srcs, at, budget);
++        const want = rowsOf(srcs, budget);
+         if (spans.items.len != want) {
+             log.err("l2pf: {s} resolves {d} spans, the emitter's table holds {d}", .{ role, spans.items.len, want });
+             return error.L2pfTable;
+@@ -233,7 +236,7 @@
+         }
+     };
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, {d:.1} MiB a site, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, {d:.1} MiB per o/f site, x cap {d:.1} MiB, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), mib(block.Emitter.budgetFor(f.opts, .x)), p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+
+@@ -369,3 +372,54 @@
+     try apply(&o, Fake.read);
+     try t.expectEqual(@as(u64, 12 << 20), o.l2pf_budget);
+ }
++
++fn xBytes(read: Get) !u64 {
++    const v = read("TF_DSV41_L2PF_X_MB") orelse return 0;
++    return @as(u64, try @import("sys").environment.value(u32, "TF_DSV41_L2PF_X_MB", v, 0)) << 20;
++}
++
++test "l2pf.v170: x override keeps the f/o cap and allocation in sync with installed tables" {
++    const t = std.testing;
++    const Fake = struct {
++        var x: ?[]const u8 = null;
++        fn read(name: []const u8) ?[]const u8 {
++            if (std.mem.eql(u8, name, "TF_DSV41_L2PF_X_MB")) return x;
++            if (std.mem.eql(u8, name, "TF_DSV41_L2PF")) return "1";
++            if (std.mem.eql(u8, name, "TF_DSV41_L2PF_MB")) return "12.5";
++            return null;
++        }
++    };
++    defer Fake.x = null;
++    const sizes = [_]u64{ 4096, 4 << 20, 5 << 20, 3 << 20, 4 << 20 };
++    var srcs: [sizes.len]block.Emitter.L2Src = undefined;
++    var at: [sizes.len]?Located = undefined;
++    for (&srcs, &at, sizes, 0..) |*s, *p, size, i| {
++        s.* = .{ .name = "w", .bytes = size, .kind = .words };
++        const addr = (i + 1) * (32 << 20);
++        p.* = .{ .addr = addr, .end = addr + size };
++    }
++    var spans: std.ArrayList(Span) = .empty;
++    defer spans.deinit(t.allocator);
++    var o: block.Options = .{};
++    for ([_]?[]const u8{ "9", "12", "16", "1", "128", null }, [_]u64{ 9 << 20, 12 << 20, 16 << 20, 1 << 20, 128 << 20, 25 << 19 }) |raw, budget| {
++        Fake.x = raw;
++        try apply(&o, Fake.read);
++        try t.expectEqual(budget, block.Emitter.budgetFor(o, .x));
++        try t.expectEqual(@as(u64, 25 << 19), block.Emitter.budgetFor(o, .o));
++        try t.expectEqual(@as(u64, 25 << 19), block.Emitter.budgetFor(o, .f));
++        _ = try settingsWith(o, Fake.read);
++        spans.clearRetainingCapacity();
++        try take(&spans, t.allocator, &srcs, &at, budget);
++        try t.expectEqual(rowsOf(&srcs, budget), spans.items.len);
++        try t.expectEqual(@as(i64, @intCast(spans.items.len)), @import("block_prefetch.zig").tableRows(budget, &sizes));
++        var bytes: u64 = 0;
++        for (spans.items) |span| bytes += span.bytes;
++        try t.expectEqual(@min(budget, (16 << 20) + 4096), bytes);
++    }
++    Fake.x = "9";
++    try t.expectError(error.InvalidEnvironment, settingsWith(o, Fake.read));
++    for ([_][]const u8{ "0", "129", "9.5", "-1" }) |bad| {
++        Fake.x = bad;
++        try t.expectError(error.InvalidEnvironment, apply(&o, Fake.read));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/session_identity.zig b/zig/src/families/deepseek_v41/session_identity.zig
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -26,6 +26,8 @@
+     switch (@typeInfo(T)) {
+         .@"struct" => if (@hasDecl(T, "items")) hashValue(h, item.items()) else {
+             inline for (@typeInfo(T).@"struct".field_names) |field| {
++                // The X cap affects only how many immutable weight bytes are prefetched.
++                if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "l2pf_x_bytes")) continue;
+                 // Keep the 0284 digest until a trial actually changes the reduction.
+                 const save = if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "dense_k12_w8"))
+                     item.dense_k12_w8
+@@ -79,3 +81,12 @@
+     const changed = semantics(Options{ .dense_k12_w8 = true });
+     try std.testing.expect(!std.mem.eql(u8, &stock, &changed));
+ }
++
++test "plan170: prefetch-only tuning keeps warm KV compatibility" {
++    const Options = @import("block.zig").Options;
++    for ([_]bool{ false, true }) |trial| {
++        const stock = semantics(Options{ .dense_k12_w8 = trial });
++        const changed = semantics(Options{ .dense_k12_w8 = trial, .l2pf_x_bytes = 9 << 20 });
++        try std.testing.expectEqualSlices(u8, &stock, &changed);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -34,6 +34,7 @@
+     wire = withSetting(wire, front_split_bit, @backingInt(front));
+     wire = withSetting(wire, pack12_bit, try @import("serve_knobs.zig").pack12(&@import("serve_knobs.zig").env));
+     wire = withSetting(wire, 22, @intFromBool(try env.read(bool, "TF_DSV41_DENSE_K12_W8", false)));
++    wire = withSetting(wire, 24, @intCast(try env.read(u32, "TF_DSV41_L2PF_X_MB", 0)));
+     try agree(plan, fitted.protocol(wire));
+     if (gap_flags != 0) try agree(plan, gapWire(&@import("serve_knobs.zig").env));
+     if (front != .off) try agree(plan, fs.settingsWire(&@import("serve_knobs.zig").env));
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -77,6 +77,7 @@
+     .{ .name = "TF_DSV41_ENGRAM_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_OWN_PF", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8_TP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_X_MB", .scope = .dsv41, .kind = .u32, .min = 1, .max = 128, .forms = "1..128 whole MiB for site x only (unset inherits L2PF_MB)" },
+     .{ .name = "TF_DSV41_QKV_COLS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_BULK_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },

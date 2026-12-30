@@ -110,12 +110,43 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
-#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 (L0..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
-#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=32, PF_WS_FLOOR_GIB=1.4  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
-#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, 128/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=3, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
+#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 (L0..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, PACK12=both, PACK12_L2PF_F=1, FRONT_SPLIT=wkv, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
+#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=auto (+ ENGRAM_X8_TP=1 & ENGRAM_OWN_PF=auto on plain-BF16 engram.wkv checkpoints), ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
+#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, 128/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=3, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
-#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 L0..19, PF_16K=1, LIN2_ROT=1, X3LD_COMPACT_TILES=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
+#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 L0..19, PF_16K=1, LIN2_ROT=1, X3LD_COMPACT_TILES=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, PACK12=both, PACK12_L2PF_F=1, FRONT_SPLIT=wkv, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
+# ArcFlash v1.7.0. Opt-in trials stay 0/off by default; proven bit-exact winners resolve per profile in v170_defaults().
+ENGRAM_OFF_PLAN="${ENGRAM_OFF_PLAN:-${TF_DSV41_ENGRAM_OFF_PLAN:-0}}"
+GAP="${GAP:-${TF_DSV41_GAP:-0}}"
+DENSE_K12_W8="${DENSE_K12_W8:-${TF_DSV41_DENSE_K12_W8:-0}}"
+IDX_ROWS="${IDX_ROWS:-${TF_DSV41_IDX_ROWS:-0}}"
+# Optional post-0301 serving trials (keep out of AOT settings). COPY_CHAIN and COPY_DOT resolve per profile in v170_defaults().
+VERIFY40="${VERIFY40-${TF_DSV41_VERIFY40-0}}"
+IDX_BLK8="${IDX_BLK8-${TF_DSV41_IDX_BLK8-0}}"
+IDX_DIRECT="${IDX_DIRECT-${TF_DSV41_IDX_DIRECT-0}}"
+PREFILL_LONG_512="${PREFILL_LONG_512-${TF_DSV41_PREFILL_LONG_512-0}}"
+PREFILL_PACE2="${PREFILL_PACE2-${TF_DSV41_PREFILL_PACE2-0}}"
+LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
+# Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
+_explicit_front_split="${FRONT_SPLIT-${TF_DSV41_FRONT_SPLIT-}}"
+case "$_explicit_front_split" in
+  mhc|wkv|mhc,wkv|wkv,mhc)
+    R1="${R1:-${TF_DSV41_R1:-1}}"
+    KV_NORM_STORE="${KV_NORM_STORE:-${TF_DSV41_KV_NORM_STORE:-1}}"
+    ;;
+esac
+case "$_explicit_front_split" in
+  mhc|mhc,wkv|wkv,mhc)
+    COEF_LATE="${COEF_LATE:-${TF_DSV41_COEF_LATE:-0}}"
+    MHC_DEFER_AT="${MHC_DEFER_AT:-${TF_DSV41_MHC_DEFER_AT:-off}}"
+    ;;
+esac
+case "$_explicit_front_split" in
+  wkv|mhc,wkv|wkv,mhc) QKV_COLS="${QKV_COLS:-${TF_DSV41_QKV_COLS:-0}}" ;;
+esac
+unset _explicit_front_split
+
 PROFILE="${PROFILE:-turbo}"
 case "$PROFILE" in
   turbo)
@@ -142,6 +173,8 @@ case "$PROFILE" in
     GM_FP8="${GM_FP8:-1}"
     GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
+    ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-auto}}"
+    ENGRAM_OWN_PF="${ENGRAM_OWN_PF:-${TF_DSV41_ENGRAM_OWN_PF:-auto}}"
     ENC_CQSP64="${ENC_CQSP64:-${TF_DSV41_ENC_CQSP64:-2}}"
     ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-4}}"
     LIN2_ROT="${LIN2_ROT:-${TF_DSV41_LIN2_ROT:-1}}"
@@ -424,9 +457,34 @@ CUDA_FUSE_DEC="${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-1}}"
 # 0197/0201: bit-exact L2 weight prefetch hints in x3gm v3 (<1024 rows) and x3gm_fp8 v2 (>=1024 rows)
 GM_AHEAD="${GM_AHEAD:-${TF_DSV41_GM_AHEAD:-1}}"
 GM_FP8_AHEAD="${GM_FP8_AHEAD:-${TF_DSV41_GM_FP8_AHEAD:-1}}"
-# 0198: bit-exact 8-bit engram.wkv for 2..16-row decode windows (Mia 2.92bpw float-linear engram.wkv ONLY; keep 0 on BeastLlama 3.00bpw)
+# 0198: bit-exact 8-bit engram.wkv for 2..16-row decode windows (float-linear BF16 engram.wkv checkpoints only;
+# auto resolves to 1 when MODEL_DIR/model.safetensors.index.json has plain .engram.wkv.weight without EXL3/FP8 keys, else 0)
+checkpoint_has_plain_engram_wkv() {
+  local idx="${MODEL_DIR:-}/model.safetensors.index.json"
+  [[ -r "$idx" ]] || return 1
+  python3 -I -B - "$idx" <<'PY'
+import json, sys
+try:
+    wm = json.load(open(sys.argv[1], "rb")).get("weight_map")
+except Exception:
+    raise SystemExit(1)
+if not isinstance(wm, dict):
+    raise SystemExit(1)
+# A mixed, malformed or unfamiliar WKV mapping must stay on the normal loader.
+wkv = [(k, v) for k, v in wm.items() if ".engram.wkv." in k]
+plain = wkv and all(k.endswith(".engram.wkv.weight") and isinstance(v, str) and v.strip() for k, v in wkv)
+raise SystemExit(0 if plain else 1)
+PY
+}
 ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
 ENGRAM_OWN_PF="${ENGRAM_OWN_PF:-${TF_DSV41_ENGRAM_OWN_PF:-0}}"
+if [[ "$ENGRAM_X8" == auto || "$ENGRAM_OWN_PF" == auto ]]; then
+  _plain_engram=0
+  checkpoint_has_plain_engram_wkv && _plain_engram=1 || true
+  [[ "$ENGRAM_X8" != auto ]] || ENGRAM_X8="$_plain_engram"
+  [[ "$ENGRAM_OWN_PF" != auto ]] || ENGRAM_OWN_PF="$_plain_engram"
+  unset _plain_engram
+fi
 # 0199/0200: multi-threaded O_DIRECT prepared-weight reads & parallel codebook mark validation (-60% warm boot)
 PREPARED_READERS="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-4}}"
 ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
@@ -506,7 +564,7 @@ L2PF="${L2PF:-1}"
 L2PF_MB="${L2PF_MB:-12}"
 L2PF_O_MB="${L2PF_O_MB:-16}"
 L2PF_F_MB="${L2PF_F_MB:-11}"
-L2PF_X_MB="${L2PF_X_MB:-16}"
+L2PF_X_MB="${L2PF_X_MB:-${TF_DSV41_L2PF_X_MB:-}}"  # unset inherits L2PF_MB
 L2PF_HEAD_MB="${L2PF_HEAD_MB:-16}"
 L2PF_DELAY_US="${L2PF_DELAY_US:-}"
 L2PF_ENGRAM_LATE="${L2PF_ENGRAM_LATE:-1}"
@@ -606,12 +664,14 @@ VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-1}"
 # Engine host/device memory reclaim defaults (zero speed/quality loss; all overridable):
 #   ENGINE_MALLOC_TUNING=1 : glibc MALLOC_* on engine containers so ~1.4 GiB boot scratch returns to Linux
 #   ARENA=pack             : pack permanent boot GPU buffers into 1 contiguous mapping (2 MiB slack vs ~3600 cuMemAlloc)
+#   PAGE_SORT=0            : opt-in GB10 2 MiB VMM physical page-kind sorting during ARENA=pack weight load (R595 + 64 KiB kernel; auto-falls back if two kinds are not detected)
 #   EX_STACKS=1            : read routed+shared expert suh/svh stacks in place (~0.45 GiB saved)
 #   STREAM_LAZY=1          : allocate 256 MiB 1M-ctx stream top-k scratch only while streaming prefills run
 #   ENGINE_NCCL_TRIM=1     : cap NCCL from 128 NET/IB connections (1.15 GiB shmem) to 8 (4 ch x 2 MiB); Simple proto under RoCE
 ENGINE_MALLOC_TUNING="${ENGINE_MALLOC_TUNING:-1}"
 ENGINE_NCCL_TRIM="${ENGINE_NCCL_TRIM:-1}"
 ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
+PAGE_SORT="${PAGE_SORT:-${TF_DSV41_PAGE_SORT:-0}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
@@ -719,6 +779,9 @@ wave_defaults() {
       if [[ "$DS_HEAD2" == 1 && "$DS_HEAD2_MAX_ROWS" == 40 ]]; then
         defaults[DS_HEAD2_WIDE3]=1
       fi
+      if [[ "$PROFILE" == quality && "$ENGRAM_X8" == 1 ]]; then
+        defaults[ENGRAM_X8_TP]=1
+      fi
       ;;
     turbo|sprint)
       [[ "$ENGRAM_X8" != 1 ]] || defaults[ENGRAM_X8_TP]=1
@@ -766,7 +829,72 @@ wave_defaults() {
     printf -v "$name" '%s' "${!name:-${!alias:-${defaults[$name]:-0}}}"
   done
 }
+# Resolve default FRONT_SPLIT before wave_defaults() so sprint/turbo FRONT_SPLIT=wkv disables QKV_COLS cleanly
+# unless QKV_COLS=1 was explicitly requested.
+_v170_set_default() {
+  local name=$1 def=$2 alias="TF_DSV41_$1"
+  if [[ -z "${!name+x}" ]]; then
+    if [[ -n "${!alias+x}" ]]; then
+      printf -v "$name" '%s' "${!alias}"
+    else
+      printf -v "$name" '%s' "$def"
+    fi
+  fi
+}
+_v170_front_default="off"
+if [[ ( "$PROFILE" == turbo || "$PROFILE" == sprint ) && "$TP" == 2 && "$R1" == 1 && "$KV_NORM_STORE" == 1 &&
+      "${QKV_COLS:-}" != 1 && "${TF_DSV41_QKV_COLS:-}" != 1 ]]; then
+  _v170_front_default="wkv"
+fi
+_v170_set_default FRONT_SPLIT "$_v170_front_default"
+unset _v170_front_default
+case "$FRONT_SPLIT" in
+  wkv|mhc,wkv|wkv,mhc) QKV_COLS="${QKV_COLS:-${TF_DSV41_QKV_COLS:-0}}" ;;
+esac
 wave_defaults
+
+v170_defaults() {
+  local active=0
+  case "$PROFILE" in turbo|quality|rb-quality|sprint) active=1 ;; esac
+  local pack12_def=off pack12_l2f_def=0 topk_def=0 choose_def=serial mhc_st_def=0
+  local c1_tpl_def=0 gcopy_def=0 vcut_def=0 cchain_def=0 cdot_def=0
+  local max_rows_ok=0
+  [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([5-9]|1[0-6])$ ]] && max_rows_ok=1
+  if (( active )); then
+    pack12_def=both
+    mhc_st_def=1
+    if [[ "$TP" == 2 && "$DRAFTS" == 1 && "${TF_DSV41_DRAFT_GRAPHS:-1}" == 1 ]]; then
+      topk_def=1
+      choose_def=par
+    fi
+    if [[ "$DRAFTS" == 1 && "$LOOKUP" == 1 && "$COPY_DRAFTER" == 1 ]]; then
+      (( max_rows_ok )) && c1_tpl_def=1
+      if [[ "$TP" == 2 && "$GRAMMAR" == 1 ]] && (( max_rows_ok )); then
+        gcopy_def=2
+      fi
+      [[ "${TF_DSV41_LANE_ALLOC:-0}" == 0 ]] && cchain_def=1
+      [[ "${COPY_REWRITE:-${TF_DSV41_COPY_REWRITE:-4}}" == 4 ]] && cdot_def=1
+    fi
+  fi
+  if [[ ( "$PROFILE" == quality || "$PROFILE" == turbo ) && "$PARALLEL" =~ ^([2-9]|1[0-6])$ &&
+        "$PREFILL_PIECES" == 1 && "$OWN_PREFILL" == 1 && "${PREFILL_OLDEST_PCT:-0}" == 0 ]]; then
+    vcut_def=1
+  fi
+  _v170_set_default PACK12 "$pack12_def"
+  if (( active )) && [[ ( "$PACK12" == router || "$PACK12" == both ) && "$L2PF" == 1 ]]; then
+    pack12_l2f_def=1
+  fi
+  _v170_set_default PACK12_L2PF_F "$pack12_l2f_def"
+  _v170_set_default DRAFT_TOPK "$topk_def"
+  _v170_set_default CHOOSE "$choose_def"
+  _v170_set_default PF_MHC_STORES "$mhc_st_def"
+  _v170_set_default C1_TEMPLATE_DRAFT "$c1_tpl_def"
+  _v170_set_default GRAMMAR_COPY "$gcopy_def"
+  _v170_set_default VISION_CUT_IN "$vcut_def"
+  _v170_set_default COPY_CHAIN "$cchain_def"
+  _v170_set_default COPY_DOT "$cdot_def"
+}
+v170_defaults
 
 # ---------------------------------------------------------------- memory guards
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
@@ -931,6 +1059,9 @@ arc_trial_check() {
 arc_trial_apply() {
   local name arg
   local -a kept=()
+  for name in VERIFY40 IDX_BLK8 IDX_DIRECT COPY_CHAIN COPY_DOT PREFILL_LONG_512 PREFILL_PACE2; do
+    [[ "${!name}" == 0 ]] || ENGINE_ENV+=("TF_DSV41_$name=${!name}")
+  done
   for name in DRAFT_LEARN COPY_REWRITE PF_EXPERT_PAIR; do
     [[ "${!name}" == 0 ]] || ENGINE_ENV+=("TF_DSV41_$name=${!name}")
   done
@@ -1053,7 +1184,195 @@ arc_fit_apply() {
 }
 # End of fitted proposal settings.
 
+check_v170_knobs() {
+  local key extra raw
+  for key in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES PAGE_SORT; do
+    raw=TF_DSV41_$key
+    [[ "${!key}" == 0 || "${!key}" == 1 ]] || die "$key must be 0 or 1"
+    [[ "${!raw:-${!key}}" == "${!key}" ]] || die "$key conflicts with $raw"
+    [[ "${!key}" == 0 || "$TP" == 2 ]] || die "$key requires TP=2"
+  done
+  if [[ "$PACK12_L2PF_F" == 1 ]]; then
+    [[ ( "$PACK12" == router || "$PACK12" == both ) && "$L2PF" == 1 ]] ||
+      die "PACK12_L2PF_F requires L2PF=1 with PACK12=router or both"
+  fi
+  case "$CHOOSE" in
+    0|off|serial|par) ;;
+    *) die "CHOOSE must be serial, 0, off or par" ;;
+  esac
+  [[ "${TF_DSV41_CHOOSE:-$CHOOSE}" == "$CHOOSE" ]] || die "CHOOSE conflicts with TF_DSV41_CHOOSE"
+  local sampling=0
+  if [[ "$DRAFT_TOPK" == 1 || "$CHOOSE" == par ]]; then
+    sampling=1
+    [[ "$TP" == 2 && "$DRAFTS" == 1 && "${TF_DSV41_DRAFT_GRAPHS:-1}" == 1 ]] ||
+      die "DRAFT_TOPK or CHOOSE=par requires TP=2 and DRAFTS=1 with draft graphs"
+  fi
+  if [[ "$PAGE_SORT" == 1 ]]; then
+    [[ "$ARENA" == pack && "${TF_DSV41_ARENA:-pack}" == pack ]] || die "PAGE_SORT requires ARENA=pack"
+  fi
+  if [[ "$C1_TEMPLATE_DRAFT" == 1 ]]; then
+    [[ "$DRAFTS" == 1 && "$LOOKUP" == 1 && "$COPY_DRAFTER" == 1 ]] ||
+      die "C1_TEMPLATE_DRAFT requires DRAFTS=1 LOOKUP=1 COPY_DRAFTER=1"
+    [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([5-9]|1[0-6])$ ]] ||
+      die "C1_TEMPLATE_DRAFT requires LOOKUP_MAX_ROWS unset or 5..16"
+  fi
+  if [[ "$VISION_CUT_IN" == 1 ]]; then
+    [[ "$PARALLEL" =~ ^([2-9]|1[0-6])$ && "$PREFILL_PIECES" == 1 && "$OWN_PREFILL" == 1 && "${PREFILL_OLDEST_PCT:-0}" == 0 ]] ||
+      die "VISION_CUT_IN requires PARALLEL=2..16 PREFILL_PIECES=1 OWN_PREFILL=1 PREFILL_OLDEST_PCT=0"
+  fi
+  for key in ENGRAM_OFF_PLAN GAP DENSE_K12_W8 LOOP_GUARD_STOP; do
+    [[ "${!key}" == 0 || "${!key}" == 1 ]] || die "$key must be 0 or 1"
+  done
+  [[ "$LOOP_GUARD_STOP" == 0 || "$LOOP_GUARD" == 1 ]] || die "LOOP_GUARD_STOP requires LOOP_GUARD=1"
+  [[ "$DENSE_K12_W8" == 0 || "$R1" == 1 ]] || die "DENSE_K12_W8 requires R1=1"
+  case "$PACK12" in 0|off|router|mhc|both) ;; *) die "PACK12 must be off, router, mhc or both" ;; esac
+  case "$FRONT_SPLIT" in
+    0|off) ;;
+    mhc|wkv|mhc,wkv|wkv,mhc)
+      [[ "$TP" == 2 && "$R1" == 1 && "$KV_NORM_STORE" == 1 ]] ||
+        die "FRONT_SPLIT requires TP=2 R1=1 KV_NORM_STORE=1"
+      [[ "$FRONT_SPLIT" == mhc || "$QKV_COLS" == 0 ]] ||
+        die "FRONT_SPLIT wkv conflicts with QKV_COLS=1"
+      if [[ "$FRONT_SPLIT" != wkv ]]; then
+        [[ "${MHC_DEFER:-${TF_DSV41_MHC_DEFER:-1}}" == 1 && ( "$MHC_DEFER_AT" == off || "$MHC_DEFER_AT" == 0 ) && "$COEF_LATE" == 0 ]] ||
+          die "FRONT_SPLIT mhc requires MHC_DEFER=1 MHC_DEFER_AT=off COEF_LATE=0"
+      fi ;;
+    *) die "FRONT_SPLIT must be off, mhc, wkv or mhc,wkv" ;;
+  esac
+  if [[ -n "$L2PF_X_MB" ]]; then
+    [[ "$L2PF" == 1 && "$L2PF_X_MB" =~ ^[1-9][0-9]{0,2}$ ]] && (( 10#$L2PF_X_MB <= 128 )) ||
+      die "L2PF_X_MB requires L2PF=1 and 1..128 whole MiB"
+  fi
+  for extra in ${EXTRA_TF_ENV:-}; do
+    case "${extra%%=*}" in
+      TF_DSV41_PACK12_L2PF_F|TF_DSV41_C1_TEMPLATE_DRAFT|TF_DSV41_VISION_CUT_IN|\
+      TF_DSV41_DRAFT_TOPK|TF_DSV41_CHOOSE|TF_DSV41_PF_MHC_STORES|TF_DSV41_PAGE_SORT)
+        die "Set ${extra%%=*} directly so both ranks validate it" ;;
+      TF_DSV41_SLOTS)
+        [[ "$sampling$VISION_CUT_IN" == 00 || "${extra#*=}" == "$PARALLEL" ]] || die "Trial conflicts with ${extra%%=*}" ;;
+      TF_DSV41_DRAFTS)
+        [[ "$sampling$C1_TEMPLATE_DRAFT" == 00 || "${extra#*=}" == 1 ]] || die "Trial conflicts with ${extra%%=*}" ;;
+      TF_DSV41_DRAFT_GRAPHS)
+        [[ "$sampling" == 0 || "${extra#*=}" == 1 ]] || die "Draft selection requires DRAFT_GRAPHS=1" ;;
+      TF_DSV41_ARENA)
+        [[ "$PAGE_SORT" == 0 || "${extra#*=}" == pack ]] || die "PAGE_SORT requires ARENA=pack" ;;
+      TF_DSV41_COPY_DRAFTER|TF_DSV41_LOOKUP)
+        [[ "$C1_TEMPLATE_DRAFT" == 0 || "${extra#*=}" == 1 ]] || die "C1_TEMPLATE_DRAFT conflicts with ${extra%%=*}" ;;
+      TF_DSV41_MAX_ROWS)
+        [[ "$C1_TEMPLATE_DRAFT" == 0 || "${extra#*=}" =~ ^([5-9]|1[0-6])$ ]] || die "C1_TEMPLATE_DRAFT needs at least five lookup rows" ;;
+      TF_DSV41_OWN_PREFILL|TF_DSV41_PREFILL_PIECES)
+        [[ "$VISION_CUT_IN" == 0 || "${extra#*=}" == 1 ]] || die "VISION_CUT_IN conflicts with ${extra%%=*}" ;;
+      TF_DSV41_PROMPT_TAIL) [[ "$VISION_CUT_IN" == 0 || "${extra#*=}" == verify ]] || die "VISION_CUT_IN needs the verify tail" ;;
+      TF_DSV41_PREFILL_OLDEST_PCT) [[ "$VISION_CUT_IN" == 0 || "${extra#*=}" == 0 ]] || die "VISION_CUT_IN conflicts with ${extra%%=*}" ;;
+      TF_DSV41_ENGRAM_OFF_PLAN|TF_DSV41_GAP|TF_DSV41_FRONT_SPLIT|TF_DSV41_PACK12|TF_DSV41_DENSE_K12_W8|TF_DSV41_L2PF_X_MB)
+        die "Set ${extra%%=*} directly so both ranks validate it" ;;
+      TF_DSV41_R1|TF_DSV41_KV_NORM_STORE|TF_DSV41_MHC_DEFER|TF_DSV41_MHC_DEFER_AT|TF_DSV41_COEF_LATE)
+        [[ "$FRONT_SPLIT" == off || "$FRONT_SPLIT" == 0 ]] || die "FRONT_SPLIT conflicts with ${extra%%=*} in EXTRA_TF_ENV" ;;
+      TF_DSV41_L2PF)
+        [[ -z "$L2PF_X_MB" ]] || die "L2PF_X_MB conflicts with TF_DSV41_L2PF in EXTRA_TF_ENV"
+        [[ "$PACK12_L2PF_F" == 0 || "${extra#*=}" == 1 ]] || die "PACK12_L2PF_F conflicts with ${extra%%=*}" ;;
+    esac
+  done
+}
+
+check_structured_knobs() {
+  local extra
+  [[ "$IDX_ROWS" =~ ^[012]$ ]] || die "IDX_ROWS must be 0, 1 or 2"
+  [[ "${TF_DSV41_IDX_ROWS:-$IDX_ROWS}" == "$IDX_ROWS" ]] || die "IDX_ROWS conflicts with TF_DSV41_IDX_ROWS"
+  if [[ "$IDX_ROWS" != 0 ]]; then
+    [[ "$TP" == 2 && "$PARALLEL" =~ ^([2-9]|[12][0-9]|3[0-2])$ && "$INDEX_BOUND" == 1 && -z "${TF_DSV41_LAYER_HASH:-}" ]] ||
+      die "IDX_ROWS requires TP=2 PARALLEL=2..32 INDEX_BOUND=1 and no layer trace"
+  fi
+  [[ "$GRAMMAR_COPY" =~ ^[012]$ ]] || die "GRAMMAR_COPY must be 0, 1 or 2"
+  [[ "${TF_DSV41_GRAMMAR_COPY:-$GRAMMAR_COPY}" == "$GRAMMAR_COPY" ]] ||
+    die "GRAMMAR_COPY conflicts with TF_DSV41_GRAMMAR_COPY"
+  if [[ "$GRAMMAR_COPY" != 0 ]]; then
+    [[ "$TP" == 2 && "$GRAMMAR" == 1 && "$DRAFTS" == 1 && "$LOOKUP" == 1 && "$COPY_DRAFTER" == 1 ]] ||
+      die "GRAMMAR_COPY requires TP=2 GRAMMAR=1 DRAFTS=1 LOOKUP=1 COPY_DRAFTER=1"
+    [[ "$GRAMMAR_COPY" != 2 || -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([5-9]|1[0-6])$ ]] ||
+      die "GRAMMAR_COPY=2 needs LOOKUP_MAX_ROWS unset or 5..16"
+  fi
+  for extra in ${EXTRA_TF_ENV:-}; do
+    case "${extra%%=*}" in
+      TF_DSV41_IDX_ROWS) die "Set IDX_ROWS directly so both ranks validate it" ;;
+      TF_DSV41_SLOTS|TF_DSV41_CONTEXT|TF_DSV41_ROWS_CAP|TF_DSV41_LAYER_HASH|TF_DSV41_INDEX_BOUND|TF_DSV41_INDEX_BUDGET_MIB)
+        [[ "$IDX_ROWS" == 0 ]] || die "IDX_ROWS conflicts with ${extra%%=*} in EXTRA_TF_ENV" ;;
+      TF_DSV41_GRAMMAR_COPY) die "Set GRAMMAR_COPY directly so both ranks validate it" ;;
+      TF_DSV41_GRAMMAR|TF_DSV41_DRAFTS|TF_DSV41_LOOKUP|TF_DSV41_COPY_DRAFTER)
+        [[ "$GRAMMAR_COPY" == 0 || "${extra#*=}" == 1 ]] || die "GRAMMAR_COPY conflicts with ${extra%%=*}" ;;
+      TF_DSV41_MAX_ROWS)
+        [[ "$GRAMMAR_COPY" != 2 || "${extra#*=}" =~ ^([5-9]|1[0-6])$ ]] || die "GRAMMAR_COPY=2 needs at least five lookup rows" ;;
+    esac
+  done
+}
+
+check_plus_knobs() {
+  local key raw extra alias
+  local caps="${ROWS_CAP:-64}" graph="${GRAPH_BUCKET:-2048}"
+  for key in VERIFY40 IDX_BLK8 IDX_DIRECT COPY_CHAIN COPY_DOT PREFILL_LONG_512 PREFILL_PACE2; do
+    raw=TF_DSV41_$key
+    [[ "${!key}" == 0 || "${!key}" == 1 || ( "$key" == IDX_BLK8 && "${!key}" == 2 ) ]] ||
+      die "Invalid value for $key. Use 0 or 1, or 2 for IDX_BLK8"
+    [[ "${!raw-${!key}}" == "${!key}" ]] || die "$key conflicts with $raw"
+    [[ "${!key}" == 0 || "$TP" == 2 ]] || die "$key requires TP=2"
+  done
+  if [[ "$VERIFY40" == 1 ]]; then
+    [[ "$R1" == 1 && "$LIN3" == 1 && "${TF_DSV41_LIN3:-1}" == 1 && "${TF_DSV41_R1:-1}" == 1 &&
+       "$PARALLEL" =~ ^([2-9]|[12][0-9]|3[0-2])$ && -z "${TF_DSV41_LAYER_HASH:-}" &&
+       "$caps" =~ ^[0-9]{2,3}$ && "$graph" =~ ^[0-9]{2,10}$ ]] &&
+      (( 10#$caps >= 48 && 10#$caps <= 128 && 10#$graph >= 48 )) ||
+      die "VERIFY40 requires TP2 R1 LIN3, multiple slots, ROWS_CAP and GRAPH_BUCKET >= 48, no layer trace"
+  fi
+  if [[ "$IDX_DIRECT" == 1 || "$IDX_BLK8" != 0 ]]; then
+    [[ "$INDEX_BOUND" == 1 && "${TF_DSV41_INDEX_BOUND:-1}" == 1 && -z "${TF_DSV41_LAYER_HASH:-}" ]] ||
+      die "Index trials require INDEX_BOUND=1 and no layer trace"
+    [[ "$IDX_DIRECT" == 0 || "$PARALLEL" =~ ^([2-9]|[12][0-9]|3[0-2])$ ]] ||
+      die "IDX_DIRECT requires at least two slots"
+  fi
+  if [[ "$COPY_CHAIN$COPY_DOT" != 00 ]]; then
+    [[ "$DRAFTS" == 1 && "$LOOKUP" == 1 && "$COPY_DRAFTER" == 1 && "${TF_DSV41_DRAFTS:-1}" == 1 &&
+       "${TF_DSV41_LOOKUP:-1}" == 1 && "${TF_DSV41_COPY_DRAFTER:-1}" == 1 ]] ||
+      die "Copy trials require DRAFTS=1 LOOKUP=1 COPY_DRAFTER=1"
+    [[ "$COPY_DOT" == 0 || ( "${COPY_REWRITE:-4}" == 4 && "${TF_DSV41_COPY_REWRITE:-4}" == 4 ) ]] ||
+      die "COPY_DOT requires COPY_REWRITE=4"
+    [[ "$COPY_CHAIN" == 0 || "${TF_DSV41_LANE_ALLOC:-0}" == 0 ]] ||
+      die "COPY_CHAIN requires LANE_ALLOC=0"
+  fi
+  if [[ "$PREFILL_LONG_512$PREFILL_PACE2" != 00 ]]; then
+    [[ "$PARALLEL" =~ ^([2-9]|[12][0-9]|3[0-2])$ && "$PREFILL_PIECES" == 1 && "$OWN_PREFILL" == 1 &&
+       "${TF_DSV41_PROMPT_TAIL:-verify}" == verify && "${PREFILL_OLDEST_PCT:-0}" == 0 ]] ||
+      die "Concurrent prefill trials require multiple slots, owned pieces, verify tail and no oldest reserve"
+    [[ "$PREFILL_PACE2" == 0 || "$PARALLEL" != 2 ]] || die "PREFILL_PACE2 needs two decoders and a reader"
+  fi
+  for extra in ${EXTRA_TF_ENV:-}; do
+    alias=${extra%%=*}
+    case "$alias" in
+      TF_DSV41_VERIFY40|TF_DSV41_IDX_BLK8|TF_DSV41_IDX_DIRECT|TF_DSV41_COPY_CHAIN|TF_DSV41_COPY_DOT|\
+      TF_DSV41_PREFILL_LONG_512|TF_DSV41_PREFILL_PACE2)
+        die "Set $alias directly so both ranks validate it" ;;
+      TF_DSV41_SLOTS)
+        [[ "$VERIFY40$IDX_DIRECT$PREFILL_LONG_512$PREFILL_PACE2" == 0000 || "${extra#*=}" == "$PARALLEL" ]] ||
+          die "Concurrent trials conflict with $alias" ;;
+      TF_DSV41_LIN2|TF_DSV41_LIN3|TF_DSV41_R1|TF_DSV41_ROWS_CAP|TF_DSV41_GRAPH_BUCKET)
+        [[ "$VERIFY40" == 0 ]] || die "Set $alias directly for VERIFY40" ;;
+      TF_DSV41_LAYER_HASH)
+        [[ "$VERIFY40$IDX_DIRECT$IDX_BLK8" == 000 ]] || die "Trial conflicts with $alias" ;;
+      TF_DSV41_INDEX_BOUND)
+        [[ "$IDX_DIRECT$IDX_BLK8" == 00 || "${extra#*=}" == 1 ]] || die "Index trials require $alias=1" ;;
+      TF_DSV41_DRAFTS|TF_DSV41_LOOKUP|TF_DSV41_COPY_DRAFTER)
+        [[ "$COPY_CHAIN$COPY_DOT" == 00 || "${extra#*=}" == 1 ]] || die "Copy trials require $alias=1" ;;
+      TF_DSV41_LANE_ALLOC)
+        [[ "$COPY_CHAIN" == 0 || "${extra#*=}" == 0 ]] || die "COPY_CHAIN requires $alias=0" ;;
+      TF_DSV41_PREFILL_PIECES|TF_DSV41_OWN_PREFILL|TF_DSV41_PREFILL_DECODE_ROWS|TF_DSV41_PROMPT_TAIL|TF_DSV41_PREFILL_OLDEST_PCT)
+        [[ "$PREFILL_LONG_512$PREFILL_PACE2" == 00 ]] || die "Set $alias directly for concurrent prefill trials" ;;
+    esac
+  done
+}
+
 check_wave_knobs() {
+  check_plus_knobs
+  check_v170_knobs
+  check_structured_knobs
   local name extra
   # Reject duplicate settings before a restart can stop either rank.
   for extra in ${EXTRA_TF_ENV:-}; do
@@ -1373,6 +1692,11 @@ dsv41_engine_env() {
   [[ -z "${ROCE_INLINE:-${TF_TP_ROCE_INLINE:-}}" ]] || _out+=("TF_TP_ROCE_INLINE=${ROCE_INLINE:-$TF_TP_ROCE_INLINE}")
   [[ -z "${L2PF_SKIP_IX:-${TF_DSV41_L2PF_SKIP_IX:-}}" ]] || _out+=("TF_DSV41_L2PF_SKIP_IX=${L2PF_SKIP_IX:-$TF_DSV41_L2PF_SKIP_IX}")
   [[ -z "$ARENA" || "$ARENA" == 0 || "$ARENA" == off ]] || _out+=("TF_DSV41_ARENA=$ARENA")
+  case "${PAGE_SORT:-0}" in
+    0|"") ;;
+    1) _out+=("TF_DSV41_PAGE_SORT=1") ;;
+    *) die "PAGE_SORT must be 0 or 1 (got: $PAGE_SORT)" ;;
+  esac
   [[ "$EX_STACKS" != 1 ]] || _out+=("TF_DSV41_EX_STACKS=1")
   [[ "$STREAM_LAZY" != 1 ]] || _out+=("TF_DSV41_STREAM_LAZY=1")
   [[ "${ENGRAM_DEDUP:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_DEDUP=1")
@@ -1416,6 +1740,21 @@ dsv41_engine_env() {
   [[ -z "${X3LD_EPI_GU_FILL:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_FILL=$X3LD_EPI_GU_FILL")
   [[ -z "${CALIB_FILE:-}" ]] || _out+=("TF_DSV41_CALIB_FILE=$CALIB_FILE")
   # The same list drives AOT and both ranks. Zero chooses the original path without adding an environment entry.
+  # Keep both the prepared and the serving environment byte-for-byte unchanged when the trials are off.
+  [[ "$ENGRAM_OFF_PLAN" == 0 ]] || _out+=("TF_DSV41_ENGRAM_OFF_PLAN=$ENGRAM_OFF_PLAN")
+  [[ "$GAP" == 0 ]] || _out+=("TF_DSV41_GAP=$GAP")
+  [[ "$FRONT_SPLIT" == off || "$FRONT_SPLIT" == 0 ]] || _out+=("TF_DSV41_FRONT_SPLIT=$FRONT_SPLIT")
+  [[ "$PACK12" == off || "$PACK12" == 0 ]] || _out+=("TF_DSV41_PACK12=$PACK12")
+  [[ "$DENSE_K12_W8" == 0 ]] || _out+=("TF_DSV41_DENSE_K12_W8=$DENSE_K12_W8")
+  [[ -z "$L2PF_X_MB" ]] || _out+=("TF_DSV41_L2PF_X_MB=$L2PF_X_MB")
+  [[ "$CHOOSE" != par ]] || _out+=("TF_DSV41_CHOOSE=par")
+  for knob in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES; do
+    [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=1")
+  done
+  [[ "$GRAMMAR_COPY" == 0 ]] || _out+=("TF_DSV41_GRAMMAR_COPY=$GRAMMAR_COPY")
+  [[ "$IDX_ROWS" == 0 ]] || _out+=("TF_DSV41_IDX_ROWS=$IDX_ROWS")
+  # Prevent any inherited partition from slicing an already split projection.
+  [[ "$FRONT_SPLIT" != *wkv* ]] || _out+=("TF_DSV41_QKV_COLS=0")
   for knob in "${_WAVE_KNOBS[@]}"; do
     [[ "$knob" != CED_DEVICE_WAYS || "$CED_DEVICE_WAYS" != 1 ]] || continue
     [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=${!knob}")
@@ -1433,11 +1772,9 @@ dsv41_engine_env() {
     "TF_DSV41_VISION_MAX_ROWS=$VISION_MAX_ROWS"
   )
   if [[ "${ENGINE_NCCL_TRIM:-1}" == 1 ]]; then
-    _out+=("NCCL_MAX_NCHANNELS=${NCCL_MAX_NCHANNELS:-4}")
+    [[ -n "${NCCL_MAX_NCHANNELS:-}" ]] || _out+=("NCCL_MAX_NCHANNELS=4")
     [[ -n "${NCCL_BUFFSIZE:-}" ]] || _out+=("NCCL_BUFFSIZE=2097152")
     [[ -n "${NCCL_PROTO:-}" || "$COMM_BACKEND" != roce ]] || _out+=("NCCL_PROTO=Simple")
-  elif [[ -n "${NCCL_MAX_NCHANNELS:-}" ]]; then
-    _out+=("NCCL_MAX_NCHANNELS=$NCCL_MAX_NCHANNELS")
   fi
   [[ -z "${NCCL_PROXY_CPUSET:-}" ]] || _out+=("NCCL_PROXY_CPUSET=$NCCL_PROXY_CPUSET")
   if [[ "${ENGINE_MALLOC_TUNING:-1}" == 1 ]]; then
