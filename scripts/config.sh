@@ -343,6 +343,8 @@ TOP_K="${TOP_K:-}"
 MIN_P="${MIN_P:-}"
 # 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
 TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
+THINKINGLESS_PATH="${THINKINGLESS_PATH:-${TF_DSV41_THINKINGLESS_PATH:-}}"
+THINKINGLESS_SCALE="${THINKINGLESS_SCALE:-${TF_DSV41_THINKINGLESS_SCALE:-1.0}}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
@@ -1804,6 +1806,15 @@ dsv41_engine_env() {
   [[ -z "${X3LD_EPI_GU_WIDE:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_WIDE=$X3LD_EPI_GU_WIDE")
   [[ -z "${X3LD_EPI_GU_FILL:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_FILL=$X3LD_EPI_GU_FILL")
   [[ -z "${CALIB_FILE:-}" ]] || _out+=("TF_DSV41_CALIB_FILE=$CALIB_FILE")
+  if [[ -n "${THINKINGLESS_PATH:-}" ]]; then
+    [[ "$THINKINGLESS_SCALE" =~ ^-?[0-9]+([.][0-9]+)?$ ]] || die "THINKINGLESS_SCALE must be a finite real number, not $THINKINGLESS_SCALE"
+    if [[ "$THINKINGLESS_PATH" == *.safetensors ]]; then
+      _out+=("TF_DSV41_THINKINGLESS_PATH=/thinkingless/adapter.safetensors")
+    else
+      _out+=("TF_DSV41_THINKINGLESS_PATH=/thinkingless")
+    fi
+    _out+=("TF_DSV41_THINKINGLESS_SCALE=$THINKINGLESS_SCALE")
+  fi
   # The same list drives AOT and both ranks. Zero chooses the original path without adding an environment entry.
   # Keep both the prepared and the serving environment byte-for-byte unchanged when the trials are off.
   [[ "$ENGRAM_OFF_PLAN" == 0 ]] || _out+=("TF_DSV41_ENGRAM_OFF_PLAN=$ENGRAM_OFF_PLAN")
