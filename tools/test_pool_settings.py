@@ -66,15 +66,12 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     expected = dict(DS_HEAD2_WIDE3=wide and not rollback, X3LD_T8=epi and not rollback,
                                     X3LD_MIX8=epi and not rollback, X3LD_ISSUE=epi, LIN3=True,
                                     PF_TABLE=True, CED_DRAFT_VALID=True, CED_DEVICE=True,
-                                    DENSE_PDL=True)
-                    qkv_val = "0" if profile in ("turbo", "sprint") else "1"
+                                    DENSE_PDL=True, QKV_COLS=True)
                     for cmd in commands:
                         for key, enabled in expected.items():
                             prefix = f"TF_DSV41_{key}="
                             self.assertEqual([x for x in cmd if x.startswith(prefix)],
                                              [prefix + "1"] if enabled else [])
-                        self.assertEqual([x for x in cmd if x.startswith("TF_DSV41_QKV_COLS=")],
-                                         [f"TF_DSV41_QKV_COLS={qkv_val}"])
                         self.assertEqual(cmd.count("TF_DSV41_PF_QK=2"), 1)
                         self.assertEqual(cmd.count("TF_DSV41_PF_PIPE=2"), 1)
                         self.assertEqual(cmd.count("TF_DSV41_STREAM_LAYOUT=4"), 1)

@@ -270,11 +270,10 @@ class Profiles(unittest.TestCase):
         for profile in ("quality", "rb-quality", "sprint", "turbo", "balanced", "strict"):
             default = self.engine(PROFILE=profile)
             active = profile in ("quality", "rb-quality", "sprint", "turbo")
-            wkv = profile in ("sprint", "turbo")
             self.assertEqual([x for x in default if x.startswith("TF_DSV41_PACK12=")],
                              ["TF_DSV41_PACK12=both"] if active else [], profile)
-            self.assertEqual([x for x in default if x.startswith("TF_DSV41_FRONT_SPLIT=")],
-                             ["TF_DSV41_FRONT_SPLIT=wkv"] if wkv else [], profile)
+            self.assertEqual([x for x in default if x.startswith("TF_DSV41_FRONT_SPLIT=")], [], profile)
+            self.assertIn(f"TF_DSV41_PF_KEEP_WS={'1' if profile == 'sprint' else '0'}", default, profile)
             for name in ("ENGRAM_OFF_PLAN", "GAP", "DENSE_K12_W8", "L2PF_X_MB"):
                 self.assertFalse(any(v.startswith("TF_DSV41_" + name + "=") for v in default), (profile, name))
             baseline = self.engine(PROFILE=profile, ENGRAM_OFF_PLAN="0", GAP="0",
