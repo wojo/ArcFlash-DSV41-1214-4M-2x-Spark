@@ -56,16 +56,16 @@ Full Apache-2.0 attribution, license texts, and patch-by-patch history live in [
 
 ## Design Philosophy & Built-In Presets (`turbo` / `quality` / `rb-quality` / `sprint` / `balanced` / `strict`)
 
-All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`284` stacked patches `0001..0284`):
+All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`310` stacked patches `0001..0292` and `0294..0311`, image `b12bb769b9ca`):
 
 - **Zero 4-bit `fp8-q4` KV & zero Coal4/Coal6 approximations:** Everyday `turbo` / `quality` presets serve a full **`4,194,304`-token pure FP8 MLA KV pool** (`KV_SPLIT=1` + `KV_SPLIT_COMPACT=1`, `1M` per request or `524K/slot` across `8` live slots, plus `KV_MIRROR=16384`, `SESSION_DISK=1`, `SESSION_ASYNC=1`, `SESSION_RAM_MIB=128`, `SESSION_DISK_KEEP=2`) with active on-demand GPU vision.
-- **No quality below Mia `2.92 bpw` (`1.30857` short NLL):** All three supported checkpoints score **`20.0 / 20.0` Fidelity**, `24 / 24` 2-hop needles (`16K-128K`), and `0` non-finite tokens: **BeastLlama `3.00 bpw`** (`+0.0033` short / `+0.0042` 32K Delta-NLL, `#1` EXL3 fidelity), **Plus-Ten `2.8 bpw`** (`+0.0102` short / `+0.0073-0.0083` 32K, cleaner than Mia `2.92bpw`!), and **Mia `2.92 bpw`** (`+0.0131` short / `+0.0062` 32K).
-- **Verified `v1.5.0` bit-exact GB10 kernel, memory & warm-replay wins (`0269..0277`, `8` proven winners ON, `0` dead knobs):**
-  - **Prefill pipelining, dual-CTA shared combine & 8-row index search (`0271` `STREAM_LAYOUT=4`, `0272` `PF_TABLE=1 + PF_PIPE=2`, `0273` `SHARED16_DUAL=1`):** Pipelined FP8/BF16 attention conversion tables, dual-CTA BeastLlama `K2=16` shared+routed combine, and 8-row prepared index search push cold prefill to **`6,756` 128K / `6,675` 256K** on Sprint, **`6,647` / `6,516`** on Turbo `4.0M`, and **`5,614` / `5,569`** on Unpruned `6/6` Quality `4.0M` (`+9.1% / +10.3%` vs `v1.3.0`).
-  - **Device-side CED terminal ring reuse (`0274` `CED_DRAFT_VALID=1 + CED_DEVICE=1`):** Doubles warm prefix cache replay speed across every profile (`256K` warm TTFT drops to **`114 ms` / `2.30M tok/s`** on Sprint, **`115 ms`** on Turbo `4.0M`, and **`132 ms`** on Unpruned `6/6` Quality `4.0M`, `2.0x-2.4x` faster than `v1.4.0`).
-  - **Blackwell PDL, narrow QKV column split & thin-T8 ballot (`0275` `DENSE_PDL=1`, `0276` `X3LD_MIX8=1`, `0277` `QKV_COLS=1`):** Early Blackwell PDL weight loads (`R1..8`), R1 transpose elimination via narrow QKV column splitting (`-0.60 ms` R1 on BeastLlama, `-0.30 ms` on Plus-Ten), and CTA ballot taking `T8` transpose for thin expert groups in `R9..64` push decode to **`105.4` Code / `68.0` Prose / `140.8` JSON**, **`91.2` Unpruned `6/6` Code**, **`204.1` C=8**, and **`23.07 s` C4**.
-  - **Compact 8K workspace (`0270` `PF_ENGRAM_REUSE=2`):** Aliases Engram prefill buffers inside the 8K workspace (`-740 MiB/Spark` BeastLlama, `-488 MiB/Spark` Plus-Ten), raising `GRAPHS_MAX` to `48` with zero `2K` fallbacks.
-  - **Arm D `rb-quality` upgrade:** Enables the 8 bit-exact fast decode kernels (`X3LD_EPI+ISSUE+T8+MIX8`, `ATTN_WRITE+FEW`, `ROUTER_WIDE+ROUND+OWN`, `HYBRID_FULL_HISTORY=1`, `ADMIT_COALESCE_MS=3`) while keeping `IX_WP_KERNEL=0`, `SEARCH_FIRST=0`, `COEF_LATE=0` for `100%` bit-exact `T=0` Tool-Eval (`94/93`, `mean_kl = 0.0`).
+- **No quality below Mia `2.92 bpw` (`1.30857` short NLL):** All three supported checkpoints score **`20.0 / 20.0` Fidelity**, `24 / 24` 2-hop needles (`16K-128K`), and `0` non-finite tokens: **BeastLlama `3.00 bpw`** (`+0.0033` short / `+0.0042` 32K Delta-NLL, `#1` EXL3 fidelity), **Plus-Ten `2.8 bpw`** (`+0.0102` short / `+0.0073` 32K, cleaner than Mia `2.92bpw`), and **Mia `2.92 bpw`** (`+0.0131` short / `+0.0062` 32K).
+- **Verified `v1.7.0` bit-exact GB10 drafter, kernel & scheduler wins (`0285..0311` stacked on `0001..0284`):**
+  - **Full-vocab GPU DSpark Markov (`0308` `DRAFT_FULL_MARKOV=1`) + Tiled Top-64 / Parallel Choice (`0299` `DRAFT_TOPK=1`, `CHOOSE=par`) + `GM_FIXED=1` across all 4 active presets:** Lifts tokens/round `2.77 -> 2.99` (`+7.9%`) with `0` extra VRAM (`17/17` greedy + `3/3` sampled bit-exact on unpruned `6/6` BeastLlama). Drives **`119.52` Code / `71.94` Prose** on Sprint and **`+15.2%` C1a / `+9.3%` C4 / `+6.8%` C8** on `4.0M` Pure FP8 `rb-quality`.
+  - **12-bit Reversible Mirrors (`0288`/`0292` `PACK12=both`, `PACK12_L2PF_F=1`) + Bus-Friendly L2 Prefetch (`0310` `L2PF_O_LATE=1`, `REINDEX_FIRST=1`; `0311` `BUS_PIECES=4`, `BUS_LEAD_US=18`; `#381` `6/10.75/200` on `quality`/`rb-quality`) + Wider mHC Stores (`0300` `PF_MHC_STORES=1`):** Verified bit-exact via `tf-dsv41-test pack12-bits` and live `17/17` + `3/3` hardware gates.
+  - **Structured, Grammar & Edit Copy Drafting (`0294` `C1_TEMPLATE_DRAFT=1`, `0297` `GRAMMAR_COPY=2`, `0305` `COPY_CHAIN=1`, `0306` `COPY_DOT=1`):** Extends `COPY_REWRITE=4` (`0278`) and full-history suffix copy across structured JSON, XGrammar-masked responses, chained DSpark tails, and dot-prefixed member renames.
+  - **Sprint Retained 16K Workspace (`PF_KEEP_WS=1` on `sprint` only) + Native `PARALLEL=1..16` Plain-Chat CED Warm Replay (`0282..0284`):** Lifts `8K` cold prefill `+17.3%` (`4,867 -> 5,708 tok/s`), `64K/131K` to `6,908 / 6,911 tok/s`, staggered C4 to `21.80 s` (`1.25 s` max gap), and sustains `60 ms` (`4.36M tok/s`) warm `256K` chat replay.
+  - **Daily-Driver QoL & Reliability:** Auto plain-BF16 Engram WKV detection in `quality` (`#1`), `VISION_CUT_IN=1` (`0296`), live-verified unoffered DSML tool-call parser whole & streamed (`0309`), bounded Engram I/O waits (`0289`), and opt-in `PAGE_SORT=1` (`0301`) for 64 KiB kernels / R595.
 
 ### Built-In Presets (`./scripts/switch.sh <profile>`)
 
@@ -83,78 +83,81 @@ Switch profiles cleanly in one command with `./scripts/switch.sh <turbo|quality|
 ![Prompt Fidelity Delta NLL](images/fidelity_delta_nll.png)
 
 > **Full precision disclosure (why our charts hatch pruned / reduced builds):**
-> - **`EXPERT_TOPP=0.85`** (`turbo` and `sprint`, labeled **`expert top-p 0.85`** and shown **hatched `///`** in all charts) prunes low-mass routed experts during decode for `+8-14%` throughput while keeping pure FP8 KV and `20.0/20.0` prompt fidelity. **`PROFILE=quality`** and **`PROFILE=rb-quality`** (shown **solid**) disable pruning completely (`EXPERT_TOPP=""`, full `6/6` routed experts) and win **`#1 OVERALL` on BOTH ReceiptBench `v0.8` boards (`86.853` Shared / `87.956` Full)** and **`#1` Unpruned `6/6`** on SparkModelBench (`72.69`, `12/12`, `91.2` Code).
+> - **`EXPERT_TOPP=0.85`** (`turbo` and `sprint`, labeled **`expert top-p 0.85`** and shown **hatched `///`** in all charts) prunes low-mass routed experts during decode for `+8-14%` throughput while keeping pure FP8 KV and `20.0/20.0` prompt fidelity. **`PROFILE=quality`** and **`PROFILE=rb-quality`** (shown **solid**) disable pruning completely (`EXPERT_TOPP=""`, full `6/6` routed experts), pass ReceiptBench `0.4.1` `level: valid` (`22/22` rank checks, `routing_exact=true`, `1.642861` NLL, `94/93` tools) on full `4.0M` Pure FP8 KV, and hold `#1` Unpruned `6/6` on SparkModelBench (`72.71`, `12/12`).
 > - **`PF_DENSE_FP8=1` + `GM_FP8=1` + `RG_TC=1`** apply E4M3/BF16 Tensor Cores only to `>= 1024`-row prefill chunks (all decode and `< 1024`-row batches stay 16-bit/EXL3). Set `PROFILE=strict` for pure FP16/BF16 prefill with zero rebuild.
 
 ---
 
-## Official SparkModelBench v2 Results (`TP=2 · 256 GB`, Ranked Protocol 5)
+## Official SparkModelBench Protocol 6 Results (`TP=2 · 256 GB`)
 
-All `v1.5.0` submissions pass **`12/12` quality tasks**, `15/15` decode gates, `24/24` 2-hop needles, `20.0/20.0` Fidelity (`0` non-finite tokens), `cold_cache_verified: true`, unlocked GB10 clocks (`gpu_clock_capped: false`), **`6/6` capabilities (`capabilities.json`)**, and **`4/4` reasoning supplement checks including numeric `reasoning_effort 1..100` (`capability_supplement.json`)** on the exact same un-restarted server (with external telemetry disabled during runs).
+Our **`v1.7.0`** Protocol 6 submission (`commit 2447c70`, image `b12bb769b9ca`, `SESSION_DISK=0`, `VISION=1`) passes **`12/12` quality tasks**, `15/15` decode gates, `24/24` 2-hop needles, `20.0/20.0` Fidelity (`0` non-finite tokens), `cold_cache_verified: true`, unlocked GB10 clocks (`gpu_clock_capped: false`), **`6/6` capabilities (`capabilities.json`)**, **`4/4` reasoning supplement checks including numeric `reasoning_effort 1..100` (`capability_supplement.json`)**, and the `#281` **`generation_supplement.json` decode-fidelity capture (`8/8` usable serial + `8/8` usable four-client pairs, `0` warnings)** on the exact same un-restarted server.
 
-### 1. SparkModelBench v2 Standings (`#1` & `#2` Overall, Full `6/6` Features, `12/12` All Profiles)
-![SparkModelBench v2 Standings](images/sparkindex_standings.png)
+### 1. SparkModelBench Standings (`#1` SparkIndex 2.3 at `77.18` & `#1` SparkIndex 2.4 Pre-Review at `76.65`)
+![SparkModelBench Standings](images/sparkindex_standings.png)
 
-### 2. Staggered C4 (`4 x 16K + 400 tok`, 1s Stagger: `23.07 s` Sprint WR / `23.55 s` Turbo `4.0M`)
+### 2. Staggered C4 (`4 x 16K + 400 tok`, 1s Stagger: `21.80 s` Sprint WR, `1.25 s` Max Gap)
 ![Staggered C4](images/staggered_c4.png)
 
-### 3. Cold Prefill Throughput (`8K -> 256K`: `6,810 tok/s` 128K / `6,705 tok/s` 256K Sprint EXL3 Records)
+### 3. Cold Prefill Throughput (`8K -> 256K`: `5,708` 8K, `6,908` 64K, `6,911` 131K, `6,771` 262K)
 ![Cold Prefill Throughput](images/cold_prefill.png)
 
-### 4. Shared MLA KV Pool Capacity (`4.19M` Pure FP8 KV + Async NVMe Sessions + `-35.7%` Compact Session RAM)
+### 4. Shared MLA KV Pool Capacity (`4.19M` Pure FP8 KV + Async NVMe Sessions + `0` Extra VRAM for Full Markov)
 ![Shared MLA KV Pool Capacity](images/kv_capacity.png)
 
-### 5. Single-Stream Decode (Protocol 5 15-Prompt Varied Decode + `+23.8%` Code Rename via `COPY_REWRITE=4`)
+### 5. Single-Stream Decode (`119.5` Code `+18.5%` vs `v1.6.0` / `+42.2%` vs RAD, `71.9` Prose, `138.1` Struct)
 ![Single-Stream Decode](images/decode_single_stream.png)
 
-### 6. Multi-Stream Concurrency Scaling (`206.1` Sprint / `203.6` Turbo `4.0M` / `174.6` Unpruned 6/6 at `C=8`)
+### 6. Multi-Stream Concurrency Scaling (`160.6` C=4 `+5.7%` & `210.4` C=8 `+2.1%` vs `v1.6.0`)
 ![Multi-Stream Concurrency Scaling](images/concurrency_scaling.png)
 
-### 7. Warm Prefix Cache Replay (`8K -> 256K`: `61 ms` / `4.31M tok/s` Sprint, `1.87x` Faster via `CED_CHAT=2` + `CED_FINAL=1`)
+### 7. Warm Prefix Cache Replay (`8K -> 256K`: `60 ms` / `4.36M tok/s` at 256K, `44 ms` / `186K tok/s` at 8K)
 ![Warm Prefix Cache Replay](images/warm_prefix_replay.png)
 
-### 8. Serving Pillar Breakdown (`32.1/55` Sprint & `32.0/55` Turbo `4.0M` Lead Every `2x DGX Spark` Entry)
+### 8. Serving Pillar Breakdown (`32.3/55` Sprint Leads Every `2x DGX Spark` Entry)
 ![Serving Pillar Breakdown](images/serving_pillars.png)
 
 ---
 
-### All `TP=2 · 256 GB` DeepSeek-V4.1-Flash Standings (Scored via live `leaderboard/build.py` on `upstream/main`)
+### All `TP=2 · 256 GB` DeepSeek-V4.1-Flash Standings (Scored via live `leaderboard/build.py` on `Enntity/sparkmodelbench` `main`)
 
-| Rank | Build / Config | Precision / KV / Pool | Total | Qual | Fidel | C4 | PF | Dec | Conc | Code | C=8 Agg | C4 Wall |
-|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`#1`** | **`ArcFlash v1.6.0`** *(Plus-Ten `2.8bpw` · `sprint` `1.89M` `PF_16K` · **P5 Full 6/6**)* | `2.8 bpw` (`1.30574`) · **FP8 KV · `1.89M`** *(expert top-p `0.85`, open source)* | **`76.92`** | **`24.9`** *(12/12)* | **`20.0`** | **`11.7`** | **`8.6`** | **`6.8`** | **`5.0`** | `100.9` | **`206.1`** | `23.11 s` |
-| **`#2`** | **`ArcFlash v1.5.0`** *(Plus-Ten `2.8bpw` · `turbo` `4.0M` + Disk · **P5 Full 6/6**)* | `2.8 bpw` (`1.30574`) · **FP8 KV · `4.0M`** *(expert top-p `0.85`, open source)* | **`76.91`** | **`24.9`** *(12/12)* | **`20.0`** | `11.6` | **`8.6`** | **`6.8`** | **`5.0`** | `102.2` | `203.6` | `23.55 s` |
-| `#3` | `ArcFlash v1.5.0` *(Plus-Ten `2.8bpw` · `sprint` `1.89M`, superseded)* | `2.8 bpw` (`1.30574`) · **FP8 KV · `1.89M`** *(superseded by `v1.6.0`)* | `76.63` | `24.6` *(12/12)* | `20.0` | `11.7` | `8.6` | `6.8` | `5.0` | `105.4` | `204.1` | **`23.07 s`** |
-| `#4` | Ocean's 12 B.E. | `JANGHT3.0` (`1.3173`) · `524K` KV / `270K` ctx *(30% trim, closed binaries, limited)* | `74.51` | `25.0` *(12/12)* | `19.8` | `10.9` | `8.0` | `6.5` | `4.4` | `94.0` | `173.4` | `26.79 s` |
-| `#5` | PLI Labs `megaspeed-honeypot` | `2.8 bpw` (`1.31518`) · FP8 KV · `1.5M` *(expert top-p `0.85`, limited caps)* | `73.51` | `23.2` *(11/12)* | `19.8` | `11.2` | `8.3` | `6.4` | `4.5` | `98.4` | `179.5` | `25.14 s` |
-| `#6` | Flare TrellisMX `2.35bpw` DUO | Sub-2.8bpw `2.35 bpw` QAD · native NVFP4 KV *(unverified)* | `73.16` | `24.8` *(12/12)* | `20.0` | `11.1` | `8.9` | `4.6` | `3.8` | `70.7` | `160.1` | `25.75 s` |
-| `#7` | `ArcFlash v1.1.0` *(Mia `2.92bpw` · `quality 6/6` · `4.0M`)* | Full `2.92 bpw` · **FP8 KV · `4.0M`** *(**SOLID unpruned 6/6**)* | `73.07` | `24.7` *(12/12)* | `20.0` | `10.6` | `8.2` | `5.4` | `4.1` | `81.1` | `163.5` | `28.64 s` |
-| **`#8`** | **`ArcFlash v1.5.0`** *(BeastL `3.00bpw` · `quality 6/6` · `4.0M` + Disk · **P5 Full 6/6**)* | Full `3.00 bpw` 8b (`1.29885`) · **FP8 KV · `4.0M`** *(**SOLID unpruned 6/6**)* | **`72.71`** | `24.2` *(12/12)* | **`20.0`** | `10.6` | `8.2` | **`5.6`** | **`4.2`** | **`91.2`** | **`174.6`** | `28.81 s` |
-| `#9` | `knapcio` `ds41-fast` `v0.20.0` | Native MXFP4 `4.25 bpw` *(NVMe expert offload, unverified)* | `71.80` | `22.8` *(11/12)* | `20.0` | `10.7` | `9.3` | `5.3` | `3.8` | `78.9` | `154.7` | `28.09 s` |
-| `#10` | BeastLlama `v1.4` (TensorFold) | `3.00 bpw` · *Reduced* 4-bit `fp8-q4` KV · `1.05M` *(unverified)* | `70.99` | `23.7` *(12/12)* | `20.0` | `10.2` | `8.3` | `5.4` | `3.4` | `70.3` | `141.5` | `31.60 s` |
-| `#11` | RAD `v0.90.0` | `3.0 bpw` · *Lossy* Coal6 · `264K` ctx *(limited)* | `68.56` | `22.9` *(11/12)* | `19.5` | `8.3` | `6.9` | `5.7` | `5.3` | `88.5` | `212.8` | `56.58 s` |
-| `#12` | `christopherowen/spark-ds41f` | Native FP8/BF16 · `262K` ctx cap *(TP=2)* | `54.02` | `20.2` *(11/12)* | `20.0` | `5.0` | `5.8` | `2.1` | `0.8` | `27.5` | `29.0` | `97.07 s` |
+| Rank | Build / Config | Precision / KV / Pool | SI 2.3 | SI 2.4* | Qual | Fidel | C4 | PF | Dec | Conc | Code | C=8 Agg | C4 Wall |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`#1`** | **`ArcFlash v1.7.0`** *(Plus-Ten `2.8bpw` · `sprint` `1.89M` · **P6 + `#281` `8/8`+`8/8`**)* | `2.8 bpw` (`1.30574`) · **FP8 KV · `1.89M`** *(expert top-p `0.85`, open source)* | **`77.18`** | **`76.65`** | **`24.9`** *(12/12)* | **`20.0`** | **`11.7`** | **`8.7`** | **`7.1`** | **`4.8`** | **`119.5`** | **`210.4`** | **`21.80 s`** |
+| `#2` | `ArcFlash v1.5.0` *(Plus-Ten `2.8bpw` · `turbo` `4.0M` + Disk · P5)* | `2.8 bpw` (`1.30574`) · **FP8 KV · `4.0M`** *(expert top-p `0.85`, open source)* | `75.99` | `75.85` | `24.9` *(12/12)* | `20.0` | `11.3` | `8.6` | `6.6` | `4.6` | `102.2` | `203.6` | `23.55 s` |
+| `#3` | `ArcFlash v1.6.0` *(Plus-Ten `2.8bpw` · `sprint` `1.89M` · P5)* | `2.8 bpw` (`1.30574`) · **FP8 KV · `1.89M`** *(superseded by `v1.7.0`)* | `75.98` | `76.04` | `24.8` *(12/12)* | `20.0` | `11.4` | `8.6` | `6.6` | `4.6` | `100.9` | `206.1` | `23.11 s` |
+| `#4` | RAD `v0.102.0` Turbo *(P5)* | Pruned · `19.8` fidelity | `75.95` | `76.15` | `25.0` *(12/12)* | `19.8` | `11.0` | `8.7` | `6.0` | `5.5` | `84.1` | `248.8` | `~25.0 s` |
+| `#5` | `ArcFlash v1.4.0` *(Plus-Ten `2.8bpw` · `turbo` `4.0M` · P5)* | `2.8 bpw` (`1.30574`) · **FP8 KV · `4.0M`** | `75.22` | `75.49` | `24.8` *(12/12)* | `20.0` | `11.1` | `8.5` | `6.4` | `4.4` | `102.1` | `193.5` | `24.54 s` |
+| `#6` | RAD `v0.102.0` Quality *(P5)* | `19.8` fidelity | `74.71` | `75.52` | `24.9` *(12/12)* | `19.8` | `10.8` | `8.7` | `5.7` | `4.8` | n/a | n/a | n/a |
+| `#7` | Ocean's 12 `3bpw` *(P5)* | `524K` KV / `270K` ctx *(30% trim, closed binaries)* | `73.73` | n/a | `25.0` *(12/12)* | `19.8` | `10.7` | `7.9` | `6.4` | `4.0` | `94.0` | `173.4` | `26.79 s` |
+| **`#8`** | **`ArcFlash v1.5.0`** *(BeastL `3.00bpw` · `quality 6/6` · `4.0M` + Disk · P5)* | Full `3.00 bpw` 8b (`1.29885`) · **FP8 KV · `4.0M`** *(**SOLID unpruned 6/6**)* | **`72.71`** | `73.97` | `24.2` *(12/12)* | **`20.0`** | `10.6` | `8.2` | `5.6` | `4.2` | `91.2` | `174.6` | `28.81 s` |
+| `#9` | `knapcio` `ds41-fast` `v0.20.0` | Native MXFP4 `4.25 bpw` *(NVMe expert offload)* | `71.89` | n/a | `22.8` *(11/12)* | `20.0` | `10.6` | `9.0` | `5.8` | `3.7` | `78.9` | `154.7` | `28.09 s` |
+| `#10` | BeastLlama `v1.4` (TensorFold) | `3.00 bpw` · *Reduced* 4-bit `fp8-q4` KV · `1.05M` | `71.08` | n/a | `23.7` *(12/12)* | `20.0` | `10.2` | `8.3` | `5.4` | `3.4` | `70.3` | `141.5` | `31.60 s` |
+
+*\*SI 2.4 scores are pre-review (`generation = 0.0` awaiting maintainer reference comparison; `v1.7.0` includes full `#281` `generation_supplement.json` with `8/8` serial + `8/8` four-client usable pairs).*
 
 ---
 
-## Official ReceiptBench `0.4.1` / ReceiptIndex `v0.8` Results (`spark-2x`)
+## Official ReceiptBench `0.4.1` Results (`spark-2x`, Full `4.0M` Pure FP8 KV)
 
-Running **`ArcFlash v1.6.0` (`0001..0283`, `36ebb0c9b72d`)** on **BeastLlama `3.00 bpw`** with **`PROFILE=rb-quality`** (**UNPRUNED `6/6` exact routing (`--routing-exact`)** and **FULL-TILT `4.0M` Pure FP8 MLA KV (zero 4-bit KV)**) takes **`#1 OVERALL` on BOTH the Shared Board (`86.922`) AND Full Board (`88.221`)** with zero `1.0M` compromise (`191.56 ms` staggered gap, `2.41%` spread, `4,681` Cold 32K, `757 ms` TTFT p95), and sets a new **`1.0M` Pure FP8 overall record (`86.970` Shared / `88.306` Full, `110.5` C4 / `140.6` C8)**:
+Running **`ArcFlash v1.7.0` (`310` patches, `b12bb769b9ca`, commit `2447c70`)** on **BeastLlama `3.00 bpw`** with **`PROFILE=rb-quality`** (**UNPRUNED `6/6` exact routing (`--routing-exact`)** and **FULL-TILT `4.0M` Pure FP8 MLA KV, zero 4-bit KV, `SESSION_DISK=0`, `VISION=1`**) passes **`level: valid` (`22/22` `[rank]` checks PASS, `run_id` `bb0d167a-3030-446c-9aeb-a288efcdd0cb`)** and beats our prior `#1` live `v1.6.0` receipt (`#30`: `86.922` Shared / `88.221` Full) across **every throughput, stagger-gap, and 32K warm-replay metric** with `0.000000` NLL drift:
 
-![ReceiptBench v0.8 Standings](images/receiptbench_standings.png)
+![ReceiptBench 0.4.1 4.0M Pure FP8 Progression](images/receiptbench_standings.png)
 
-![ReceiptBench v0.8 Serving & Long-Context Gains](images/receiptbench_pillars.png)
+![ReceiptBench 0.4.1 Serving & Tail-Latency Gains](images/receiptbench_pillars.png)
 
-| Board / Pillar | **`ArcFlash v1.6.0` `4.0M` Defaults** *(`4.0M` Pure FP8 `KV_SPLIT=1`, `b3ca3fad`)* | **`ArcFlash v1.6.0` `1.0M` Pure FP8** *(`1.0M` Pure FP8 `KV_SPLIT=0`, `90cc1ca2`)* | Prior `v1.5.0` PR `#29` (`1.0M`) | `#1` Competitor (`BeastLlama v1.4` `#26` · 4-bit KV) |
+| Measured Metric (`4.0M` Pure FP8 `KV_SPLIT=1`, 6/6 Exact) | **`ArcFlash v1.7.0` (`2447c70`, `bb0d167a`)** | `ArcFlash v1.6.0` (live `#30`, `b3ca3fad`) | Delta (`v1.7.0` vs `v1.6.0`) | `v1.7.0` Repeat Spread |
 |---|---:|---:|---:|---:|
-| **Shared Board (`ReceiptIndex v0.8`)** | **`#1` `86.922`** | **`86.970`** | `86.853` | `86.809` |
-| **Full `bundle/2` (`ReceiptIndex v0.8`)** | **`#1` `88.221`** | **`88.306`** | `87.724` | `86.809` |
-| **Quality & Safety** | `62.76` (`94/93` tools) | `62.76` (`94/93` tools) | `62.76` (`94/93`) | `63.36` |
-| **Throughput (`C1d / C1a / C4 / C8`)** | `60.68 / 44.54` / **`109.92`** / `138.68` | **`62.04`** / `45.37` / **`110.46`** / **`140.64`** | `61.87 / 44.94 / 107.84 / 139.64` | `~59 / 44 / 106 / 135` |
-| **Long Context (`32K Cold / Warm`)** | **`4,681 tok/s`** / `292.2 ms` (`1M` ctx) | **`4,944 tok/s`** / `289.3 ms` (`1M` ctx) | `4,935` / `281.4 ms` | `~4,800` / `290 ms` |
-| **Smoothness & Tail (`Stagger / TTFT p95 / C1 p99 / Spread`)** | **`191.56 ms` (WR!)** / **`757.3 ms`** / `45.81 ms` / **`2.41%`** | `219.60 ms` / `774.5 ms` / `46.15 ms` / `2.49%` | `217.1 ms` / `~775 ms` / `45.85 ms` / `3.48%` | `9.35/12` |
+| **Validation & Routing** | **`level: valid` (`22/22` PASS, `routing_exact=true`)** | `level: valid` (`86.922` Shared / `88.221` Full) | Pending live index | `0` errors |
+| **`c1_adversarial_toks` (C1a)** | **`51.33 tok/s`** | `44.54 tok/s` | **`+15.24%` (`+6.79`)** | `3.45%` |
+| **`c1_draftable_toks` (C1d)** | **`63.77 tok/s`** | `60.68 tok/s` | **`+5.09%` (`+3.09`)** | `2.05%` |
+| **`c4_agg_toks` (C4)** | **`120.14 tok/s`** | `109.92 tok/s` | **`+9.30%` (`+10.22`)** | `1.80%` |
+| **`c8_agg_toks` (C8)** | **`148.08 tok/s`** | `138.68 tok/s` | **`+6.78%` (`+9.40`)** | `3.78%` |
+| **Staggered `4x16K` Max Gap** | **`183.73 ms`** | `191.56 ms` | **`-7.83 ms` (`-4.1%`)** | n/a |
+| **32K Warm Prefix Replay TTFT** | **`282.2 ms` (`22.72x`)** | `292.2 ms` | **`-10.0 ms` (`-3.4%`)** | n/a |
+| **Tool-Eval Hard (`think` / `no_think`)** | **`94 / 93`** | `94 / 93` | Exact | `0` ungraded |
+| **Fidelity NLL / C8-vs-C1 Parity / Vision / Ctx** | **`1.642861` / `1.0000` / `3/3` / `1,048,528`** | `1.642861` / `1.0000` / `3/3` / `1M` | **Bit-exact (`0.000000` drift)** | `0.62%` TTFT p50 |
 
-- **Verification gates (both runs):** **`level: valid`**, `Signed model lineage: Detected · deepseek-ai/DeepSeek-V4.1-Flash-1214`, **`batch_parity`: `100.00% PASS` (`mean_kl = 0.0`)**, **`vision`: `3/3 VERIFIED`**, **`Fidelity NLL`: `1.642861`**, `0` request errors, `0` truncated streams.
+- **Verification gates:** **`level: valid`**, `Signed model lineage: Detected · deepseek-ai/DeepSeek-V4.1-Flash-1214`, **`pruning_flags: []`**, **`batch_parity`: `1.0000` PASS**, **`vision`: `3/3` VERIFIED**, **`context`: `1,048,528` boundary accepted (`200`) & over-limit rejected (`400`)**, **`Fidelity NLL`: `1.642861`**, `0` request errors, `0` truncated streams.
 
 ---
 
@@ -173,22 +176,25 @@ A `4,194,304`-token pure FP8 MLA KV pool (`KV_SPLIT=1`) with `PF_8K=1` (`8064`-r
 
 ---
 
-## What's New in `v1.6.1` / `v1.6.0` (`0278..0284`, `284` Clean Patches Total)
+## What's New in `v1.7.0` (`0285..0311`, `310` Clean Patches Total, Image `b12bb769b9ca`)
 
-Five hardware-verified, 100% bit-exact / target-lossless GB10 upgrades are enabled by default in presets, and **`v1.6.1` (`0284-ced-all-slots`, image `d02d492c92ef`) extends native `CED_DEVICE` warm replay to every `PARALLEL=1..16` slot count** (verified bit-exact on GB10 across `PARALLEL=2, 4, 8, 16` with `declines=0` and `4.4x` faster 16K warm chat vs `CED_DEVICE=0`). See [PATCHES.md](PATCHES.md) for the full `0001..0284` inventory.
+Hardware-validated, 100% bit-exact / target-lossless GB10 upgrades enabled by default across active presets (`turbo`, `quality`, `rb-quality`, `sprint`; `balanced` and `strict` retain their minimal baselines). See [PATCHES.md](PATCHES.md) for the full `0001..0292, 0294..0311` inventory and [CREDITS.md](CREDITS.md) for complete contributor attribution.
 
 | Patch | Control | Default Presets | Role & Measured Effect |
 |---|---|---|---|
-| **`0284`** | Native `PARALLEL=1..16` `CED_DEVICE` (`v1.6.1`) | **All 6 presets** | Extends `ced_reuse.zig` (`State.initWays` + `Cmd.decode`) to every allocated slot count `1..16` (IDs `0..15`), verified bit-exact on GB10 at `PARALLEL=2, 4, 8, 16` (`49-53 ms` vs `216 ms` 16K warm chat, `declines=0`, `0/0` cross-salt leaks). |
-| **`0278`** | `COPY_REWRITE=4` | **All 6 presets** | Copy-aware speculative rewrite drafting for code edits & renames (`+23.8%` variable rename `125.8 -> 155.7 tok/s`, `+8.5%` partial refactor, `+6.8%` refactor suite, `0%` fresh overhead, `100%` exact `token_sha256`). |
-| **`0279`** | `DRAFT_LEARN=0` *(opt-in)* | Default-OFF | Online draft-feedback runtime (`0` default; hardware-gated flat on GB10). |
-| **`0280`** | `PF_EXPERT_PAIR=2` | **`sprint`** | Routed MoE expert pairing during long prefill (`+66.7 tok/s` Cold 256K -> `6,705.4 tok/s`, `+54 tok/s` Cold 128K -> `6,809.6 tok/s`). |
-| **`0281`** | `DRAFT_CENSUS=0` *(opt-in)* | Default-OFF | Offline draft census & fitted DSpark runtime (`0` default). |
-| **`0282`** | `CED_FINAL=1`, `CED_DEVICE_WAYS=4`, `CED_REPLAY_IMAGE=1` | **All 6 presets** | Final-window device reuse, 4-way GPU companion LRU (`2.4x` faster 4-client 32K rotation), and `-35.7%` compact session replay images (`12.56 -> 8.07 MiB`). |
-| **`0283`** | `CED_CHAT=2` | **All 6 presets** | Safe plain-chat admission for `/v1/chat/completions` (`0`=off, `1`=salted only, `2`=salted + isolated public chat, `0` cross-salt leakage): `6.1x-6.2x` faster isolated 16K/64K warm chat (`196-204 ms -> 32-33 ms`) and `1.85x-1.87x` faster SMB Warm 256K (`114-132 ms -> 61-73 ms`). |
-| **`rb-quality`** | `PREFILL_DECODE_ROWS=128`, `PREFILL_SHARE=0.50` | **`rb-quality`** | Finer prefill interleaving cuts staggered C4 max gap `-21.9 ms` (`213.4 -> 191.6 ms`) and lifts full-tilt `4.0M` Pure FP8 to `#1` on BOTH ReceiptBench boards (`86.922` Shared / `88.221` Full). |
+| **`0308`** | `DRAFT_FULL_MARKOV=1` (`@mbicz` #3) | **`turbo`, `quality`, `rb-quality`, `sprint`** | Full `129,280`-vocab GPU semi-autoregressive DSpark Markov + native `DS_HEAD2=1` & `0299` (`0` extra VRAM, tokens/round `2.77 -> 2.99`, `+15.2%` RB C1a, `+18.5%` SMB code, `17/17` + `3/3` bit-exact on `6/6`). |
+| **`0262`** | `GM_FIXED=1` | **`turbo`, `quality`, `rb-quality`, `sprint`** | Extended deterministic MoE accumulation from `quality`/`rb-quality` to `sprint` and `turbo`, eliminating verify-batch-size accumulation drift under `EXPERT_TOPP=0.85` when paired with `DRAFT_FULL_MARKOV=1`. |
+| **`0310`** | `L2PF_O_LATE=1`, `REINDEX_FIRST=1` (`@volfco` Mia #374) | **`turbo`, `quality`, `rb-quality`, `sprint`** | Keeps context search clear of competing L2 prefetch reads and reorders reindex cleanly. |
+| **`0311`** | `BUS_PIECES=4`, `BUS_LEAD_US=18` (`@volfco` Mia #375) | **`turbo`, `quality`, `rb-quality`, `sprint`** | Paced bus-friendly L2 prefetch pieces (`17/17` + `3/3` bit-exact, lifts every decode bucket across BeastLlama and Plus-Ten). |
+| **#381** | `L2PF_O_MB=6`, `L2PF_F_MB=10.75`, `L2PF_PACE_GBPS=200` (`@volfco` Mia #381) | **`quality`, `rb-quality`** | Profile-matched L2 caps for 6/6 unpruned BeastLlama (`+1.1 tok/s` C=1 gen over `12/12/150`; `sprint`/`turbo` keep default `12/12/150`). |
+| **`0288`/`0292`** | `PACK12=both`, `PACK12_L2PF_F=1` (`@volfco` Mia #367) | **`turbo`, `quality`, `rb-quality`, `sprint`** | Reversible 12-bit mirrors for eligible BF16 router gates & mHC mixers with matched site-f prefetch (`tf-dsv41-test pack12-bits` PASS). |
+| **`0299`/`0300`** | `DRAFT_TOPK=1`, `CHOOSE=par`, `PF_MHC_STORES=1` (`@volfco` Mia #371/#370) | **`turbo`, `quality`, `rb-quality`, `sprint`** | Tiled rank-local DSpark top-64, parallel keyed choice, and wider aligned mHC partial stores. |
+| **`0294`/`0297`/`0305`/`0306`** | `C1_TEMPLATE_DRAFT=1`, `GRAMMAR_COPY=2`, `COPY_CHAIN=1`, `COPY_DOT=1` | **`turbo`, `quality`, `rb-quality`, `sprint`** | Structured-output templates, XGrammar-masked copy drafting, paid DSpark tail chaining, and dot-prefixed member rename projection. |
+| **`0309`/`0289`** | Unoffered DSML tool parser (`@plotarmordev` Mia #372) & bounded Engram waits (`@npushkarev` Mia #354) | **All 6 presets** | Parses well-formed unoffered DSML tool calls whole and streamed (verified live on GPU); bounds Engram gate waits to 60 s (45 s per aio/io_uring reap). |
+| **`#1`/`0296`/`0301`** | `ENGRAM_X8=auto` (`@mbicz` #1), `VISION_CUT_IN=1`, opt-in `PAGE_SORT=1` (`@mbicz` #2) | `quality` / `turbo` (`PAGE_SORT=0` opt-in) | Auto-enables bit-exact `ENGRAM_X8` on plain-BF16 Engram checkpoints; short-image cut-in; opt-in GB10 2 MiB VMM page-kind sorting for 64 KiB kernels / R595. |
+| **`sprint`** | `PF_KEEP_WS=1` | **`sprint` only** | Retains 16K prefill workspace between prompts (`8K` cold prefill `4,867 -> 5,708 tok/s` `+17.3%`, staggered C4 `23.11 -> 21.80 s`). |
 
-*Prior `v1.5.0` (`0269..0277`), `v1.4.0` (`0260..0268`), and `v1.3.0` (`0221..0259`) highlights are preserved in [CHANGELOG.md](CHANGELOG.md).*
+*Prior `v1.6.1` (`0284`), `v1.6.0` (`0278..0283`), `v1.5.0` (`0269..0277`), `v1.4.0` (`0260..0268`), and `v1.3.0` (`0221..0259`) highlights are preserved in [CHANGELOG.md](CHANGELOG.md).*
 
 ---
 
@@ -251,10 +257,10 @@ Make sure both ranks are stopped and `WORKER_MODEL_DIR` and `WORKER_ASSETS_DIR` 
 - Let active requests finish before running `./stop.sh`.
 - Switching presets updates `scripts/local.sh` and restarts both ranks. Add `--no-restart` to save the change for later.
   ```bash
-  ./scripts/switch.sh turbo      # everyday 4.0M FP8 KV + async disk, expert top-p 0.85 (76.91 SMB P5, 62 ms warm 256K)
-  ./scripts/switch.sh quality    # everyday 4.0M FP8 KV + async disk, UNPRUNED 6/6 exact routing (72.71, 91.2 Code, 73 ms warm 256K)
-  ./scripts/switch.sh rb-quality # ReceiptBench FULL 4.0M Pure FP8 bit-exact 6/6 (86.922 #1 Shared / 88.221 #1 Full)
-  ./scripts/switch.sh sprint     # peak 1.89M RAM-only PF_16K + PF_EXPERT_PAIR=2 preset (76.92 #1 SMB P5, 6,810 128K, 6,705 256K, 61 ms warm)
+  ./scripts/switch.sh turbo      # everyday 4.0M FP8 KV + async disk, expert top-p 0.85 (+ Full Markov + GM_FIXED + PACK12 + BUS_PIECES)
+  ./scripts/switch.sh quality    # everyday 4.0M FP8 KV + async disk, UNPRUNED 6/6 (+ Full Markov + 6/10.75/200 L2PF + auto ENGRAM_X8)
+  ./scripts/switch.sh rb-quality # ReceiptBench FULL 4.0M Pure FP8 bit-exact 6/6 (C1a 51.33 +15.2%, C4 120.14 +9.3%, C8 148.08 +6.8%)
+  ./scripts/switch.sh sprint     # peak 1.89M RAM-only PF_16K + PF_KEEP_WS=1 + Full Markov + GM_FIXED (77.18 SI 2.3 / 76.65 SI 2.4 #1)
   ./scripts/switch.sh balanced   # expert top-p 0.90 middle ground
   ./scripts/switch.sh strict     # UNPRUNED 6/6 + pure FP16/BF16 prefill
   ```
@@ -286,8 +292,8 @@ python3 -c 'import os, struct, time; fd=os.open("/dev/cpu_dma_latency", os.O_WRO
 ## Repository Layout
 
 - `start.sh`, `stop.sh`, `scripts/prepare.sh`, `scripts/config.sh`, `scripts/switch.sh`, `scripts/session_cache.py`, `scripts/generate_assets.sh`, `scripts/local.sh.example`: cluster lifecycle, 6 built-in presets, unencrypted CX7 sync, `aot-needs.stamp` caching, RoCE detection, async session retention, memory guard
-- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0284`: reproducible Docker build applying all 284 patches onto `ashhart/TensorFold @ 1ce28b9630b8`
+- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0292, 0294..0311`: reproducible Docker build applying all `310` patches onto `ashhart/TensorFold @ 1ce28b9630b8` (image `b12bb769b9ca`)
 - `tools/vision/vision_proxy.py`, `tools/vision/vision_encoder.py`: on-demand worker vision TCP proxy & encoder
-- `tools/bench.py`, `tools/validate.py`, `tools/exact.py`, `tools/capability_supplement.py`: verification, benchmarking, and numeric-effort capability supplement tools
-- `images/`: 12 publication 2x-retina charts (SparkModelBench v2, ReceiptBench `v0.8`, and the No-Compromise Scorecard, consistent solid-vs-hatched quality convention)
+- `tools/bench.py`, `tools/validate.py`, `tools/exact.py`, `tools/capability_supplement.py`, `tools/generate_charts.py`: verification, benchmarking, numeric-effort capability supplement, and chart generation tools
+- `images/`: 12 publication 2x-retina charts (SparkModelBench Protocol 6, ReceiptBench `0.4.1`, and the No-Compromise Scorecard, consistent solid-vs-hatched quality convention)
 - `PATCHES.md`, `CHANGELOG.md`, `TODO.md`, `CREDITS.md`, `NOTICE`, `licenses/NOTICE.jayleaton`, `LICENSE`: full patch inventory, release history, and Apache-2.0 attribution
