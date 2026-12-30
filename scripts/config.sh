@@ -789,6 +789,7 @@ wave_defaults() {
       fi
       ;;
     turbo|sprint)
+      defaults[GM_FIXED]=1
       [[ "$ENGRAM_X8" != 1 ]] || defaults[ENGRAM_X8_TP]=1
       ;;
   esac
