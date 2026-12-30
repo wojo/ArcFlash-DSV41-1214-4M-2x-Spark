@@ -11,7 +11,7 @@
 
 **ArcFlash v1.7.0 · `#1 OVERALL` SparkModelBench Protocol 6 (`77.18` SparkIndex 2.3, `+1.20` over `v1.6.0`, `+1.23` over `RAD v0.102.0`; `76.65` SparkIndex 2.4 pre-review, `+0.50` over RAD, `12/12` Quality, `6/6 + 4/4` Features, `#281` `8/8`+`8/8` Generation Capture) · `#1 OVERALL` ReceiptBench `0.4.1` on FULL-TILT `4.0M` Pure FP8 KV (`level: valid`, `22/22` `[rank]` checks PASS, `+15.2%` C1 adversarial `51.33`, `+9.3%` C4 `120.14`, `+6.8%` C8 `148.08`, `+5.1%` C1 draftable `63.77`, `183.7 ms` stagger gap, `282.2 ms` 32K warm replay, `1.642861` NLL, `94/93` Tool-Eval, `1.0000` C8-vs-C1 parity) · DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark / GB10 · `310` Clean Patches (`0001..0292`, `0294..0311`, image `b12bb769b9ca`)**
 
-![ArcFlash v1.6.0 No-Compromise Scorecard](images/no_compromise_scorecard.png)
+![ArcFlash v1.7.0 No-Compromise Scorecard](images/no_compromise_scorecard.png)
 
 > ### What's New in `v1.7.0` (`b12bb769b9ca`, build commit `2447c709c14b`)
 > - **Full-vocab GPU DSpark Markov (`0308` `DRAFT_FULL_MARKOV=1`, `@mbicz` #3) + Tiled Top-64 / Parallel Choice (`0299` `DRAFT_TOPK=1`, `CHOOSE=par`, `@volfco` #371) + `GM_FIXED=1` across all active presets:** Lifts tokens/round `2.77 -> 2.99` (`+7.9%`) with `0` extra VRAM (`17/17` greedy + `3/3` sampled bit-exact on unpruned `6/6` BeastLlama). Drives **`+18.5%` code decode (`100.9 -> 119.52 tok/s`)** on Sprint and **`+15.2%` C1 adversarial (`44.54 -> 51.33`) / `+9.3%` C4 (`109.92 -> 120.14`) / `+6.8%` C8 (`138.68 -> 148.08`)** on `4.0M` Pure FP8 `rb-quality`!
