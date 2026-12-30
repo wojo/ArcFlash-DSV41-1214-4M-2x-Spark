@@ -1,0 +1,1955 @@
+Subject: [PATCH] ArcFlash 0312 Optional Thinkingless WSP steering and capture for TensorFold 1ce28b9630b8
+Adapted from wojo/ArcFlash-DSV41-1214-4M-2x-Spark #4 by @maybegrim. Model-changing opt-in. Bind effective weights to sessions and verify TP peers.
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -844,3 +844,208 @@
+ #include "draft_topk.cuh"
+
+ #include "bus_fill.cuh"
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_lowrank_add_bf16(
++    const uint16_t* __restrict__ x, const float* __restrict__ A, const float* __restrict__ B_t,
++    uint16_t* __restrict__ out, int rows, int in_dim, int out_dim, int rank, float scale) {
++    const int row = blockIdx.x;
++    if (row >= rows || rank <= 0 || rank > 64) return;
++    const int tid = threadIdx.x;
++    __shared__ float coeff[64];
++    __shared__ float warp_red[8];
++    const uint16_t* xr = x + (long long)row * in_dim;
++    for (int k = 0; k < rank; ++k) {
++        const float* ak = A + (long long)k * in_dim;
++        float sum = 0.0f;
++        for (int d = tid; d < in_dim; d += 256) {
++            sum = __fmaf_rn(dsv41_glue::bf(xr[d]), ak[d], sum);
++        }
++        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
++        if ((tid & 31) == 0) warp_red[tid >> 5] = sum;
++        __syncthreads();
++        if (tid == 0) {
++            float tot = 0.0f;
++            for (int w = 0; w < 8; ++w) tot += warp_red[w];
++            coeff[k] = tot * scale;
++        }
++        __syncthreads();
++    }
++    uint16_t* yr = out + (long long)row * out_dim;
++    for (int col = tid; col < out_dim; col += 256) {
++        float delta = 0.0f;
++        for (int k = 0; k < rank; ++k) {
++            delta = __fmaf_rn(coeff[k], B_t[(long long)k * out_dim + col], delta);
++        }
++        yr[col] = dsv41_glue::to_bf(__fadd_rn(dsv41_glue::bf(yr[col]), delta));
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_lowrank_add_f32(
++    const uint16_t* __restrict__ x, const float* __restrict__ A, const float* __restrict__ B_t,
++    float* __restrict__ out, int rows, int in_dim, int out_dim, int rank, float scale) {
++    const int row = blockIdx.x;
++    if (row >= rows || rank <= 0 || rank > 64) return;
++    const int tid = threadIdx.x;
++    __shared__ float coeff[64];
++    __shared__ float warp_red[8];
++    const uint16_t* xr = x + (long long)row * in_dim;
++    for (int k = 0; k < rank; ++k) {
++        const float* ak = A + (long long)k * in_dim;
++        float sum = 0.0f;
++        for (int d = tid; d < in_dim; d += 256) {
++            sum = __fmaf_rn(dsv41_glue::bf(xr[d]), ak[d], sum);
++        }
++        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
++        if ((tid & 31) == 0) warp_red[tid >> 5] = sum;
++        __syncthreads();
++        if (tid == 0) {
++            float tot = 0.0f;
++            for (int w = 0; w < 8; ++w) tot += warp_red[w];
++            coeff[k] = tot * scale;
++        }
++        __syncthreads();
++    }
++    float* yr = out + (long long)row * out_dim;
++    for (int col = tid; col < out_dim; col += 256) {
++        float delta = 0.0f;
++        for (int k = 0; k < rank; ++k) {
++            delta = __fmaf_rn(coeff[k], B_t[(long long)k * out_dim + col], delta);
++        }
++        yr[col] = __fadd_rn(yr[col], delta);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_lowrank_add_slot_f16_bf16(
++    const __half* __restrict__ xd, const float* __restrict__ A_rot, const float* __restrict__ B_t,
++    uint16_t* __restrict__ out, int rows, int slots, int slot_idx, int in_dim, int out_dim, int rank, float scale) {
++    const int row = blockIdx.x;
++    if (row >= rows || rank <= 0 || rank > 64) return;
++    const int tid = threadIdx.x;
++    __shared__ float coeff[64];
++    __shared__ float warp_red[8];
++    const __half* xr = xd + ((long long)row * slots + slot_idx) * in_dim;
++    for (int k = 0; k < rank; ++k) {
++        const float* ak = A_rot + (long long)k * in_dim;
++        float sum = 0.0f;
++        for (int d = tid; d < in_dim; d += 256) {
++            sum = __fmaf_rn(__half2float(xr[d]), ak[d], sum);
++        }
++        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
++        if ((tid & 31) == 0) warp_red[tid >> 5] = sum;
++        __syncthreads();
++        if (tid == 0) {
++            float tot = 0.0f;
++            for (int w = 0; w < 8; ++w) tot += warp_red[w];
++            coeff[k] = tot * scale;
++        }
++        __syncthreads();
++    }
++    uint16_t* yr = out + (long long)row * out_dim;
++    for (int col = tid; col < out_dim; col += 256) {
++        float delta = 0.0f;
++        for (int k = 0; k < rank; ++k) {
++            delta = __fmaf_rn(coeff[k], B_t[(long long)k * out_dim + col], delta);
++        }
++        yr[col] = dsv41_glue::to_bf(__fadd_rn(dsv41_glue::bf(yr[col]), delta));
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_lowrank_add_slot_f16_f32(
++    const __half* __restrict__ xd, const float* __restrict__ A_rot, const float* __restrict__ B_t,
++    float* __restrict__ out, int rows, int slots, int slot_idx, int in_dim, int out_dim, int rank, float scale) {
++    const int row = blockIdx.x;
++    if (row >= rows || rank <= 0 || rank > 64) return;
++    const int tid = threadIdx.x;
++    __shared__ float coeff[64];
++    __shared__ float warp_red[8];
++    const __half* xr = xd + ((long long)row * slots + slot_idx) * in_dim;
++    for (int k = 0; k < rank; ++k) {
++        const float* ak = A_rot + (long long)k * in_dim;
++        float sum = 0.0f;
++        for (int d = tid; d < in_dim; d += 256) {
++            sum = __fmaf_rn(__half2float(xr[d]), ak[d], sum);
++        }
++        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
++        if ((tid & 31) == 0) warp_red[tid >> 5] = sum;
++        __syncthreads();
++        if (tid == 0) {
++            float tot = 0.0f;
++            for (int w = 0; w < 8; ++w) tot += warp_red[w];
++            coeff[k] = tot * scale;
++        }
++        __syncthreads();
++    }
++    float* yr = out + (long long)row * out_dim;
++    for (int col = tid; col < out_dim; col += 256) {
++        float delta = 0.0f;
++        for (int k = 0; k < rank; ++k) {
++            delta = __fmaf_rn(coeff[k], B_t[(long long)k * out_dim + col], delta);
++        }
++        yr[col] = __fadd_rn(yr[col], delta);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_lowrank_add_swiglu_bf16(
++    const void* __restrict__ g, const void* __restrict__ u, int gu_bf16, float limit,
++    const float* __restrict__ A, const float* __restrict__ B_t, uint16_t* __restrict__ out,
++    int rows, int in_dim, int out_dim, int rank, float scale) {
++    const int row = blockIdx.x;
++    if (row >= rows || rank <= 0 || rank > 64) return;
++    const int tid = threadIdx.x;
++    __shared__ float coeff[64];
++    __shared__ float warp_red[8];
++    const long long row_off = (long long)row * in_dim;
++    for (int k = 0; k < rank; ++k) {
++        const float* ak = A + (long long)k * in_dim;
++        float sum = 0.0f;
++        for (int d = tid; d < in_dim; d += 256) {
++            const float gv = gu_bf16 ? dsv41_glue::bf(static_cast<const uint16_t*>(g)[row_off + d])
++                                     : static_cast<const float*>(g)[row_off + d];
++            const float uv = gu_bf16 ? dsv41_glue::bf(static_cast<const uint16_t*>(u)[row_off + d])
++                                     : static_cast<const float*>(u)[row_off + d];
++            const float gg = fminf(gv, limit);
++            const float uu = fminf(fmaxf(uv, -limit), limit);
++            const float act = (gg / (1.0f + expf(-gg))) * uu;
++            sum = __fmaf_rn(act, ak[d], sum);
++        }
++        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
++        if ((tid & 31) == 0) warp_red[tid >> 5] = sum;
++        __syncthreads();
++        if (tid == 0) {
++            float tot = 0.0f;
++            for (int w = 0; w < 8; ++w) tot += warp_red[w];
++            coeff[k] = tot * scale;
++        }
++        __syncthreads();
++    }
++    uint16_t* yr = out + (long long)row * out_dim;
++    for (int col = tid; col < out_dim; col += 256) {
++        float delta = 0.0f;
++        for (int k = 0; k < rank; ++k) {
++            delta = __fmaf_rn(coeff[k], B_t[(long long)k * out_dim + col], delta);
++        }
++        yr[col] = dsv41_glue::to_bf(__fadd_rn(dsv41_glue::bf(yr[col]), delta));
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_stream_mean_bf16(
++    const uint16_t* __restrict__ x4, uint16_t* __restrict__ out, int rows, int D) {
++    const long long total = (long long)rows * D;
++    for (long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x; e < total; e += (long long)gridDim.x * blockDim.x) {
++        const long long r = e / D;
++        const long long d = e - r * D;
++        const uint16_t* base = x4 + r * 4 * D + d;
++        const float s = dsv41_glue::bf(base[0]) + dsv41_glue::bf(base[D]) + dsv41_glue::bf(base[2 * D]) + dsv41_glue::bf(base[3 * D]);
++        out[e] = dsv41_glue::to_bf(0.25f * s);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_gather_rows_bf16(
++    const uint16_t* __restrict__ src, const int* __restrict__ idx, uint16_t* __restrict__ dst, int m, int D) {
++    const long long total = (long long)m * D;
++    for (long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x; e < total; e += (long long)gridDim.x * blockDim.x) {
++        const long long i = e / D;
++        const long long d = e - i * D;
++        dst[e] = src[(long long)idx[i] * D + d];
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -19,6 +19,13 @@
+     pending("dsv41_dense3", "_ZN12dsv41_dense319lanes_unpack_kernelILi16ELi2EEEvPKjP6__halfill", 32, 0, 1, false),
+     pending("dsv41_dense3", "_ZN12dsv41_dense322lanes_linear_m8_kernelILi16ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", 128, 16384, 1, false),
+     pending("dsv41_glue", "dsv41_engram_fuse_dec", 128, 0, 1, false),
++    pending("dsv41_glue", "dsv41_lowrank_add_bf16", 256, 0, 1, false),
++    pending("dsv41_glue", "dsv41_lowrank_add_f32", 256, 0, 1, false),
++    pending("dsv41_glue", "dsv41_lowrank_add_slot_f16_bf16", 256, 0, 1, false),
++    pending("dsv41_glue", "dsv41_lowrank_add_slot_f16_f32", 256, 0, 1, false),
++    pending("dsv41_glue", "dsv41_lowrank_add_swiglu_bf16", 256, 0, 1, false),
++    pending("dsv41_glue", "dsv41_stream_mean_bf16", 256, 0, 1, false),
++    pending("dsv41_glue", "dsv41_gather_rows_bf16", 256, 0, 1, false),
+     pending("dsv41_lin2", "_ZN10dsv41_lin213lanes2_kernelILi16ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEii", 128, 16384, 1, false),
+     pending("dsv41_lin2", "_ZN10dsv41_lin213lanes2_kernelILi16ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEii", 256, 32768, 1, false),
+     pending("dsv41_lin2", "_ZN10dsv41_lin213lanesc_kernelILi16ELi2ELi4ELi2ELi2EEEvN11dsv41_x3seg8LinTableEii", 128, 32768, 8, false),
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -183,6 +183,8 @@
+     short_join: u32 = 0,
+     /// TF_DSV41_PF_DENSE_FP8 (with `pfd`): pfd.fp8Fits projections quantize x to e4m3 and run on FP8 MMA (fp32 sums)
+     shared16_combine: bool = false,
++    thinkingless: ?*const @import("thinkingless.zig").Spec = null,
++    wsp_capture: bool = false,
+     pf_dense_fp8: bool = false,
+     /// TF_DSV41_GM_V2 (gm2pf.zig): prefill's routed experts on x3gm v2; off: v1. The same bits either way.
+     gm_v2: knob_types.GmMode = .off,
+@@ -669,6 +671,38 @@
+             e.fs.ffn = if (i + 1 < layers.len) !e.cfg.isEngram(layers[i + 1]) else head;
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+             try moe.moe(e, L);
++            if (e.o.thinkingless) |tl| if (tl.active(L)) {
++                const out_moe = try e.buf("L.moe", .{}, if (e.o.r1) .bf16 else .f32, &.{ e.n, D });
++                const r: i64 = tl.ranks[L];
++                const sc_val: f64 = @floatCast(tl.scales[L]);
++                if (tl.target == .ffn) {
++                    try e.ext("tf_dsv41_glue_v1.lowrank_add", &.{
++                        try e.buf("w.out", .{}, .bf16, &.{ e.n, D }),
++                        try e.buf("s.L{d}.tl.a", .{L}, .f32, &.{ r, D }),
++                        try e.buf("s.L{d}.tl.b", .{L}, .f32, &.{ r, D }),
++                        out_moe,
++                        .{ .i = r },
++                        .{ .f = sc_val },
++                    });
++                } else if (tl.target == .shared_w2) {
++                    const ex = e.cfg.expertsOf(L);
++                    const slots: i64 = ex.topk + 1;
++                    const I: i64 = (try partition.expertShare(e.cfg, e.o.rank, e.o.world)).len;
++                    const rows: i64 = if (e.cfg.isBackbone(L)) e.o.expert_rows else e.o.dspark_rows;
++                    const sc_name: []const u8 = if (e.cfg.isBackbone(L)) "s.ex" else "s.dx";
++                    try e.ext("tf_dsv41_glue_v1.lowrank_add_slot", &.{
++                        try e.buf("{s}.xd", .{sc_name}, .f16, &.{ rows * slots, I }),
++                        try e.buf("s.L{d}.tl.arot", .{L}, .f32, &.{ r, I }),
++                        try e.buf("s.L{d}.tl.b", .{L}, .f32, &.{ r, D }),
++                        out_moe,
++                        .{ .i = e.n },
++                        .{ .i = slots },
++                        .{ .i = ex.topk },
++                        .{ .i = r },
++                        .{ .f = sc_val },
++                    });
++                }
++            };
+             if (i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
+             // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
+             if (e.o.r1)
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -486,7 +486,7 @@
+             n,
+             e.o.pf_overlap,
+             e.o.pf_tbo,
+-            e.o.trace,
++            e.o.trace or e.o.wsp_capture,
+             e.o.front_stage,
+             mhc_split.hasTargetTap(layers, e.cfg.dspark_targets.items(), e.o.taps),
+             e.cfg.hidden,
+@@ -520,16 +520,28 @@
+             if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
+             try s.site(L, "hc_ffn", .boundary);
+             try s.moeBlock(L);
++            if (e.o.thinkingless) |tl| if (tl.target == .ffn and tl.active(L) and !s.sent_moe) {
++                const r: i64 = tl.ranks[L];
++                try e.ext("tf_dsv41_glue_v1.lowrank_add", &.{
++                    try e.buf("w.out", .{}, .bf16, &.{ n, D }),
++                    try e.buf("s.L{d}.tl.a", .{L}, .f32, &.{ r, D }),
++                    try e.buf("s.L{d}.tl.b", .{L}, .f32, &.{ r, D }),
++                    try e.buf("L.moe16", .{}, .bf16, &.{ n, D }),
++                    .{ .i = r },
++                    .{ .f = @as(f64, @floatCast(tl.scales[L])) },
++                });
++            };
+             if (s.short and i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
+             if (s.mhc_cut) |cut| {
+                 const pack = ((i + 1 == layers.len) and head_mode != .none) or !block_prefill_mhc.fusedOk(e, cut.h0);
+                 try block_prefill_mhc.mhcSwap(e, try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), cut, pack);
+             } else if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+             s.sent_moe = false;
+-            if (e.o.trace) {
++            if (e.o.trace or e.o.wsp_capture) {
+                 const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
+                 try s.postOnly(y);
+-                try e.glue("trace", &.{ y, .{ .i = L } });
++                if (e.o.trace) try e.glue("trace", &.{ y, .{ .i = L } });
++                if (e.o.wsp_capture) try e.glue("wsp_capture", &.{ try e.buf("w.out", .{}, .bf16, &.{ n, D }), y, .{ .i = L } });
+             }
+         }
+         switch (head_mode) {
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -265,6 +265,32 @@
+                     topk,
+                 );
+             }
++            if (e.o.thinkingless) |tl| if (tl.active(L)) {
++                const rank_lr: i64 = tl.ranks[L];
++                const sc_val: f64 = @floatCast(tl.scales[L]);
++                const pr = try rowsOf(e, part, .bf16, r[0], m, D);
++                if (tl.target == .ffn) {
++                    try e.ext("tf_dsv41_glue_v1.lowrank_add", &.{
++                        xr,
++                        try e.buf("s.L{d}.tl.a", .{L}, .f32, &.{ rank_lr, D }),
++                        try e.buf("s.L{d}.tl.b", .{L}, .f32, &.{ rank_lr, D }),
++                        pr,
++                        .{ .i = rank_lr },
++                        .{ .f = sc_val },
++                    });
++                } else if (tl.target == .shared_w2) {
++                    try e.ext("tf_dsv41_glue_v1.lowrank_add_swiglu", &.{
++                        gr,
++                        ur,
++                        .{ .f = lim },
++                        try e.buf("s.L{d}.tl.a", .{L}, .f32, &.{ rank_lr, I }),
++                        try e.buf("s.L{d}.tl.b", .{L}, .f32, &.{ rank_lr, D }),
++                        pr,
++                        .{ .i = rank_lr },
++                        .{ .f = sc_val },
++                    });
++                }
++            };
+             e.n = n;
+             try s.sendPiece(part, gath, r[0], m, p, k);
+         }
+@@ -282,13 +308,26 @@
+         const sy = try e.buf("L.sh.y", .{}, try sharedOutDt(e, routed, y, sh, n, I, D), &.{ n, D });
+         try s.projPair(.stored, x, D, w1, I, g, w3, I, u);
+         try s.swigluProj(w2, .stored, g, u, lim, I, D, sy);
+-        if (e.o.shared16_combine and !e.o.trace and e.o.world == 2 and e.o.gm_fp8_v2 and
++        const fused_down = e.o.shared16_combine and !e.o.trace and !e.o.wsp_capture and e.o.world == 2 and e.o.gm_fp8_v2 and
+             e.o.pf_overlap == 0 and !e.o.pf_overlap_site and !e.o.pf_tbo and s.part == .encoder and
+             s.multi == null and e.o.image_rows == 0 and !e.o.image_keep and n == seg_rows and
+             n >= 1024 and n <= 16256 and topk == 6 and I == 1152 and D == 5120 and routed == null and
+             y.t.dt == .bf16 and part.t.dt == .bf16 and sy.t.dt == .f32 and
+-            try fuseLastDown(e, y, w6, part)) return;
+-        try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
++            try fuseLastDown(e, y, w6, part);
++        if (!fused_down) try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
++        if (e.o.thinkingless) |tl| if (tl.target == .shared_w2 and tl.active(L)) {
++            const rank_lr: i64 = tl.ranks[L];
++            try e.ext("tf_dsv41_glue_v1.lowrank_add_swiglu", &.{
++                g,
++                u,
++                .{ .f = lim },
++                try e.buf("s.L{d}.tl.a", .{L}, .f32, &.{ rank_lr, I }),
++                try e.buf("s.L{d}.tl.b", .{L}, .f32, &.{ rank_lr, D }),
++                part,
++                .{ .i = rank_lr },
++                .{ .f = @as(f64, @floatCast(tl.scales[L])) },
++            });
++        };
+     } else try e.glue("moe_sum", &.{ routed.?, part });
+ }
+
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -130,6 +130,8 @@
+     @import("catalog_geometry.zig").gmFp8(try dk.gm_fp8.Set.resolve(m[24], 262144, true, true, false));
+     @import("catalog_geometry.zig").gmFp8(try dk.gm_fp8.Set.resolve(m[24], 262144, true, true, true));
+     var ops = try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144);
++    if (ops.lowrank_add_bf16 != null or ops.gather_rows_bf16 != null) return error.UnexpectedWsp;
++    ops.installWsp(m[23], true, true);
+     if (ops.shared16_dual != null) return error.UnexpectedDual;
+     try ops.chooseDual(m[15], 262144, true, true);
+     if (ops.ds_head2_wide24x3 != null or ops.ds_head2_wide40x3 != null) return error.UnexpectedWideHead;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -81,6 +81,9 @@
+     if (f.ds_head2_wide24x3) |fun| note(fun, 256, dk.ops.head2_wide24_shared, 1);
+     if (f.ds_head2_wide40x3) |fun| note(fun, 256, dk.ops.head2_wide40_shared, 1);
+     if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
++    inline for (.{ "lowrank_add_bf16", "lowrank_add_f32", "lowrank_add_slot_f16_bf16", "lowrank_add_slot_f16_f32", "lowrank_add_swiglu_bf16", "stream_mean_bf16", "gather_rows_bf16" }) |name| if (@field(f, name)) |fun| {
++        note(fun, 256, 0, 1);
++    };
+     if (f.ds_fm_init) |fun| note(fun, 32, 0, 1);
+     if (f.ds_fm_score) |fun| note(fun, 256, 0, 1);
+     if (f.ds_fm_step) |fun| note(fun, 256, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -364,6 +364,18 @@
+             m.f.opts.rope_rows = c + 2048;
+         }
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
++        const wsp = @import("thinkingless.zig");
++        if (wsp.pathFromEnv() != null) {
++            if (cuda_stage.isStaged(o) or o.layers != null or m.f.opts.format != .exl3) return error.UnsupportedAdapterModel;
++            const guard = @import("session_protocol.zig");
++            const tl = wsp.openFromEnv(gpa, io, &m.driver, &m.cfg, m.tcfg.rank, world, &m.runner) catch |err| {
++                guard.agreeWsp(&m.session.plan, null) catch {};
++                return err;
++            } orelse return error.InvalidAdapter;
++            m.f.thinkingless = tl;
++            m.f.opts.thinkingless = &tl.spec;
++            try guard.agreeWsp(&m.session.plan, tl.spec.digest);
++        }
+         try @import("vision_cuda.zig").bootImages(gpa, io, &m.f, &m.pack, &m.driver, &m.weights);
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
+@@ -426,6 +438,7 @@
+             const bytes = (try forms.build(ra.allocator(), &src, role)) orelse continue;
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
++        if (m.f.thinkingless) |tl| try tl.finishSharedRotation(&m.driver, &m.runner);
+         tr.step("forms", cuda.usage(false));
+         if (pack12 != dk.pack12.Parts{}) {
+             // Finish the pack check on both ranks before either binds L2 prefetch tables.
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -21,6 +21,7 @@
+     _ = @import("cuda_format.zig");
+     _ = @import("prompt_logprobs.zig");
+     _ = @import("l2pf.zig");
++    _ = @import("thinkingless.zig");
+     _ = @import("launch_bounds_test.zig");
+     _ = @import("front_split_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,11 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 183, 99, 41, 67 }, counts);
++    try t.expectEqual([4]usize{ 183, 99, 42, 69 }, counts);
++    for ([_][]const u8{ "", "0", "1", " 0.75 ", "-0.5", "1.25" }) |raw| try check("TF_DSV41_THINKINGLESS_SCALE", raw, true);
++    for ([_][]const u8{ "nan", "inf", "fast", "1.0x" }) |raw| try check("TF_DSV41_THINKINGLESS_SCALE", raw, false);
++    try check("TF_DSV41_THINKINGLESS_PATH", "/tmp/wsp.safetensors", true);
++    try check("TF_DSV41_THINKINGLESS_CAPTURE_DIR", "/tmp/capture", true);
+     for ([_][]const u8{ "0", "1", "64" }) |raw| try check("TF_DSV41_BUS_PIECES", raw, true);
+     for ([_][]const u8{ "-1", "65", "1.5" }) |raw| try check("TF_DSV41_BUS_PIECES", raw, false);
+     for ([_][]const u8{ "0", "1", "63" }) |raw| try check("TF_DSV41_BUS_LEAD_US", raw, true);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -45,6 +45,8 @@
+
+ pub const Forward = struct {
+     logprobs: @import("logprob_gpu.zig").State = .{},
++    thinkingless: ?*@import("thinkingless.zig").Runtime = null,
++    wsp_capture: ?*@import("wsp_capture.zig").State = null,
+     gpa: std.mem.Allocator,
+     cfg: *const Config,
+     widths: *const block.Widths,
+@@ -178,6 +180,10 @@
+     }
+     pub fn deinitAfterDrain(f: *Forward) void {
+         if (f.layer_hash) |w| w.close();
++        if (f.thinkingless) |tl| {
++            f.thinkingless = null;
++            tl.deinit();
++        }
+         @import("construction.zig").deinit(f);
+         f.ids_stage.close() catch unreachable;
+         f.uploads.close() catch unreachable;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -188,6 +188,10 @@
+         const replay = st.mode == .replay and L >= try @import("ced.zig").decoderStart(f.cfg);
+         return @import("layer_hash_forward.zig").trace(f, r, c, if (replay) .replay else .prefill);
+     }
++    if (std.mem.eql(u8, step, "wsp_capture")) {
++        if (f.wsp_capture) |cap| return cap.onLayer(r, @intCast(c.args[2].arg.i), c.args[0].arg.t, c.args[1].arg.t);
++        return;
++    }
+     const k = r.kernels.others(r.stream);
+     const x = c.args;
+     const eql = std.mem.eql;
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -157,6 +157,11 @@
+         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
++        // These symbols are called only by explicitly loaded WSP models or capture jobs.
++        const wsp_env = @import("sys").environment.Process;
++        const wsp_steer = std.mem.trim(u8, wsp_env.get(.{}, "TF_DSV41_THINKINGLESS_PATH") orelse "", " \t\r\n").len != 0;
++        const wsp_collect = std.mem.trim(u8, wsp_env.get(.{}, "TF_DSV41_THINKINGLESS_CAPTURE_DIR") orelse "", " \t\r\n").len != 0;
++        if (wsp_steer or wsp_collect) k.ops.installWsp(m[23], wsp_steer, wsp_collect);
+         k.ops.pf_mhc_stores = try @import("sys").environment.read(bool, "TF_DSV41_PF_MHC_STORES", false);
+         if (try @import("sys").environment.value(bool, "TF_DSV41_SHARED16_DUAL", env("TF_DSV41_SHARED16_DUAL"), false)) {
+             const combine = try @import("sys").environment.value(bool, "TF_DSV41_SHARED16_COMBINE", env("TF_DSV41_SHARED16_COMBINE"), false);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -532,3 +532,79 @@
+     for ([_]usize{ W, S, n, j, k, vocab_total, R }) |v| a.add(@as(c_int, @intCast(v)));
+     try o.go(f, .{ S, 1, 1 }, 256, 0, null, &a);
+ }
++
++pub fn lowrankAdd(o: Ops, x: u64, a_mat: u64, b_t: u64, out: u64, out_f32: bool, rows: usize, in_dim: usize, out_dim: usize, rank: usize, scale: f32) !void {
++    if (rows == 0 or rank == 0 or rank > 64) return error.Shape;
++    const f = (if (out_f32) o.f.lowrank_add_f32 else o.f.lowrank_add_bf16) orelse return error.Unsupported;
++    var a: cuda.Args = .{};
++    a.add(x);
++    a.add(a_mat);
++    a.add(b_t);
++    a.add(out);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(in_dim)));
++    a.add(@as(c_int, @intCast(out_dim)));
++    a.add(@as(c_int, @intCast(rank)));
++    a.add(scale);
++    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn lowrankAddSlot(o: Ops, xd: u64, a_rot: u64, b_t: u64, out: u64, out_f32: bool, rows: usize, slots: usize, slot_idx: usize, in_dim: usize, out_dim: usize, rank: usize, scale: f32) !void {
++    if (rows == 0 or rank == 0 or rank > 64 or slot_idx >= slots) return error.Shape;
++    const f = (if (out_f32) o.f.lowrank_add_slot_f16_f32 else o.f.lowrank_add_slot_f16_bf16) orelse return error.Unsupported;
++    var a: cuda.Args = .{};
++    a.add(xd);
++    a.add(a_rot);
++    a.add(b_t);
++    a.add(out);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(slots)));
++    a.add(@as(c_int, @intCast(slot_idx)));
++    a.add(@as(c_int, @intCast(in_dim)));
++    a.add(@as(c_int, @intCast(out_dim)));
++    a.add(@as(c_int, @intCast(rank)));
++    a.add(scale);
++    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn lowrankAddSwiglu(o: Ops, g: u64, u: u64, gu_bf16: bool, limit: f32, a_mat: u64, b_t: u64, out: u64, rows: usize, in_dim: usize, out_dim: usize, rank: usize, scale: f32) !void {
++    if (rows == 0 or rank == 0 or rank > 64) return error.Shape;
++    const f = o.f.lowrank_add_swiglu_bf16 orelse return error.Unsupported;
++    var a: cuda.Args = .{};
++    a.add(g);
++    a.add(u);
++    a.add(@as(c_int, @intFromBool(gu_bf16)));
++    a.add(limit);
++    a.add(a_mat);
++    a.add(b_t);
++    a.add(out);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(in_dim)));
++    a.add(@as(c_int, @intCast(out_dim)));
++    a.add(@as(c_int, @intCast(rank)));
++    a.add(scale);
++    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn streamMeanBf16(o: Ops, x4: u64, out: u64, rows: usize, D: usize) !void {
++    if (rows == 0) return;
++    const f = o.f.stream_mean_bf16 orelse return error.Unsupported;
++    var a: cuda.Args = .{};
++    a.add(x4);
++    a.add(out);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(D)));
++    try o.go(f, .{ glue.grid(@as(u64, rows) * D), 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn gatherRowsBf16(o: Ops, src: u64, idx: u64, dst: u64, m: usize, D: usize) !void {
++    if (m == 0) return;
++    const f = o.f.gather_rows_bf16 orelse return error.Unsupported;
++    var a: cuda.Args = .{};
++    a.add(src);
++    a.add(idx);
++    a.add(dst);
++    a.add(@as(c_int, @intCast(m)));
++    a.add(@as(c_int, @intCast(D)));
++    try o.go(f, .{ glue.grid(@as(u64, m) * D), 1, 1 }, 256, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -114,6 +114,13 @@
+     vs_choose_par: ?cuda.Function = null,
+     /// glue.cu's native sm_121 Engram _fuse_dec epilogue (Mia 0132: TF_DSV41_CUDA_FUSE_DEC); optional
+     engram_fuse_dec: ?cuda.Function = null,
++    lowrank_add_bf16: ?cuda.Function = null,
++    lowrank_add_f32: ?cuda.Function = null,
++    lowrank_add_slot_f16_bf16: ?cuda.Function = null,
++    lowrank_add_slot_f16_f32: ?cuda.Function = null,
++    lowrank_add_swiglu_bf16: ?cuda.Function = null,
++    stream_mean_bf16: ?cuda.Function = null,
++    gather_rows_bf16: ?cuda.Function = null,
+     /// ds_head2.cuh (TF_DSV41_DS_HEAD2): the drafter's head in two steps; null in a fatbin built before it
+     ds_head2_scan8: ?cuda.Function = null,
+     ds_head2_scan16: ?cuda.Function = null,
+@@ -130,6 +137,16 @@
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+
+     /// This switch is explicit. Both ranks must have both scans and the scratch budget.
++    pub fn installWsp(f: *Functions, m_glue: cuda.Module, wsp_steer: bool, wsp_collect: bool) void {
++        f.lowrank_add_bf16 = if (wsp_steer) m_glue.function("dsv41_lowrank_add_bf16") catch null else null;
++        f.lowrank_add_f32 = if (wsp_steer) m_glue.function("dsv41_lowrank_add_f32") catch null else null;
++        f.lowrank_add_slot_f16_bf16 = if (wsp_steer) m_glue.function("dsv41_lowrank_add_slot_f16_bf16") catch null else null;
++        f.lowrank_add_slot_f16_f32 = if (wsp_steer) m_glue.function("dsv41_lowrank_add_slot_f16_f32") catch null else null;
++        f.lowrank_add_swiglu_bf16 = if (wsp_steer) m_glue.function("dsv41_lowrank_add_swiglu_bf16") catch null else null;
++        f.stream_mean_bf16 = if (wsp_collect) m_glue.function("dsv41_stream_mean_bf16") catch null else null;
++        f.gather_rows_bf16 = if (wsp_collect) m_glue.function("dsv41_gather_rows_bf16") catch null else null;
++    }
++
+     pub fn installWideHead(f: *Functions, m_glue: cuda.Module, optin: u32) !void {
+         const a = try m_glue.function("dsv41_ds_head2_wide24x3");
+         const b = try m_glue.function("dsv41_ds_head2_wide40x3");
+@@ -233,6 +250,7 @@
+         f.ds_topk_reduce = m_glue.function("dsv41_ds_topk_reduce") catch null;
+         f.vs_choose_par = m_glue.function("dsv41_vs_choose_par") catch null;
+         f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
++        f.installWsp(m_glue, false, false);
+         f.ds_head2_wide24x3 = null;
+         f.ds_head2_wide40x3 = null;
+         f.ds_head2_scan8 = m_glue.function("dsv41_ds_head2_scan8") catch null;
+@@ -741,6 +759,11 @@
+     pub const pickMerge = glue_ops.pickMerge;
+     pub const carry = glue_ops.carry;
+     pub const engramFuseDec = glue_ops.engramFuseDec;
++    pub const lowrankAdd = glue_ops.lowrankAdd;
++    pub const lowrankAddSlot = glue_ops.lowrankAddSlot;
++    pub const lowrankAddSwiglu = glue_ops.lowrankAddSwiglu;
++    pub const streamMeanBf16 = glue_ops.streamMeanBf16;
++    pub const gatherRowsBf16 = glue_ops.gatherRowsBf16;
+     pub const dsHead2Slice = glue_ops.dsHead2Slice;
+     pub const dsHead2Scan = glue_ops.dsHead2Scan;
+     pub const dsHead2Wide = glue_ops.dsHead2Wide;
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -226,6 +226,9 @@
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "fill")) return replay_ops.fill(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_glue_v1") and is(func, "engram_fuse_dec")) return engramFuseDec(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_glue_v1") and is(func, "lowrank_add")) return replay_ops.lowrankAdd(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_glue_v1") and is(func, "lowrank_add_slot")) return replay_ops.lowrankAddSlot(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_glue_v1") and is(func, "lowrank_add_swiglu")) return replay_ops.lowrankAddSwiglu(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_plain_bf16") and is(func, "engram_cols")) {
+         const pb = k.plain_blas orelse return error.Unsupported;
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "out", "rank" } };
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -793,3 +793,64 @@
+     );
+     return true;
+ }
++
++pub fn lowrankAdd(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "a", "b_t", "out", "rank", "scale" } };
++    const x = try c.tensor(0);
++    const a_mat = try c.tensor(1);
++    const b_t = try c.tensor(2);
++    const out = try c.tensor(3);
++    if (x.dtype != .bf16 or a_mat.dtype != .f32 or b_t.dtype != .f32) return error.WrongArgument;
++    const out_f32 = switch (out.dtype) {
++        .bf16 => false,
++        .f32 => true,
++        else => return error.WrongArgument,
++    };
++    const rows = try dim(x, 0);
++    const in_dim = try dim(x, 1);
++    const out_dim = try dim(out, 1);
++    if (try dim(out, 0) != rows) return error.WrongArgument;
++    try o.lowrankAdd(x.ptr, a_mat.ptr, b_t.ptr, out.ptr, out_f32, rows, in_dim, out_dim, try c.usz(4), @floatCast(try c.float(5)));
++    return true;
++}
++
++pub fn lowrankAddSlot(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xd", "a_rot", "b_t", "out", "rows", "slots", "slot_idx", "rank", "scale" } };
++    const xd = try c.tensor(0);
++    const a_rot = try c.tensor(1);
++    const b_t = try c.tensor(2);
++    const out = try c.tensor(3);
++    if (xd.dtype != .f16 or a_rot.dtype != .f32 or b_t.dtype != .f32) return error.WrongArgument;
++    const out_f32 = switch (out.dtype) {
++        .bf16 => false,
++        .f32 => true,
++        else => return error.WrongArgument,
++    };
++    const rows = try c.usz(4);
++    const slots = try c.usz(5);
++    const slot_idx = try c.usz(6);
++    const in_dim = try dim(xd, 1);
++    const out_dim = try dim(out, 1);
++    try o.lowrankAddSlot(xd.ptr, a_rot.ptr, b_t.ptr, out.ptr, out_f32, rows, slots, slot_idx, in_dim, out_dim, try c.usz(7), @floatCast(try c.float(8)));
++    return true;
++}
++
++pub fn lowrankAddSwiglu(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "g", "u", "limit", "a", "b_t", "out", "rank", "scale" } };
++    const g = try c.tensor(0);
++    const u = try c.tensor(1);
++    const a_mat = try c.tensor(3);
++    const b_t = try c.tensor(4);
++    const out = try c.tensor(5);
++    if (g.dtype != u.dtype or a_mat.dtype != .f32 or b_t.dtype != .f32 or out.dtype != .bf16) return error.WrongArgument;
++    const gu_bf16 = switch (g.dtype) {
++        .bf16 => true,
++        .f32 => false,
++        else => return error.WrongArgument,
++    };
++    const rows = try dim(g, 0);
++    const in_dim = try dim(g, 1);
++    const out_dim = try dim(out, 1);
++    try o.lowrankAddSwiglu(g.ptr, u.ptr, gu_bf16, @floatCast(try c.float(2)), a_mat.ptr, b_t.ptr, out.ptr, rows, in_dim, out_dim, try c.usz(6), @floatCast(try c.float(7)));
++    return true;
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -33,6 +33,7 @@
+ /// The knobs onto a forward before its buffer plan, on every rank; R1 is read where the forward is made (`r1`).
+ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     try @import("layer_hash_forward.zig").attach(f, io, env("TF_DSV41_LAYER_HASH"), rank);
++    f.opts.wsp_capture = @import("thinkingless.zig").captureEnabled();
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.cuda_fuse_dec = try pk.cudaFuseDec(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+diff --git a/zig/src/families/deepseek_v41/session_identity.zig b/zig/src/families/deepseek_v41/session_identity.zig
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -22,6 +22,7 @@
+ }
+
+ fn hashValue(h: *std.crypto.hash.sha2.Sha256, item: anytype) void {
++    @setEvalBranchQuota(8000);
+     const T = @TypeOf(item);
+     switch (@typeInfo(T)) {
+         .@"struct" => if (@hasDecl(T, "items")) hashValue(h, item.items()) else {
+@@ -34,6 +35,10 @@
+                 // Keep the 0284 digest until a trial actually changes the reduction.
+                 const save = if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "dense_k12_w8"))
+                     item.dense_k12_w8
++                else if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "thinkingless"))
++                    item.thinkingless != null
++                else if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "wsp_capture"))
++                    item.wsp_capture
+                 else
+                     true;
+                 if (save) {
+@@ -93,3 +98,16 @@
+         try std.testing.expectEqualSlices(u8, &stock, &changed);
+     }
+ }
++
++test "wsp-check: isolate different adapters even when the ranks and scale agree" {
++    const Options = @import("block.zig").Options;
++    var spec: @import("thinkingless.zig").Spec = .{ .target = .ffn, .active_mask = 1 };
++    const plain = semantics(Options{});
++    const first = semantics(Options{ .thinkingless = &spec });
++    try std.testing.expect(!std.mem.eql(u8, &first, &plain));
++    var second = spec;
++    try std.testing.expectEqual(first, semantics(Options{ .thinkingless = &second }));
++    second.digest[31] ^= 1;
++    try std.testing.expect(!std.mem.eql(u8, &first, &semantics(Options{ .thinkingless = &second })));
++    try std.testing.expectEqual(plain, semantics(Options{ .thinkingless = null, .wsp_capture = false }));
++}
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -78,7 +78,12 @@
+     const lead_us = try env.read(u32, "TF_DSV41_BUS_LEAD_US", 0);
+     const bus_on = pieces != 0 or lead_us != 0;
+     wire = withSetting(wire, 58, @intFromBool(bus_on));
++    const use_wsp = @import("thinkingless.zig").pathFromEnv() != null;
++    const capture_wsp = @import("thinkingless.zig").captureEnabled();
++    wire = withSetting(wire, 61, @intFromBool(use_wsp or capture_wsp));
+     try agree(plan, fitted.protocol(wire));
++    if (use_wsp or capture_wsp) try agree(plan, .{ @intFromBool(use_wsp), @intFromBool(capture_wsp) });
++    if (use_wsp) try agree(plan, settingsWire(&trialRaw, 312, &.{"TF_DSV41_THINKINGLESS_SCALE"}));
+     if (bus_on) {
+         try agree(plan, settingsWire(&trialRaw, 311, &.{
+             "TF_DSV41_BUS_PIECES",     "TF_DSV41_BUS_LEAD_US", "TF_DSV41_L2PF",          "TF_DSV41_L2PF_ROWS",
+@@ -359,6 +364,13 @@
+     try agree(plan, .{ if (ok) 0x44535634_50313259 else 0x44535634_5031324e, @bitCast(digest) });
+ }
+
++/// Both peers hashed the full unsharded effective weights. Paths can differ.
++pub fn agreeWsp(plan: *tp.planlink.PlanLink, digest: ?[32]u8) !void {
++    try agree(plan, .{ 0x4453563457535031, @intFromBool(digest != null) });
++    const value = digest orelse return error.InvalidAdapter;
++    for (0..2) |i| try agree(plan, @bitCast(value[16 * i ..][0..16].*));
++}
++
+ pub fn agreeSampling(plan: *tp.planlink.PlanLink, ready: bool) !void {
+     try agree(plan, .{ 0x44535634_53504c31, @intFromBool(ready) });
+     if (!ready) return error.SamplingKernelsUnavailable;
+diff --git a/zig/src/families/deepseek_v41/thinkingless.zig b/zig/src/families/deepseek_v41/thinkingless.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/thinkingless.zig
+@@ -0,0 +1,706 @@
++const std = @import("std");
++const cuda = @import("cuda");
++const st = @import("core").safetensors;
++const Config = @import("config.zig").Config;
++const partition = @import("partition.zig");
++const run = @import("run.zig");
++
++pub const max_layers: usize = 64;
++pub const max_rank: usize = 64;
++
++pub const Target = enum(u8) { none, ffn, shared_w2 };
++
++pub const Spec = struct {
++    target: Target = .none,
++    active_mask: u64 = 0,
++    // Session identity follows adapter contents, including the effective multiplier.
++    digest: [32]u8 = @splat(0),
++    ranks: [max_layers]u16 = @splat(0),
++    scales: [max_layers]f32 = @splat(0),
++
++    pub fn active(self: *const Spec, layer: u32) bool {
++        if (self.target == .none or layer >= max_layers) return false;
++        return (self.active_mask & (@as(u64, 1) << @intCast(layer))) != 0;
++    }
++};
++
++pub const HostLayer = struct {
++    layer: u32,
++    target: Target,
++    rank: u32,
++    in_dim: u32,
++    out_dim: u32,
++    alpha: f32,
++    a: []f32,
++    b_t: []f32,
++};
++
++pub const HostAdapter = struct {
++    gpa: std.mem.Allocator,
++    target: Target,
++    layers: []HostLayer,
++
++    pub fn identity(self: HostAdapter) [32]u8 {
++        var h = std.crypto.hash.sha2.Sha256.init(.{});
++        h.update("ArcFlash-WSP-v1");
++        h.update(@tagName(self.target));
++        for (self.layers) |layer| {
++            h.update(std.mem.asBytes(&layer.layer));
++            h.update(std.mem.asBytes(&layer.rank));
++            h.update(std.mem.asBytes(&layer.in_dim));
++            h.update(std.mem.asBytes(&layer.out_dim));
++            h.update(std.mem.asBytes(&layer.alpha));
++            h.update(std.mem.sliceAsBytes(layer.a));
++            h.update(std.mem.sliceAsBytes(layer.b_t));
++        }
++        return h.finalResult();
++    }
++
++    pub fn deinit(self: *HostAdapter) void {
++        for (self.layers) |l| {
++            self.gpa.free(l.a);
++            self.gpa.free(l.b_t);
++        }
++        self.gpa.free(self.layers);
++        self.* = undefined;
++    }
++};
++
++pub const LayerBufs = struct {
++    layer: u32,
++    rank: u32,
++    in_shard: u32,
++    expert_count: u32,
++    a_host_shard: []f32,
++    a_dev: cuda.DeviceBuffer,
++    b_dev: cuda.DeviceBuffer,
++    arot_dev: ?cuda.DeviceBuffer = null,
++};
++
++pub const Runtime = struct {
++    gpa: std.mem.Allocator,
++    spec: Spec = .{},
++    target: Target = .none,
++    rank: u32 = 0,
++    world: u32 = 1,
++    bufs: std.ArrayList(LayerBufs) = .empty,
++
++    pub fn deinit(self: *Runtime) void {
++        for (self.bufs.items) |*item| {
++            if (item.a_host_shard.len > 0) self.gpa.free(item.a_host_shard);
++            item.a_dev.free();
++            item.b_dev.free();
++            if (item.arot_dev) |*b| b.free();
++        }
++        self.bufs.deinit(self.gpa);
++        self.gpa.destroy(self);
++    }
++
++    pub fn finishSharedRotation(self: *Runtime, d: *const cuda.Driver, runner: *const run.Runner) !void {
++        if (self.target != .shared_w2) return;
++        for (self.bufs.items) |*item| {
++            const arot_dev = item.arot_dev orelse continue;
++            var role_buf: [64]u8 = undefined;
++            const role = std.fmt.bufPrint(&role_buf, "s.L{d}.ex.suh_d", .{item.layer}) catch return error.InvalidAdapter;
++            const suh_base = runner.addressOf(role) orelse return error.MissingSuhD;
++            const shard_bytes = @as(u64, item.in_shard) * 2;
++            const offset = @as(u64, item.expert_count) * shard_bytes;
++            const suh_raw = try self.gpa.alloc(u16, item.in_shard);
++            defer self.gpa.free(suh_raw);
++            try cuda.DeviceBuffer.download(.{ .d = d, .ptr = suh_base + offset, .len = shard_bytes }, 0, std.mem.sliceAsBytes(suh_raw));
++            const rot = try self.gpa.alloc(f32, @as(usize, item.rank) * item.in_shard);
++            defer self.gpa.free(rot);
++            for (suh_raw) |raw| {
++                const v = f16ToF32(raw);
++                if (!std.math.isFinite(v) or v == 0) return error.InvalidAdapterRotation;
++            }
++            rotateSharedA(item.a_host_shard, suh_raw, item.rank, item.in_shard, rot);
++            for (rot) |v| if (!std.math.isFinite(v)) return error.InvalidAdapterRotation;
++            try arot_dev.upload(0, std.mem.sliceAsBytes(rot));
++        }
++    }
++};
++
++fn bf16ToF32(bits: u16) f32 {
++    return @bitCast(@as(u32, bits) << 16);
++}
++
++fn f16ToF32(bits: u16) f32 {
++    const h: f16 = @bitCast(bits);
++    return @floatCast(h);
++}
++
++fn decodeFloats(gpa: std.mem.Allocator, dtype: st.DType, raw: []const u8, count: usize) ![]f32 {
++    const out = try gpa.alloc(f32, count);
++    errdefer gpa.free(out);
++    switch (dtype) {
++        .f32 => {
++            if (raw.len != count * 4) return error.BadSafetensors;
++            for (0..count) |i| {
++                const v: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
++                if (!std.math.isFinite(v)) return error.NonFiniteWeight;
++                out[i] = v;
++            }
++        },
++        .bf16 => {
++            if (raw.len != count * 2) return error.BadSafetensors;
++            for (0..count) |i| {
++                const v = bf16ToF32(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little));
++                if (!std.math.isFinite(v)) return error.NonFiniteWeight;
++                out[i] = v;
++            }
++        },
++        .f16 => {
++            if (raw.len != count * 2) return error.BadSafetensors;
++            for (0..count) |i| {
++                const v = f16ToF32(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little));
++                if (!std.math.isFinite(v)) return error.NonFiniteWeight;
++                out[i] = v;
++            }
++        },
++        else => return error.UnsupportedDType,
++    }
++    return out;
++}
++
++pub fn fwht128InPlace(x: []f32) void {
++    std.debug.assert(x.len == 128);
++    var step: usize = 1;
++    while (step < 128) : (step <<= 1) {
++        var i: usize = 0;
++        while (i < 128) : (i += step * 2) {
++            for (0..step) |j| {
++                const a = x[i + j];
++                const b = x[i + j + step];
++                x[i + j] = a + b;
++                x[i + j + step] = a - b;
++            }
++        }
++    }
++    const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
++    for (x) |*v| v.* *= scale;
++}
++
++pub fn rotateSharedA(a_shard: []const f32, suh_f16: []const u16, rank: u32, in_shard: u32, out_rot: []f32) void {
++    std.debug.assert(in_shard % 128 == 0);
++    std.debug.assert(suh_f16.len == in_shard);
++    for (0..rank) |r| {
++        const src = a_shard[r * in_shard ..][0..in_shard];
++        const dst = out_rot[r * in_shard ..][0..in_shard];
++        for (0..in_shard) |i| {
++            const s = f16ToF32(suh_f16[i]);
++            dst[i] = if (s != 0.0) src[i] / s else 0.0;
++        }
++        var blk: usize = 0;
++        while (blk < in_shard) : (blk += 128) {
++            fwht128InPlace(dst[blk..][0..128]);
++        }
++    }
++}
++
++const KeyKind = enum { wsp_k, wsp_v, wsp_alpha, lora_a, lora_b };
++const ParsedKey = struct { layer: u32, target: Target, kind: KeyKind };
++
++fn parseKey(name: []const u8) ?ParsedKey {
++    var rest = name;
++    if (std.mem.startsWith(u8, rest, "base_model.model.")) rest = rest["base_model.model.".len..];
++    if (std.mem.startsWith(u8, rest, "model.")) rest = rest["model.".len..];
++    if (!std.mem.startsWith(u8, rest, "layers.")) return null;
++    rest = rest["layers.".len..];
++    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
++    const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch return null;
++    const tail = rest[dot + 1 ..];
++    if (std.mem.eql(u8, tail, "wsp.k")) return .{ .layer = layer, .target = .none, .kind = .wsp_k };
++    if (std.mem.eql(u8, tail, "wsp.v")) return .{ .layer = layer, .target = .none, .kind = .wsp_v };
++    if (std.mem.eql(u8, tail, "wsp.alpha")) return .{ .layer = layer, .target = .none, .kind = .wsp_alpha };
++    const tgt: Target, const after: []const u8 = if (std.mem.startsWith(u8, tail, "ffn.shared_experts.w2."))
++        .{ .shared_w2, tail["ffn.shared_experts.w2.".len..] }
++    else if (std.mem.startsWith(u8, tail, "mlp.shared_expert.down_proj."))
++        .{ .shared_w2, tail["mlp.shared_expert.down_proj.".len..] }
++    else if (std.mem.startsWith(u8, tail, "ffn."))
++        .{ .ffn, tail["ffn.".len..] }
++    else
++        return null;
++    if (std.mem.eql(u8, after, "lora_A.weight") or std.mem.eql(u8, after, "lora_A.default.weight")) {
++        return .{ .layer = layer, .target = tgt, .kind = .lora_a };
++    }
++    if (std.mem.eql(u8, after, "lora_B.weight") or std.mem.eql(u8, after, "lora_B.default.weight")) {
++        return .{ .layer = layer, .target = tgt, .kind = .lora_b };
++    }
++    return null;
++}
++
++fn readPeftScale(gpa: std.mem.Allocator, io: std.Io, config_path: []const u8) !?f32 {
++    const raw = std.Io.Dir.cwd().readFileAlloc(io, config_path, gpa, .limited(1 << 20)) catch return null;
++    defer gpa.free(raw);
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return error.BadAdapterConfig;
++    if (parsed != .object) return error.BadAdapterConfig;
++    const r_val = parsed.object.get("r") orelse return null;
++    const a_val = parsed.object.get("lora_alpha") orelse return null;
++    const r_f: f64 = switch (r_val) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => return error.BadAdapterConfig,
++    };
++    const a_f: f64 = switch (a_val) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => return error.BadAdapterConfig,
++    };
++    if (r_f <= 0 or r_f > max_rank or @floor(r_f) != r_f or !std.math.isFinite(a_f)) return error.BadAdapterConfig;
++    return @floatCast(a_f / r_f);
++}
++
++pub fn loadHost(gpa: std.mem.Allocator, io: std.Io, path: []const u8, global_scale: f32, hidden_size: u32, expert_width: u32, num_layers: u32) !HostAdapter {
++    if (!std.math.isFinite(global_scale)) return error.InvalidEnvironment;
++    var path_arena = std.heap.ArenaAllocator.init(gpa);
++    defer path_arena.deinit();
++    const pa = path_arena.allocator();
++
++    var st_path: []const u8 = path;
++    var cfg_path: ?[]const u8 = null;
++    if (!std.mem.endsWith(u8, path, ".safetensors")) {
++        st_path = try std.fs.path.join(pa, &.{ path, "adapter_model.safetensors" });
++        cfg_path = try std.fs.path.join(pa, &.{ path, "adapter_config.json" });
++    } else if (std.fs.path.dirname(path)) |dir| {
++        cfg_path = try std.fs.path.join(pa, &.{ dir, "adapter_config.json" });
++    }
++
++    const peft_scale = if (cfg_path) |cp| try readPeftScale(gpa, io, cp) else null;
++
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, st_path, gpa, .limited(256 << 20));
++    defer gpa.free(bytes);
++    if (bytes.len < 8) return error.BadSafetensors;
++    const hlen = try st.headerSize(std.mem.readInt(u64, bytes[0..8], .little), bytes.len);
++    const data_start = 8 + hlen;
++    const data = bytes[data_start..];
++    var hdr_arena = std.heap.ArenaAllocator.init(gpa);
++    defer hdr_arena.deinit();
++    const header = try st.parseHeader(hdr_arena.allocator(), bytes[8..data_start], data.len);
++
++    const Slot = struct {
++        has_a: bool = false,
++        has_b: bool = false,
++        is_wsp: bool = false,
++        target: Target = .none,
++        a_entry: st.Entry = undefined,
++        b_entry: st.Entry = undefined,
++        alpha: f32 = 1.0,
++        has_alpha: bool = false,
++    };
++    var slots: [max_layers]Slot = @splat(.{});
++    var global_target: Target = .none;
++
++    for (header.keys(), header.values()) |name, entry| {
++        const pk = parseKey(name) orelse continue;
++        if (pk.layer >= num_layers or pk.layer >= max_layers) return error.LayerOutOfRange;
++        var s = &slots[pk.layer];
++        switch (pk.kind) {
++            .wsp_k, .wsp_v, .wsp_alpha => if (s.target != .none) return error.MixedAdapterTargets,
++            .lora_a, .lora_b => if (s.is_wsp or s.has_alpha or (s.target != .none and s.target != pk.target)) return error.MixedAdapterTargets,
++        }
++        switch (pk.kind) {
++            .wsp_k, .lora_a => if (s.has_a) return error.DuplicateAdapterEntry,
++            .wsp_v, .lora_b => if (s.has_b) return error.DuplicateAdapterEntry,
++            .wsp_alpha => if (s.has_alpha) return error.DuplicateAdapterEntry,
++        }
++        switch (pk.kind) {
++            .wsp_k => {
++                s.has_a = true;
++                s.is_wsp = true;
++                s.a_entry = entry;
++            },
++            .wsp_v => {
++                s.has_b = true;
++                s.is_wsp = true;
++                s.b_entry = entry;
++            },
++            .wsp_alpha => {
++                const a_vals = try decodeFloats(gpa, entry.dtype, data[entry.begin..entry.end], 1);
++                defer gpa.free(a_vals);
++                s.alpha = a_vals[0];
++                s.has_alpha = true;
++            },
++            .lora_a => {
++                s.has_a = true;
++                s.a_entry = entry;
++                s.target = pk.target;
++            },
++            .lora_b => {
++                s.has_b = true;
++                s.b_entry = entry;
++                s.target = pk.target;
++            },
++        }
++    }
++
++    var out: std.ArrayList(HostLayer) = .empty;
++    errdefer {
++        for (out.items) |l| {
++            gpa.free(l.a);
++            gpa.free(l.b_t);
++        }
++        out.deinit(gpa);
++    }
++
++    for (0..@min(num_layers, max_layers)) |li| {
++        const s = slots[li];
++        if (!s.has_a and !s.has_b and !s.has_alpha) continue;
++        if (!s.has_a or !s.has_b) return error.IncompleteAdapterLayer;
++
++        if (s.is_wsp) {
++            const k_len: usize = if (s.a_entry.rank == 1) s.a_entry.shape[0] else if (s.a_entry.rank == 2 and s.a_entry.shape[0] == 1) s.a_entry.shape[1] else return error.BadAdapterShape;
++            const v_len: usize = if (s.b_entry.rank == 1) s.b_entry.shape[0] else if (s.b_entry.rank == 2 and s.b_entry.shape[0] == 1) s.b_entry.shape[1] else if (s.b_entry.rank == 2 and s.b_entry.shape[1] == 1) s.b_entry.shape[0] else return error.BadAdapterShape;
++            if (v_len != hidden_size) return error.BadAdapterShape;
++            const tgt: Target = if (k_len == hidden_size) .ffn else if (k_len == expert_width) .shared_w2 else return error.BadAdapterShape;
++            if (global_target == .none) global_target = tgt else if (global_target != tgt) return error.MixedAdapterTargets;
++
++            const k_vec = try decodeFloats(gpa, s.a_entry.dtype, data[s.a_entry.begin..s.a_entry.end], k_len);
++            errdefer gpa.free(k_vec);
++            const v_vec = try decodeFloats(gpa, s.b_entry.dtype, data[s.b_entry.begin..s.b_entry.end], v_len);
++            errdefer gpa.free(v_vec);
++            try out.append(gpa, .{
++                .layer = @intCast(li),
++                .target = tgt,
++                .rank = 1,
++                .in_dim = @intCast(k_len),
++                .out_dim = @intCast(v_len),
++                .alpha = s.alpha * global_scale,
++                .a = k_vec,
++                .b_t = v_vec,
++            });
++        } else {
++            if (s.a_entry.rank != 2 or s.b_entry.rank != 2) return error.BadAdapterShape;
++            const r = s.a_entry.shape[0];
++            const in_d = s.a_entry.shape[1];
++            const out_d = s.b_entry.shape[0];
++            if (r == 0 or r > max_rank or s.b_entry.shape[1] != r or out_d != hidden_size) return error.BadAdapterShape;
++            const expect_in: usize = if (s.target == .ffn) hidden_size else expert_width;
++            if (in_d != expect_in) return error.BadAdapterShape;
++            if (global_target == .none) global_target = s.target else if (global_target != s.target) return error.MixedAdapterTargets;
++
++            const a_mat = try decodeFloats(gpa, s.a_entry.dtype, data[s.a_entry.begin..s.a_entry.end], r * in_d);
++            errdefer gpa.free(a_mat);
++            const b_raw = try decodeFloats(gpa, s.b_entry.dtype, data[s.b_entry.begin..s.b_entry.end], out_d * r);
++            defer gpa.free(b_raw);
++            const b_t = try gpa.alloc(f32, r * out_d);
++            errdefer gpa.free(b_t);
++            for (0..out_d) |row| {
++                for (0..r) |col| {
++                    b_t[col * out_d + row] = b_raw[row * r + col];
++                }
++            }
++            const layer_alpha = peft_scale orelse 1.0;
++            try out.append(gpa, .{
++                .layer = @intCast(li),
++                .target = s.target,
++                .rank = @intCast(r),
++                .in_dim = @intCast(in_d),
++                .out_dim = @intCast(out_d),
++                .alpha = layer_alpha * global_scale,
++                .a = a_mat,
++                .b_t = b_t,
++            });
++        }
++    }
++
++    if (out.items.len == 0) return error.EmptyAdapter;
++    for (out.items) |layer| if (!std.math.isFinite(layer.alpha)) return error.NonFiniteWeight;
++    return .{
++        .gpa = gpa,
++        .target = global_target,
++        .layers = try out.toOwnedSlice(gpa),
++    };
++}
++
++pub fn captureEnabled() bool {
++    const raw = @import("sys").environment.Process.get(.{}, "TF_DSV41_THINKINGLESS_CAPTURE_DIR") orelse return false;
++    return std.mem.trim(u8, raw, " \t\r\n").len != 0;
++}
++
++pub fn pathFromEnv() ?[]const u8 {
++    const env = @import("sys").environment;
++    const raw_path = env.Process.get(.{}, "TF_DSV41_THINKINGLESS_PATH") orelse return null;
++    const path = std.mem.trim(u8, raw_path, " \t\r\n");
++    if (path.len == 0) return null;
++    return path;
++}
++
++pub fn openFromEnv(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, cfg: *const Config, rank: u32, world: u32, runner: *run.Runner) !?*Runtime {
++    const env = @import("sys").environment;
++    const path = pathFromEnv() orelse return null;
++    const scale_f64 = try env.read(f64, "TF_DSV41_THINKINGLESS_SCALE", 1.0);
++    const global_scale: f32 = @floatCast(scale_f64);
++    if (!std.math.isFinite(global_scale)) return error.NonFiniteWeight;
++
++    var host = try loadHost(gpa, io, path, global_scale, cfg.hidden, cfg.expert_width, cfg.layers);
++    defer host.deinit();
++
++    const rt = try gpa.create(Runtime);
++    rt.* = .{
++        .gpa = gpa,
++        .target = host.target,
++        .rank = rank,
++        .world = world,
++    };
++    errdefer rt.deinit();
++
++    rt.spec.digest = host.identity();
++    const ex_share = try partition.expertShare(cfg, rank, world);
++    if (host.target == .shared_w2 and ex_share.len % 128 != 0) return error.BadAdapterShape;
++
++    for (host.layers) |hl| {
++        if (host.target == .ffn and rank != 0) continue;
++        const in_shard: u32 = if (host.target == .ffn) hl.in_dim else @intCast(ex_share.len);
++        const a_shard = try gpa.alloc(f32, @as(usize, hl.rank) * in_shard);
++        errdefer gpa.free(a_shard);
++        if (host.target == .ffn) {
++            @memcpy(a_shard, hl.a);
++        } else {
++            const lo: usize = @intCast(ex_share.lo);
++            for (0..hl.rank) |r| {
++                @memcpy(a_shard[r * in_shard ..][0..in_shard], hl.a[r * hl.in_dim + lo ..][0..in_shard]);
++            }
++        }
++
++        var a_dev = try cuda.DeviceBuffer.alloc(d, std.mem.sliceAsBytes(a_shard).len);
++        errdefer a_dev.free();
++        try a_dev.upload(0, std.mem.sliceAsBytes(a_shard));
++
++        var b_dev = try cuda.DeviceBuffer.alloc(d, std.mem.sliceAsBytes(hl.b_t).len);
++        errdefer b_dev.free();
++        try b_dev.upload(0, std.mem.sliceAsBytes(hl.b_t));
++
++        var arot_dev: ?cuda.DeviceBuffer = null;
++        if (host.target == .shared_w2) {
++            var ar = try cuda.DeviceBuffer.alloc(d, std.mem.sliceAsBytes(a_shard).len);
++            errdefer ar.free();
++            try ar.fill8(0, null);
++            arot_dev = ar;
++        }
++
++        errdefer if (arot_dev) |*b| b.free();
++        var name_buf: [64]u8 = undefined;
++        try runner.external(try std.fmt.bufPrint(&name_buf, "s.L{d}.tl.a", .{hl.layer}), a_dev.ptr);
++        try runner.external(try std.fmt.bufPrint(&name_buf, "s.L{d}.tl.b", .{hl.layer}), b_dev.ptr);
++        if (arot_dev) |ar| {
++            try runner.external(try std.fmt.bufPrint(&name_buf, "s.L{d}.tl.arot", .{hl.layer}), ar.ptr);
++        }
++
++        try rt.bufs.append(gpa, .{
++            .layer = hl.layer,
++            .rank = hl.rank,
++            .in_shard = in_shard,
++            .expert_count = cfg.expertsOf(hl.layer).count,
++            .a_host_shard = if (host.target == .shared_w2) a_shard else &.{},
++            .a_dev = a_dev,
++            .b_dev = b_dev,
++            .arot_dev = arot_dev,
++        });
++
++        if (host.target == .ffn) gpa.free(a_shard);
++        rt.spec.target = host.target;
++        rt.spec.active_mask |= (@as(u64, 1) << @intCast(hl.layer));
++        rt.spec.ranks[hl.layer] = @intCast(hl.rank);
++        rt.spec.scales[hl.layer] = hl.alpha;
++    }
++
++    if (rank == 0) {
++        std.log.scoped(.dsv41).info("thinkingless: loaded {d} layers target={t} scale={d:.3} from {s}", .{ host.layers.len, host.target, global_scale, path });
++    }
++    return rt;
++}
++
++pub fn applyLowRankRef(x: []const f32, a: []const f32, b_t: []const f32, out: []f32, in_dim: usize, out_dim: usize, rank: usize, scale: f32) void {
++    var coeff: [max_rank]f32 = @splat(0);
++    for (0..rank) |k| {
++        var s: f32 = 0;
++        for (0..in_dim) |d| s += x[d] * a[k * in_dim + d];
++        coeff[k] = s * scale;
++    }
++    for (0..out_dim) |c| {
++        var delta: f32 = 0;
++        for (0..rank) |k| delta += coeff[k] * b_t[k * out_dim + c];
++        out[c] += delta;
++    }
++}
++
++fn writeTestSafetensors(io: std.Io, path: []const u8, json_hdr: []const u8, payload: []const u8) !void {
++    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
++    defer f.close(io);
++    var len_buf: [8]u8 = undefined;
++    std.mem.writeInt(u64, &len_buf, json_hdr.len, .little);
++    try f.writePositionalAll(io, &len_buf, 0);
++    try f.writePositionalAll(io, json_hdr, 8);
++    try f.writePositionalAll(io, payload, 8 + json_hdr.len);
++}
++
++test "thinkingless: compact WSP and PEFT formats match dense reference and TP=2 sharding" {
++    const t = std.testing;
++    const gpa = t.allocator;
++    const io = std.testing.io;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++
++    const D: usize = 8;
++    const I: usize = 256;
++    const k = [_]f32{ 0.5, -0.25, 0.75, 0.125, -0.5, 0.25, 0.1, -0.3 };
++    const v = [_]f32{ 1.0, -2.0, 0.5, 0.25, -0.75, 1.5, -0.5, 0.4 };
++    const alpha = [_]f32{0.6};
++
++    var wsp_payload: [D * 4 + D * 4 + 4]u8 = undefined;
++    @memcpy(wsp_payload[0 .. D * 4], std.mem.sliceAsBytes(&k));
++    @memcpy(wsp_payload[D * 4 .. 2 * D * 4], std.mem.sliceAsBytes(&v));
++    @memcpy(wsp_payload[2 * D * 4 ..], std.mem.sliceAsBytes(&alpha));
++    const wsp_hdr = "{\"layers.24.wsp.k\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[0,32]},\"layers.24.wsp.v\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[32,64]},\"layers.24.wsp.alpha\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[64,68]}}";
++
++    var pbuf: [256]u8 = undefined;
++    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
++    defer gpa.free(dir_path);
++    const wsp_path = try std.fmt.bufPrint(&pbuf, "{s}/wsp.safetensors", .{dir_path});
++    try writeTestSafetensors(io, wsp_path, wsp_hdr, &wsp_payload);
++
++    var ad = try loadHost(gpa, io, wsp_path, 0.5, D, I, 40);
++    defer ad.deinit();
++    try t.expectEqual(Target.ffn, ad.target);
++    const d0 = ad.identity();
++    ad.layers[0].a[0] += 1;
++    try t.expect(!std.mem.eql(u8, &d0, &ad.identity()));
++    ad.layers[0].a[0] -= 1;
++    try t.expectEqual(d0, ad.identity());
++    const save_alpha = ad.layers[0].alpha;
++    ad.layers[0].alpha *= 0.5;
++    try t.expect(!std.mem.eql(u8, &d0, &ad.identity()));
++    ad.layers[0].alpha = save_alpha;
++    const save_b = ad.layers[0].b_t[0];
++    ad.layers[0].b_t[0] += 1;
++    try t.expect(!std.mem.eql(u8, &d0, &ad.identity()));
++    ad.layers[0].b_t[0] = save_b;
++    try t.expectEqual(d0, ad.identity());
++
++    try t.expectEqual(@as(usize, 1), ad.layers.len);
++    try t.expectEqual(@as(u32, 24), ad.layers[0].layer);
++    try t.expectApproxEqAbs(@as(f32, 0.3), ad.layers[0].alpha, 1e-6);
++
++    const x = [_]f32{ 1.2, -0.7, 0.3, 2.0, -1.5, 0.8, -0.2, 0.9 };
++    var out_lr = [_]f32{ 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8 };
++    var out_dense = out_lr;
++    applyLowRankRef(&x, ad.layers[0].a, ad.layers[0].b_t, &out_lr, D, D, 1, ad.layers[0].alpha);
++    for (0..D) |row| {
++        for (0..D) |col| {
++            out_dense[row] += (0.3 * v[row] * k[col]) * x[col];
++        }
++    }
++    for (out_lr, out_dense) |a_v, b_v| try t.expectApproxEqAbs(b_v, a_v, 1e-5);
++
++    const peft_dir = try std.fmt.bufPrint(&pbuf, "{s}/peft", .{dir_path});
++    try std.Io.Dir.cwd().createDirPath(io, peft_dir);
++    var pbuf2: [300]u8 = undefined;
++    const cfg_path = try std.fmt.bufPrint(&pbuf2, "{s}/adapter_config.json", .{peft_dir});
++    {
++        const cf = try std.Io.Dir.cwd().createFile(io, cfg_path, .{ .truncate = true });
++        defer cf.close(io);
++        try cf.writePositionalAll(io, "{\"r\":2,\"lora_alpha\":4.0}", 0);
++    }
++    const r: usize = 2;
++    var la: [r * I]f32 = undefined;
++    for (&la, 0..) |*e, idx| e.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 17)) - 8)) * 0.05;
++    var lb: [D * r]f32 = undefined;
++    for (&lb, 0..) |*e, idx| e.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 11)) - 5)) * 0.1;
++    var ppay = try gpa.alloc(u8, (r * I + D * r) * 4);
++    defer gpa.free(ppay);
++    @memcpy(ppay[0 .. r * I * 4], std.mem.sliceAsBytes(&la));
++    @memcpy(ppay[r * I * 4 ..], std.mem.sliceAsBytes(&lb));
++    var hdr_buf: [512]u8 = undefined;
++    const peft_hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"base_model.model.model.layers.30.ffn.shared_experts.w2.lora_A.weight\":{{\"dtype\":\"F32\",\"shape\":[2,256],\"data_offsets\":[0,{d}]}},\"base_model.model.model.layers.30.ffn.shared_experts.w2.lora_B.weight\":{{\"dtype\":\"F32\",\"shape\":[8,2],\"data_offsets\":[{d},{d}]}}}}", .{ r * I * 4, r * I * 4, (r * I + D * r) * 4 });
++    const peft_st = try std.fmt.bufPrint(&pbuf2, "{s}/adapter_model.safetensors", .{peft_dir});
++    try writeTestSafetensors(io, peft_st, peft_hdr, ppay);
++
++    var pad = try loadHost(gpa, io, peft_dir, 0.75, D, I, 40);
++    defer pad.deinit();
++    try t.expectEqual(Target.shared_w2, pad.target);
++    try t.expectEqual(@as(u32, 30), pad.layers[0].layer);
++    try t.expectApproxEqAbs(@as(f32, 1.5), pad.layers[0].alpha, 1e-6);
++
++    var h_full: [I]f32 = undefined;
++    for (&h_full, 0..) |*e, idx| e.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 13)) - 6)) * 0.1;
++
++    var y_tp1: [D]f32 = @splat(0);
++    applyLowRankRef(&h_full, pad.layers[0].a, pad.layers[0].b_t, &y_tp1, I, D, r, pad.layers[0].alpha);
++
++    const half = I / 2;
++    var a0: [r * half]f32 = undefined;
++    var a1: [r * half]f32 = undefined;
++    for (0..r) |ri| {
++        @memcpy(a0[ri * half ..][0..half], pad.layers[0].a[ri * I ..][0..half]);
++        @memcpy(a1[ri * half ..][0..half], pad.layers[0].a[ri * I + half ..][0..half]);
++    }
++    var y_tp2: [D]f32 = @splat(0);
++    applyLowRankRef(h_full[0..half], &a0, pad.layers[0].b_t, &y_tp2, half, D, r, pad.layers[0].alpha);
++    applyLowRankRef(h_full[half..I], &a1, pad.layers[0].b_t, &y_tp2, half, D, r, pad.layers[0].alpha);
++    for (y_tp1, y_tp2) |v1, v2| try t.expectApproxEqAbs(v1, v2, 1e-4);
++
++    var suh_f16: [half]u16 = undefined;
++    for (&suh_f16, 0..) |*s, idx| {
++        const sign: f16 = if (idx % 3 == 0) -1.0 else 1.0;
++        s.* = @bitCast(sign);
++    }
++    var a0_rot: [r * half]f32 = undefined;
++    rotateSharedA(&a0, &suh_f16, r, half, &a0_rot);
++    var xd: [half]f32 = undefined;
++    for (0..half) |idx| xd[idx] = h_full[idx] * f16ToF32(suh_f16[idx]);
++    fwht128InPlace(xd[0..128]);
++    var y_rot: [D]f32 = @splat(0);
++    var y_unrot: [D]f32 = @splat(0);
++    applyLowRankRef(&xd, &a0_rot, pad.layers[0].b_t, &y_rot, half, D, r, pad.layers[0].alpha);
++    applyLowRankRef(h_full[0..half], &a0, pad.layers[0].b_t, &y_unrot, half, D, r, pad.layers[0].alpha);
++    for (y_unrot, y_rot) |v1, v2| try t.expectApproxEqAbs(v1, v2, 1e-4);
++}
++
++test "thinkingless: block.emit disabled path is a no-op and enabled emits per-target calls" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const block = @import("block.zig");
++    const listing = @import("widths_listing.zig");
++    var w: block.Widths = .{};
++    try listing.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const c: Config = .{};
++    const layers = [_]u32{ 20, 21, 22 };
++
++    const base_calls = try block.emit(a, &c, &w, .{ .world = 2, .rank = 0, .taps = false }, &layers, 1, 10, false);
++    for (base_calls) |call| {
++        try t.expect(!std.mem.startsWith(u8, call.name, "tf_dsv41_glue_v1.lowrank_add"));
++    }
++
++    var spec_ffn: Spec = .{ .target = .ffn, .active_mask = (@as(u64, 1) << 21) };
++    spec_ffn.ranks[21] = 1;
++    spec_ffn.scales[21] = 0.5;
++    const ffn_r0 = try block.emit(a, &c, &w, .{ .world = 2, .rank = 0, .taps = false, .thinkingless = &spec_ffn }, &layers, 1, 10, false);
++    var hits: usize = 0;
++    for (ffn_r0) |call| if (std.mem.eql(u8, call.name, "tf_dsv41_glue_v1.lowrank_add")) {
++        hits += 1;
++    };
++    try t.expectEqual(@as(usize, 1), hits);
++    try t.expectEqual(base_calls.len + 1, ffn_r0.len);
++
++    var spec_empty: Spec = .{ .target = .ffn, .active_mask = 0 };
++    const ffn_r1 = try block.emit(a, &c, &w, .{ .world = 2, .rank = 1, .taps = false, .thinkingless = &spec_empty }, &layers, 1, 10, false);
++    try t.expectEqual(base_calls.len, ffn_r1.len);
++
++    var spec_sw2: Spec = .{ .target = .shared_w2, .active_mask = (@as(u64, 1) << 20) | (@as(u64, 1) << 22) };
++    spec_sw2.ranks[20] = 2;
++    spec_sw2.scales[20] = 1.0;
++    spec_sw2.ranks[22] = 2;
++    spec_sw2.scales[22] = 0.75;
++    const sw2_r1 = try block.emit(a, &c, &w, .{ .world = 2, .rank = 1, .taps = false, .thinkingless = &spec_sw2 }, &layers, 1, 10, false);
++    var slot_hits: usize = 0;
++    for (sw2_r1) |call| if (std.mem.eql(u8, call.name, "tf_dsv41_glue_v1.lowrank_add_slot")) {
++        slot_hits += 1;
++    };
++    try t.expectEqual(@as(usize, 2), slot_hits);
++}
+diff --git a/zig/src/families/deepseek_v41/tool_main.zig b/zig/src/families/deepseek_v41/tool_main.zig
+--- a/zig/src/families/deepseek_v41/tool_main.zig
++++ b/zig/src/families/deepseek_v41/tool_main.zig
+@@ -124,6 +124,13 @@
+     if (args.len == 6 and std.mem.eql(u8, args[1], "score-raw")) {
+         @import("score_raw_cli.zig").main(init.gpa, init.io, args[2], args[3], args[4], args[5]) catch |e| {
+             std.debug.print("FAIL tf-dsv41 score-raw: {t}\n", .{e});
++            return 1;
++        };
++        return 0;
++    }
++    if (args.len == 6 and std.mem.eql(u8, args[1], "capture-wsp")) {
++        @import("wsp_capture.zig").main(init.gpa, init.io, args[2], args[3], args[4], args[5]) catch |e| {
++            std.debug.print("FAIL tf-dsv41 capture-wsp: {t}\n", .{e});
+             return 1;
+         };
+         return 0;
+diff --git a/zig/src/families/deepseek_v41/wsp_capture.zig b/zig/src/families/deepseek_v41/wsp_capture.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/wsp_capture.zig
+@@ -0,0 +1,387 @@
++const std = @import("std");
++const builtin = @import("builtin");
++const cuda = @import("cuda");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const pf = @import("forward_prefill.zig");
++const serve_cli = @import("serve_cli.zig");
++
++pub const max_buckets: usize = 6;
++
++fn bf16ToF64(bits: u16) f64 {
++    const f: f32 = @bitCast(@as(u32, bits) << 16);
++    return @floatCast(f);
++}
++
++fn writeAll(io: std.Io, path: []const u8, bytes: []const u8) !void {
++    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
++    defer file.close(io);
++    try file.writePositionalAll(io, bytes, 0);
++    if (builtin.os.tag == .linux and bytes.len > 0) {
++        _ = std.os.linux.fadvise(file.handle, 0, @intCast(bytes.len), std.os.linux.POSIX_FADV.DONTNEED);
++    }
++}
++
++pub const State = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    hidden: usize,
++    layer_lo: u32,
++    layer_hi: u32,
++    max_rows: usize,
++    max_samples_per_bucket: usize,
++    sample_stride: u64,
++    lt: cuda.cublaslt.Library,
++    lt_handle: cuda.cublaslt.Handle,
++    lt_ws: cuda.DeviceBuffer,
++    last_k: usize = 0,
++    last_gemm: ?cuda.cublaslt.Gemm = null,
++    cov_dev: []cuda.DeviceBuffer,
++    h0_dev: cuda.DeviceBuffer,
++    idx_dev: cuda.DeviceBuffer,
++    rmean_dev: cuda.DeviceBuffer,
++    h_host: []u16,
++    r_host: []u16,
++    idx_host: []i32,
++    h_sums: [][]f64,
++    r_sums: [][]f64,
++    counts: [max_buckets]u64 = @splat(0),
++    seen_for_sample: [max_buckets]u64 = @splat(0),
++    sample_counts: [max_buckets]usize = @splat(0),
++    sample_labels: std.ArrayList(u8) = .empty,
++    samples: []std.ArrayList(u16),
++    cur_buckets: []const u8 = &.{},
++    cur_sample_rows: std.ArrayList(usize) = .empty,
++    cur_silent_count: usize = 0,
++    n_traces: usize = 0,
++    captured: u64 = 0,
++
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, hidden: usize, layer_lo: u32, layer_hi: u32, max_rows: usize, max_samples_per_bucket: usize, sample_stride: u64) !*State {
++        if (layer_lo > layer_hi) return error.InvalidCaptureRange;
++        const n_layers: usize = @as(usize, layer_hi - layer_lo) + 1;
++        const st = try gpa.create(State);
++        errdefer gpa.destroy(st);
++
++        var lt = try cuda.cublaslt.Library.open();
++        errdefer lt.close();
++        const handle = try cuda.cublaslt.createHandle(&lt);
++        errdefer _ = lt.api.cublasLtDestroy(handle);
++        var lt_ws = try cuda.DeviceBuffer.alloc(d, 8 * 1024 * 1024);
++        errdefer lt_ws.free();
++
++        const cov_dev = try gpa.alloc(cuda.DeviceBuffer, n_layers);
++        errdefer gpa.free(cov_dev);
++        var cov_ok: usize = 0;
++        errdefer for (cov_dev[0..cov_ok]) |*b| b.free();
++        const cov_bytes = hidden * hidden * 4;
++        for (cov_dev) |*b| {
++            b.* = try cuda.DeviceBuffer.alloc(d, cov_bytes);
++            cov_ok += 1;
++            try b.fill8(0, null);
++        }
++
++        var h0_dev = try cuda.DeviceBuffer.alloc(d, max_rows * hidden * 2);
++        errdefer h0_dev.free();
++        var idx_dev = try cuda.DeviceBuffer.alloc(d, max_rows * 4);
++        errdefer idx_dev.free();
++        var rmean_dev = try cuda.DeviceBuffer.alloc(d, max_rows * hidden * 2);
++        errdefer rmean_dev.free();
++        try d.synchronize();
++
++        const h_host = try gpa.alloc(u16, max_rows * hidden);
++        errdefer gpa.free(h_host);
++        const r_host = try gpa.alloc(u16, max_rows * hidden);
++        errdefer gpa.free(r_host);
++        const idx_host = try gpa.alloc(i32, max_rows);
++        errdefer gpa.free(idx_host);
++
++        const h_sums = try gpa.alloc([]f64, n_layers);
++        errdefer gpa.free(h_sums);
++        const r_sums = try gpa.alloc([]f64, n_layers);
++        errdefer gpa.free(r_sums);
++        const samples = try gpa.alloc(std.ArrayList(u16), n_layers);
++        errdefer gpa.free(samples);
++
++        var sums_ok: usize = 0;
++        errdefer for (0..sums_ok) |i| {
++            gpa.free(h_sums[i]);
++            gpa.free(r_sums[i]);
++            samples[i].deinit(gpa);
++        };
++        for (0..n_layers) |i| {
++            h_sums[i] = try gpa.alloc(f64, max_buckets * hidden);
++            errdefer gpa.free(h_sums[i]);
++            @memset(h_sums[i], 0);
++            r_sums[i] = try gpa.alloc(f64, max_buckets * hidden);
++            @memset(r_sums[i], 0);
++            samples[i] = .empty;
++            sums_ok += 1;
++        }
++
++        st.* = .{
++            .gpa = gpa,
++            .io = io,
++            .d = d,
++            .hidden = hidden,
++            .layer_lo = layer_lo,
++            .layer_hi = layer_hi,
++            .max_rows = max_rows,
++            .max_samples_per_bucket = max_samples_per_bucket,
++            .sample_stride = @max(sample_stride, 1),
++            .lt = lt,
++            .lt_handle = handle,
++            .lt_ws = lt_ws,
++            .cov_dev = cov_dev,
++            .h0_dev = h0_dev,
++            .idx_dev = idx_dev,
++            .rmean_dev = rmean_dev,
++            .h_host = h_host,
++            .r_host = r_host,
++            .idx_host = idx_host,
++            .h_sums = h_sums,
++            .r_sums = r_sums,
++            .samples = samples,
++        };
++        return st;
++    }
++
++    pub fn deinit(self: *State) void {
++        if (self.last_gemm) |*g| g.deinit();
++        for (self.cov_dev) |*b| b.free();
++        self.gpa.free(self.cov_dev);
++        self.h0_dev.free();
++        self.idx_dev.free();
++        self.rmean_dev.free();
++        self.lt_ws.free();
++        _ = self.lt.api.cublasLtDestroy(self.lt_handle);
++        self.lt.close();
++        self.gpa.free(self.h_host);
++        self.gpa.free(self.r_host);
++        self.gpa.free(self.idx_host);
++        for (0..self.h_sums.len) |i| {
++            self.gpa.free(self.h_sums[i]);
++            self.gpa.free(self.r_sums[i]);
++            self.samples[i].deinit(self.gpa);
++        }
++        self.gpa.free(self.h_sums);
++        self.gpa.free(self.r_sums);
++        self.gpa.free(self.samples);
++        self.sample_labels.deinit(self.gpa);
++        self.cur_sample_rows.deinit(self.gpa);
++        self.gpa.destroy(self);
++    }
++
++    pub fn prepareChunk(self: *State, buckets: []const u8) !void {
++        if (buckets.len > self.max_rows) return error.ChunkTooLarge;
++        self.cur_buckets = buckets;
++        self.captured = 0;
++        self.cur_sample_rows.clearRetainingCapacity();
++        var m0: usize = 0;
++        for (buckets, 0..) |b, row| {
++            if (b >= max_buckets) return error.InvalidBucket;
++            self.counts[b] += 1;
++            if (b == 0 or b == 1 or b == 5) {
++                self.idx_host[m0] = @intCast(row);
++                m0 += 1;
++            }
++            const seen = self.seen_for_sample[b];
++            self.seen_for_sample[b] = seen + 1;
++            const stride: u64 = if (b == 4) 1 else self.sample_stride;
++            if (self.sample_counts[b] < self.max_samples_per_bucket and (seen % stride) == 0) {
++                try self.cur_sample_rows.append(self.gpa, row);
++                try self.sample_labels.append(self.gpa, b);
++                self.sample_counts[b] += 1;
++            }
++        }
++        self.cur_silent_count = m0;
++        if (m0 > 0) {
++            try self.idx_dev.upload(0, std.mem.sliceAsBytes(self.idx_host[0..m0]));
++        }
++    }
++
++    fn getGemm(self: *State, k: usize) !*const cuda.cublaslt.Gemm {
++        if (self.last_gemm != null and self.last_k == k) return &self.last_gemm.?;
++        if (self.last_gemm) |*g| g.deinit();
++        self.last_gemm = null;
++        const D: u64 = @intCast(self.hidden);
++        self.last_gemm = try cuda.cublaslt.Gemm.init(&self.lt, self.lt_handle, .{
++            .ta = .n,
++            .tb = .t,
++            .m = D,
++            .n = D,
++            .k = @intCast(k),
++            .a = .bf16,
++            .b = .bf16,
++            .c = .f32,
++            .lda = D,
++            .ldb = D,
++            .ldc = D,
++        }, self.lt_ws.len);
++        self.last_k = k;
++        return &self.last_gemm.?;
++    }
++
++    pub fn onLayer(self: *State, r: *run.Runner, layer: u32, w_out: calls.Tensor, w_trace: calls.Tensor) !void {
++        if (layer < self.layer_lo or layer > self.layer_hi) return;
++        const n = self.cur_buckets.len;
++        if (n == 0) return;
++        if (w_out.shape.len != 2 or w_trace.shape.len != 2 or w_out.shape[0] != n or w_trace.shape[0] != n or
++            w_out.shape[1] != self.hidden or w_trace.shape[1] != 4 * self.hidden or
++            w_out.dt != .bf16 or w_trace.dt != .bf16) return error.InvalidCaptureShape;
++        const bit = @as(u64, 1) << @intCast(layer);
++        if (self.captured & bit != 0) return error.DuplicateCaptureLayer;
++        self.captured |= bit;
++        const li: usize = @intCast(layer - self.layer_lo);
++        const D = self.hidden;
++        const w_out_addr = try r.tensorAddr(w_out);
++        const w_trace_addr = try r.tensorAddr(w_trace);
++
++        if (self.cur_silent_count > 0) {
++            try r.kernels.others(r.stream).gatherRowsBf16(w_out_addr, self.idx_dev.ptr, self.h0_dev.ptr, self.cur_silent_count, D);
++            const gemm = try self.getGemm(self.cur_silent_count);
++            try gemm.run(1.0, self.h0_dev.ptr, self.h0_dev.ptr, 1.0, self.cov_dev[li].ptr, self.lt_ws.ptr, self.lt_ws.len, r.stream.handle);
++        }
++
++        try r.kernels.others(r.stream).streamMeanBf16(w_trace_addr, self.rmean_dev.ptr, n, D);
++        try r.stream.synchronize();
++
++        const row_bytes = n * D * 2;
++        try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = w_out_addr, .len = row_bytes }, 0, std.mem.sliceAsBytes(self.h_host[0 .. n * D]));
++        try self.rmean_dev.download(0, std.mem.sliceAsBytes(self.r_host[0 .. n * D]));
++
++        const hs = self.h_sums[li];
++        const rs = self.r_sums[li];
++        for (0..n) |row| {
++            const b = self.cur_buckets[row];
++            const dst_off = @as(usize, b) * D;
++            const src_off = row * D;
++            const h_row = self.h_host[src_off..][0..D];
++            const r_row = self.r_host[src_off..][0..D];
++            const h_dst = hs[dst_off..][0..D];
++            const r_dst = rs[dst_off..][0..D];
++            for (0..D) |d| {
++                h_dst[d] += bf16ToF64(h_row[d]);
++                r_dst[d] += bf16ToF64(r_row[d]);
++            }
++        }
++
++        for (self.cur_sample_rows.items) |row| {
++            try self.samples[li].appendSlice(self.gpa, self.h_host[row * D ..][0..D]);
++        }
++    }
++
++    pub fn writeOut(self: *State, out_dir: []const u8) !void {
++        try std.Io.Dir.cwd().createDirPath(self.io, out_dir);
++        const D = self.hidden;
++        const cov_host = try self.gpa.alloc(u8, D * D * 4);
++        defer self.gpa.free(cov_host);
++        var pbuf: [512]u8 = undefined;
++
++        for (self.layer_lo..self.layer_hi + 1) |L| {
++            const li = L - self.layer_lo;
++            try self.cov_dev[li].download(0, cov_host);
++            try writeAll(self.io, try std.fmt.bufPrint(&pbuf, "{s}/cov0_L{d}.bin", .{ out_dir, L }), cov_host);
++            try writeAll(self.io, try std.fmt.bufPrint(&pbuf, "{s}/h_sums_L{d}.bin", .{ out_dir, L }), std.mem.sliceAsBytes(self.h_sums[li]));
++            try writeAll(self.io, try std.fmt.bufPrint(&pbuf, "{s}/r_sums_L{d}.bin", .{ out_dir, L }), std.mem.sliceAsBytes(self.r_sums[li]));
++            try writeAll(self.io, try std.fmt.bufPrint(&pbuf, "{s}/samples_L{d}.bin", .{ out_dir, L }), std.mem.sliceAsBytes(self.samples[li].items));
++        }
++
++        try writeAll(self.io, try std.fmt.bufPrint(&pbuf, "{s}/sample_labels.bin", .{out_dir}), self.sample_labels.items);
++
++        var meta_buf: std.ArrayList(u8) = .empty;
++        defer meta_buf.deinit(self.gpa);
++        try meta_buf.appendSlice(self.gpa, "{\n");
++        {
++            const hdr = try std.fmt.allocPrint(self.gpa, "  \"hidden_size\": {d},\n  \"n_traces\": {d},\n  \"layers\": [", .{ D, self.n_traces });
++            defer self.gpa.free(hdr);
++            try meta_buf.appendSlice(self.gpa, hdr);
++        }
++        for (self.layer_lo..self.layer_hi + 1, 0..) |L, idx| {
++            if (idx > 0) try meta_buf.appendSlice(self.gpa, ", ");
++            const s = try std.fmt.allocPrint(self.gpa, "{d}", .{L});
++            defer self.gpa.free(s);
++            try meta_buf.appendSlice(self.gpa, s);
++        }
++        try meta_buf.appendSlice(self.gpa, "],\n  \"counts\": [");
++        for (self.counts, 0..) |c, idx| {
++            if (idx > 0) try meta_buf.appendSlice(self.gpa, ", ");
++            const s = try std.fmt.allocPrint(self.gpa, "{d}", .{c});
++            defer self.gpa.free(s);
++            try meta_buf.appendSlice(self.gpa, s);
++        }
++        try meta_buf.appendSlice(self.gpa, "],\n  \"sample_counts\": [");
++        for (self.sample_counts, 0..) |c, idx| {
++            if (idx > 0) try meta_buf.appendSlice(self.gpa, ", ");
++            const s = try std.fmt.allocPrint(self.gpa, "{d}", .{c});
++            defer self.gpa.free(s);
++            try meta_buf.appendSlice(self.gpa, s);
++        }
++        try meta_buf.appendSlice(self.gpa, "]\n}\n");
++        try writeAll(self.io, try std.fmt.bufPrint(&pbuf, "{s}/meta.json", .{out_dir}), meta_buf.items);
++    }
++};
++
++const SeqRec = struct {
++    ids: []const u32,
++    buckets: []const u8,
++};
++
++const Manifest = struct {
++    layer_lo: u32 = 16,
++    layer_hi: u32 = 39,
++    max_samples_per_bucket: usize = 256,
++    sample_stride: u64 = 16,
++    seqs: []const SeqRec,
++};
++
++pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []const u8, manifest_json: []const u8, out_dir: []const u8) !void {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, manifest_json, a, .limited(256 << 20));
++    const manifest = try std.json.parseFromSliceLeaky(Manifest, a, text, .{ .ignore_unknown_fields = true });
++
++    const m = try serve_cli.openModel(gpa, io, pack, assets);
++    defer m.close();
++    if (m.rank() != 0) return error.RankZeroCaptures;
++    @import("model_supervisor.zig").installStopSignals();
++    defer m.f.stop() catch {};
++
++    const f = &m.f;
++    if (!f.opts.wsp_capture) return error.CaptureDirectoryRequiredOnBothRanks;
++    if (manifest.seqs.len == 0 or manifest.layer_hi >= f.cfg.layers or manifest.layer_hi >= 64) return error.InvalidCaptureRange;
++    if (!m.gt.own_prefill) return error.OwnPrefillRequired;
++    if (pf.state(f).mode != .full) return error.FullPrefillRequired;
++    if (m.slot_set) |ss| try ss.activate(0);
++
++    const seg_rows: usize = pf.segmentRows(f);
++    const cap = try State.init(gpa, io, &m.driver, f.cfg.hidden, manifest.layer_lo, manifest.layer_hi, seg_rows, manifest.max_samples_per_bucket, manifest.sample_stride);
++    defer cap.deinit();
++    f.wsp_capture = cap;
++    defer f.wsp_capture = null;
++
++    const log = std.log.scoped(.dsv41);
++    log.info("capture-wsp: {d} sequences, layers {d}..{d}, seg_rows={d}", .{ manifest.seqs.len, manifest.layer_lo, manifest.layer_hi, seg_rows });
++
++    for (manifest.seqs, 0..) |seq, si| {
++        if (seq.ids.len != seq.buckets.len or seq.ids.len == 0) return error.BadManifestSeq;
++        try f.release();
++        var at: usize = 0;
++        while (at < seq.ids.len) {
++            const n = @min(seg_rows, seq.ids.len - at);
++            try cap.prepareChunk(seq.buckets[at .. at + n]);
++            try f.prefill(seq.ids[at .. at + n]);
++            if (@popCount(cap.captured) != cap.cov_dev.len) return error.MissingCaptureLayer;
++            at += n;
++        }
++        cap.n_traces += 1;
++        if ((si + 1) % 10 == 0 or si + 1 == manifest.seqs.len) {
++            log.info("capture-wsp: {d}/{d} sequences done (counts={any})", .{ si + 1, manifest.seqs.len, cap.counts });
++        }
++    }
++
++    try cap.writeOut(out_dir);
++    log.info("capture-wsp: wrote stats to {s}", .{out_dir});
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -223,4 +223,7 @@
+     .{ .name = "TF_EXL3_PREFILL_TENSOROPS", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1 runs the eligible dense and routed-MoE EXL3 prefill on Metal 4 tensor units over the stored trellis; default 0)" },
+     .{ .name = "TF_DSV41_EMBED_MMAP", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (unset: auto on Linux ATS GPUs; 0 keeps device-allocated embed.weight)" },
+     .{ .name = "TF_DSV41_INDEX_TP_SHARD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (unset: 1 when TP world > 1; shards long-context stream top-k rows across ranks)" },
++    .{ .name = "TF_DSV41_THINKINGLESS_PATH", .scope = .dsv41, .kind = .path, .forms = "path to a WSP .safetensors file or PEFT LoRA adapter directory" },
++    .{ .name = "TF_DSV41_THINKINGLESS_SCALE", .scope = .dsv41, .kind = .signed_real, .trim = " ", .forms = "finite scalar multiplier for Thinkingless steering (default 1.0)" },
++    .{ .name = "TF_DSV41_THINKINGLESS_CAPTURE_DIR", .scope = .dsv41, .kind = .path, .forms = "directory path for opt-in streaming WSP activation capture" },
+ };

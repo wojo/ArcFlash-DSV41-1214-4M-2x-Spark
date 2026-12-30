@@ -127,6 +127,11 @@ IDX_BLK8="${IDX_BLK8-${TF_DSV41_IDX_BLK8-0}}"
 IDX_DIRECT="${IDX_DIRECT-${TF_DSV41_IDX_DIRECT-0}}"
 PREFILL_LONG_512="${PREFILL_LONG_512-${TF_DSV41_PREFILL_LONG_512-0}}"
 PREFILL_PACE2="${PREFILL_PACE2-${TF_DSV41_PREFILL_PACE2-0}}"
+# ArcFlash v1.8.0 opt-in runtime trials (0313..0315, default 0/off; zero env emitted when off)
+PF_SEARCH_SPLIT="${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}"
+PF_ROUTER_SPLIT="${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}"
+ENGRAM_BULK="${ENGRAM_BULK:-${TF_DSV41_ENGRAM_BULK:-0}}"
+PF_IX="${PF_IX:-${TF_DSV41_PF_IX:-0}}"
 LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
 # Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
 _explicit_front_split="${FRONT_SPLIT-${TF_DSV41_FRONT_SPLIT-}}"
@@ -343,6 +348,9 @@ TOP_K="${TOP_K:-}"
 MIN_P="${MIN_P:-}"
 # 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
 TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
+# Opt-in zero-training Thinkingless (WSP / low-rank) steering (@maybegrim, PR #4); unset = zero overhead
+THINKINGLESS_PATH="${THINKINGLESS_PATH:-${TF_DSV41_THINKINGLESS_PATH:-}}"
+THINKINGLESS_SCALE="${THINKINGLESS_SCALE:-${TF_DSV41_THINKINGLESS_SCALE:-1.0}}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
@@ -1434,7 +1442,27 @@ check_plus_knobs() {
   done
 }
 
+check_v180_knobs() {
+  local extra
+  [[ "$PF_SEARCH_SPLIT" =~ ^(0|off|1|stream|all)$ ]] || die "PF_SEARCH_SPLIT must be 0, off, 1, stream or all, not $PF_SEARCH_SPLIT"
+  [[ "${TF_DSV41_PF_SEARCH_SPLIT:-$PF_SEARCH_SPLIT}" == "$PF_SEARCH_SPLIT" ]] || die "PF_SEARCH_SPLIT conflicts with TF_DSV41_PF_SEARCH_SPLIT"
+  [[ "$PF_ROUTER_SPLIT" =~ ^[01]$ ]] || die "PF_ROUTER_SPLIT must be 0 or 1, not $PF_ROUTER_SPLIT"
+  [[ "${TF_DSV41_PF_ROUTER_SPLIT:-$PF_ROUTER_SPLIT}" == "$PF_ROUTER_SPLIT" ]] || die "PF_ROUTER_SPLIT conflicts with TF_DSV41_PF_ROUTER_SPLIT"
+  [[ "$ENGRAM_BULK" =~ ^([0-9]|[1-5][0-9]|6[0-4])$ ]] || die "ENGRAM_BULK must be 0..64, not $ENGRAM_BULK"
+  [[ "${TF_DSV41_ENGRAM_BULK:-$ENGRAM_BULK}" == "$ENGRAM_BULK" ]] || die "ENGRAM_BULK conflicts with TF_DSV41_ENGRAM_BULK"
+  [[ "$PF_IX" =~ ^[01]$ ]] || die "PF_IX must be 0 or 1, not $PF_IX"
+  [[ "${TF_DSV41_PF_IX:-$PF_IX}" == "$PF_IX" ]] || die "PF_IX conflicts with TF_DSV41_PF_IX"
+  for extra in ${EXTRA_TF_ENV:-}; do
+    case "${extra%%=*}" in
+      TF_DSV41_PF_SEARCH_SPLIT|TF_DSV41_PF_ROUTER_SPLIT|TF_DSV41_ENGRAM_BULK|TF_DSV41_PF_IX|\
+      TF_DSV41_THINKINGLESS_PATH|TF_DSV41_THINKINGLESS_SCALE)
+        die "Set ${extra%%=*} directly so both ranks validate it" ;;
+    esac
+  done
+}
+
 check_wave_knobs() {
+  check_v180_knobs
   check_plus_knobs
   check_v170_knobs
   check_structured_knobs
@@ -1804,6 +1832,15 @@ dsv41_engine_env() {
   [[ -z "${X3LD_EPI_GU_WIDE:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_WIDE=$X3LD_EPI_GU_WIDE")
   [[ -z "${X3LD_EPI_GU_FILL:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_FILL=$X3LD_EPI_GU_FILL")
   [[ -z "${CALIB_FILE:-}" ]] || _out+=("TF_DSV41_CALIB_FILE=$CALIB_FILE")
+  if [[ -n "${THINKINGLESS_PATH:-}" ]]; then
+    [[ "$THINKINGLESS_SCALE" =~ ^-?[0-9]+([.][0-9]+)?$ ]] || die "THINKINGLESS_SCALE must be a finite real number, not $THINKINGLESS_SCALE"
+    if [[ "$THINKINGLESS_PATH" == *.safetensors ]]; then
+      _out+=("TF_DSV41_THINKINGLESS_PATH=/thinkingless/adapter.safetensors")
+    else
+      _out+=("TF_DSV41_THINKINGLESS_PATH=/thinkingless")
+    fi
+    _out+=("TF_DSV41_THINKINGLESS_SCALE=$THINKINGLESS_SCALE")
+  fi
   # The same list drives AOT and both ranks. Zero chooses the original path without adding an environment entry.
   # Keep both the prepared and the serving environment byte-for-byte unchanged when the trials are off.
   [[ "$ENGRAM_OFF_PLAN" == 0 ]] || _out+=("TF_DSV41_ENGRAM_OFF_PLAN=$ENGRAM_OFF_PLAN")
@@ -1819,6 +1856,10 @@ dsv41_engine_env() {
     for knob in DRAFT_FULL_MARKOV L2PF_O_LATE REINDEX_FIRST BUS_PIECES BUS_LEAD_US; do
       [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=${!knob}")
     done
+    [[ "$PF_SEARCH_SPLIT" == 0 || "$PF_SEARCH_SPLIT" == off ]] || _out+=("TF_DSV41_PF_SEARCH_SPLIT=$PF_SEARCH_SPLIT")
+    [[ "$PF_ROUTER_SPLIT" == 0 ]] || _out+=("TF_DSV41_PF_ROUTER_SPLIT=$PF_ROUTER_SPLIT")
+    [[ "$ENGRAM_BULK" == 0 ]] || _out+=("TF_DSV41_ENGRAM_BULK=$ENGRAM_BULK")
+    [[ "$PF_IX" == 0 ]] || _out+=("TF_DSV41_PF_IX=$PF_IX")
   fi
   [[ "$CHOOSE" != par ]] || _out+=("TF_DSV41_CHOOSE=par")
   for knob in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES; do

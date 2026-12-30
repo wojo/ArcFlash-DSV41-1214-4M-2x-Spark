@@ -1,0 +1,473 @@
+Subject: [PATCH] ArcFlash 0314 Read ahead on independent Engram rings for TensorFold 1ce28b9630b8
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #380 by @totallyareaa (0139 only). Retain main ring, affinity, bounded waits and ownership. Off by default.
+
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -24,6 +24,7 @@
+     left: u32,
+     failed: bool = false,
+     in_use: bool = true,
++    pooled: bool = false,
+     /// a `rows` call took at least half its rows (a bulk batch is read through once read); `taken`: this call's count
+     read: bool = false,
+     taken: u32 = 0,
+@@ -51,6 +52,7 @@
+ pub const Table = struct {
+     fd: linux.fd_t,
+     direct: bool,
++    sector_memory: bool = false,
+     h: Header,
+     size: u64,
+     map: RecordMap = .empty,
+@@ -167,11 +169,16 @@
+
+ /// The reader threads (no io_uring): `n` workers waiting for extents.
+ pub fn startPool(r: *Rows, n: u32) !void {
+-    if (r.pool != null or r.ring != null or n == 0) return error.EngramPool;
++    if (r.ring != null) return error.EngramPool;
++    return spawnPool(r, n, 0, worker);
++}
++
++fn spawnPool(r: *Rows, n: u32, min: usize, comptime run: fn (*Rows, ?linux.cpu_set_t) void) !void {
++    if (r.pool != null or n == 0) return error.EngramPool;
+     const reader_mask = try @import("engram_cpu.zig").readerMask();
+     const p = try r.gpa.create(Pool);
+     errdefer r.gpa.destroy(p);
+-    p.* = .{};
++    p.* = .{ .bulk_min = min };
+     p.threads = try r.gpa.alloc(std.Thread, n);
+     var made: usize = 0;
+     errdefer {
+@@ -185,7 +192,7 @@
+     }
+     r.pool = p;
+     for (p.threads) |*t| {
+-        t.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{ r, reader_mask });
++        t.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, run, .{ r, reader_mask });
+         made += 1;
+     }
+ }
+@@ -233,6 +240,131 @@
+         p.unlock();
+         if (last) _ = std.c.pthread_cond_broadcast(&p.done);
+     }
++}
++
++/// Keep the release's main ring depth, queue policy and affinity. Large nonurgent
++/// batches use independent 32-entry rings, with demand remaining on the main ring.
++pub const bulk_depth = 32;
++pub const bulk_min = 512;
++
++pub fn startBulk(r: *Rows, n: u32, min: usize) !void {
++    if (r.ring == null or r.aio != null or min == 0 or n > 64) return error.EngramPool;
++    return spawnPool(r, n, min, bulkWorker);
++}
++
++pub fn usePool(p: ?*const Pool, urgent: bool, extents: usize) bool {
++    const workers = p orelse return false;
++    return workers.bulk_min == 0 or (!urgent and extents > workers.bulk_min);
++}
++
++// The file offset and length probe uses a page-aligned buffer. Probe memory
++// alignment separately before packing direct reads into adjacent sectors.
++pub fn sectorMemory(fd: linux.fd_t, scratch: []align(page) u8) bool {
++    const rc = dio.pread(fd, scratch.ptr + sector, sector, sector);
++    return linux.errno(rc) == .SUCCESS and rc == sector;
++}
++
++fn bulkWorker(r: *Rows, reader_mask: ?linux.cpu_set_t) void {
++    var g = linux.IoUring.init(bulk_depth, 0) catch return worker(r, reader_mask);
++    defer g.deinit();
++    if (reader_mask) |mask| linux.sched_setaffinity(0, &mask) catch {};
++    const p = r.pool.?;
++    var jobs: [bulk_depth]Job = undefined;
++    while (true) {
++        p.lock();
++        while (p.head == p.jobs.items.len and !p.stop and !p.broken) _ = std.c.pthread_cond_wait(&p.work, &p.mu);
++        if (p.broken or p.head == p.jobs.items.len) {
++            p.unlock();
++            return;
++        }
++        const n = @min(jobs.len, p.jobs.items.len - p.head);
++        @memcpy(jobs[0..n], p.jobs.items[p.head..][0..n]);
++        p.head += n;
++        if (p.head == p.jobs.items.len) {
++            p.jobs.clearRetainingCapacity();
++            p.head = 0;
++        }
++        p.unlock();
++        const ok = readTogether(&g, jobs[0..n], r.reap_ns) catch {
++            // Ownership is unresolved. Leave left nonzero and make closeChecked
++            // retain the Rows owner and buffers, even after this thread exits.
++            p.lock();
++            p.broken = true;
++            p.unlock();
++            _ = std.c.pthread_cond_broadcast(&p.done);
++            _ = std.c.pthread_cond_broadcast(&p.work);
++            return;
++        };
++        p.lock();
++        const last = completeJobs(r, jobs[0..n], ok[0..n]);
++        p.unlock();
++        if (last) _ = std.c.pthread_cond_broadcast(&p.done);
++    }
++}
++
++/// Called with the pool mutex held. A ring may finish several batches together.
++pub fn completeJobs(r: anytype, jobs: []const Job, good: []const bool) bool {
++    var last = false;
++    for (jobs, good) |job, ok| {
++        const b = &r.batches.items[job.bi];
++        std.debug.assert(b.pooled and b.left != 0);
++        if (!ok) b.failed = true;
++        b.left -= 1;
++        last = last or b.left == 0;
++    }
++    return last;
++}
++
++/// Each submitted read must yield exactly one CQE before retry or buffer reuse.
++pub const Group = struct {
++    left: u32,
++    seen: u32 = 0,
++    ok: [bulk_depth]bool = @splat(false),
++
++    pub fn take(self: *Group, jobs: []const Job, c: linux.io_uring_cqe) !void {
++        if (c.user_data >= jobs.len or c.user_data >= bulk_depth or self.left == 0) return error.EngramReadFailed;
++        const bit = @as(u32, 1) << @intCast(c.user_data);
++        if (self.seen & bit != 0) return error.EngramReadFailed;
++        self.seen |= bit;
++        const k: usize = @intCast(c.user_data);
++        const j = jobs[k];
++        self.ok[k] = c.res >= 0 and j.off < j.size and @as(u64, @intCast(c.res)) >= @min(j.buf.len, j.size - j.off);
++        self.left -= 1;
++    }
++};
++
++fn readTogether(g: *linux.IoUring, jobs: []const Job, timeout_ns: u64) ![bulk_depth]bool {
++    var group = Group{ .left = @intCast(jobs.len) };
++    const end = nowNs() +| timeout_ns;
++    for (jobs, 0..) |j, i| _ = try g.read(i, j.fd, .{ .buffer = j.buf }, j.off);
++    while (g.sq_ready() != 0) {
++        if (nowNs() >= end) return error.EngramReadFailed;
++        _ = g.submit() catch |err| switch (err) {
++            error.SignalInterrupt => continue,
++            error.SystemResources, error.CompletionQueueOvercommitted => {
++                const delay: linux.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
++                _ = linux.nanosleep(&delay, null);
++                continue;
++            },
++            else => return err,
++        };
++    }
++    while (group.left != 0) {
++        var cqes: [bulk_depth]linux.io_uring_cqe = undefined;
++        const n = try g.copy_cqes(&cqes, 0);
++        if (n == 0) {
++            try waitUntil(g, group.left, end);
++            continue;
++        }
++        for (cqes[0..n]) |c| try group.take(jobs, c);
++    }
++    // All DMA has finished, including short reads and failed CQEs.
++    for (jobs, group.ok[0..jobs.len]) |j, *ok| {
++        if (!ok.*) {
++            ok.* = if (readAt(j.fd, j.size, j.direct, j.buf, j.off)) true else |_| false;
++        } else if (!j.direct) _ = linux.fadvise(j.fd, @intCast(j.off), @intCast(j.buf.len), linux.POSIX_FADV.DONTNEED);
++    }
++    return group.ok;
+ }
+
+ pub fn openTable(gpa: std.mem.Allocator, path: [:0]const u8, cap: u32) !Table {
+@@ -288,7 +420,14 @@
+ /// Recover failed destinations before callers classify cached/pending ids or remember reusable batch indices.
+ pub fn recover(r: anytype) !void {
+     // A previously failed drain still owns its destinations and map entries until completion.
+-    if (r.pool == null) for (r.batches.items, 0..) |*b, i| if (b.in_use and b.failed) {
++    if (r.pool) |p| {
++        if (p.bulk_min == 0) return;
++        p.lock();
++        const fault = p.broken;
++        p.unlock();
++        if (fault) return error.EngramReadFailed;
++    }
++    for (r.batches.items, 0..) |*b, i| if (b.in_use and !b.pooled and b.failed) {
+         try r.drain(@intCast(i));
+         discard(r, @intCast(i));
+     };
+@@ -320,7 +459,16 @@
+         try ext.append(gpa, .{ .off = s0, .len = s1 - s0, .at = total, .first = @intCast(k), .count = 1 });
+         total += @intCast(s1 - s0);
+     }
+-    // extents keep their buffer offsets page aligned (O_DIRECT)
++    const pooled = usePool(r.pool, urgent, ext.items.len);
++    // Pack only bulk read-ahead. Keep the release's page stride on a direct
++    // file whose memory alignment the separate sector test did not establish.
++    if (pooled and r.pool.?.bulk_min > 0 and (!t.direct or t.sector_memory)) {
++        total = 0;
++        for (ext.items) |*e| {
++            e.at = total;
++            total += @intCast(e.len);
++        }
++    }
+     const buf_len = std.mem.alignForward(usize, total, page);
+     const buf = if (@hasDecl(@TypeOf(r.*), "acquireBuf")) try r.acquireBuf(buf_len) else try gpa.alignedAlloc(u8, .fromByteUnits(page), buf_len);
+     var published = false;
+@@ -333,7 +481,8 @@
+     errdefer if (!published) gpa.free(extents);
+     const b: Batch = .{ .table = ti, .rows = owned, .ext = extents, .buf = buf, .left = 0 };
+     try t.map.ensureUnusedCapacity(gpa, @intCast(owned.len));
+-    if (r.pool) |p| {
++    if (pooled) {
++        const p = r.pool.?;
+         // the batch's slot and its extents queued under the pool's lock (a worker settles batches.items[bi])
+         p.lock();
+         const queued = r.queue(p, t, b, urgent);
+@@ -347,7 +496,12 @@
+         }
+         return bi;
+     }
+-    const bi = try r.slotFor(b);
++    // A bulk worker may be retiring another batch while the main ring appends.
++    const bi = blk: {
++        if (r.pool) |p| p.lock();
++        defer if (r.pool) |p| p.unlock();
++        break :blk try r.slotFor(b);
++    };
+     published = true;
+     errdefer {
+         r.batches.items[bi].failed = true;
+@@ -377,10 +531,12 @@
+
+ /// A batch `b` in a free slot, its extents queued on `p` (locked): at the end, or `urgent` at the head.
+ pub fn queue(r: anytype, p: *Pool, t: *const Table, b: Batch, urgent: bool) !u32 {
++    if (p.broken) return error.EngramReadFailed;
+     try p.jobs.ensureUnusedCapacity(r.gpa, b.ext.len);
+     const bi = try r.slotFor(b);
+     const bp = &r.batches.items[bi];
+     r.stats.reads += bp.ext.len;
++    bp.pooled = true;
+     const n = bp.ext.len;
+     const at = if (urgent) p.head else p.jobs.items.len;
+     if (urgent) {
+@@ -579,9 +735,11 @@
+
+ /// Completes every accepted or queued request. Errors leave the full owner published for retry/close.
+ pub fn drain(r: *Rows, bi: u32) !void {
+-    if (r.pool) |p| {
++    if (r.batches.items[bi].pooled) {
++        const p = r.pool orelse return error.EngramReadFailed;
+         p.lock();
+         defer p.unlock();
++        if (p.bulk_min != 0) return p.waitBulk(&r.batches.items[bi].left, r.reap_ns);
+         while (r.batches.items[bi].left > 0) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
+         return;
+     }
+@@ -613,8 +771,16 @@
+
+ /// Blocks for a demanded batch's reads.
+ pub fn wait(r: *Rows, bi: u32, demand: []const u32) !void {
+-    if (r.pool) |p| {
+-        return waitPool(r, p, bi, demand);
++    if (r.batches.items[bi].pooled) {
++        const p = r.pool orelse return error.EngramReadFailed;
++        if (p.bulk_min == 0) return waitPool(r, p, bi, demand);
++        p.lock();
++        defer p.unlock();
++        p.promoteDemand(demand);
++        const b = &r.batches.items[bi];
++        try p.waitBulk(&b.left, r.reap_ns);
++        if (b.failed) return error.EngramReadFailed;
++        return;
+     }
+     while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
+     if (r.batches.items[bi].failed) return error.EngramReadFailed;
+diff --git a/zig/src/families/deepseek_v41/engram_pool.zig b/zig/src/families/deepseek_v41/engram_pool.zig
+--- a/zig/src/families/deepseek_v41/engram_pool.zig
++++ b/zig/src/families/deepseek_v41/engram_pool.zig
+@@ -14,6 +14,9 @@
+     jobs: std.ArrayList(Job) = .empty,
+     head: usize = 0,
+     stop: bool = false,
++    // Zero is the ordinary pread pool. Only speculative reads above this size use a bulk pool.
++    bulk_min: usize = 0,
++    broken: bool = false,
+     threads: []std.Thread = &.{},
+
+     pub fn lock(p: *Pool) void {
+@@ -22,6 +25,19 @@
+
+     pub fn unlock(p: *Pool) void {
+         _ = std.c.pthread_mutex_unlock(&p.mu);
++    }
++
++    /// Called under mu. A failed or timed-out ring does not transfer ownership.
++    pub fn waitBulk(p: *Pool, left: *const u32, timeout_ns: u64) !void {
++        if (left.* == 0) return;
++        var ts: std.c.timespec = undefined;
++        if (std.c.clock_gettime(.REALTIME, &ts) != 0) return error.EngramReadFailed;
++        const end = @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec)) +| timeout_ns;
++        const until: std.c.timespec = .{ .sec = @intCast(end / std.time.ns_per_s), .nsec = @intCast(end % std.time.ns_per_s) };
++        while (left.* > 0) {
++            if (p.broken) return error.EngramReadFailed;
++            if (std.c.pthread_cond_timedwait(&p.done, &p.mu, &until) != .SUCCESS and left.* != 0) return error.EngramReadFailed;
++        }
+     }
+
+     /// Under the pool lock, advance all demanded batches in waiter order before sleeping.
+diff --git a/zig/src/families/deepseek_v41/engram_recovery_test.zig b/zig/src/families/deepseek_v41/engram_recovery_test.zig
+--- a/zig/src/families/deepseek_v41/engram_recovery_test.zig
++++ b/zig/src/families/deepseek_v41/engram_recovery_test.zig
+@@ -100,3 +100,98 @@
+     for ([_]f32{ 3, 1, 2, 3 }, 0..) |value, k| for (cached[k * 32 ..][0..32]) |bits| try t.expectEqual(format.bf16(value), bits);
+     try t.expectEqual(@as(usize, 2), r.submitted);
+ }
++
++test "upstream-io: 512-extent dispatch, demand priority and short completion checks" {
++    const linux = std.os.linux;
++    var p: io.Pool = .{ .bulk_min = io.bulk_min };
++    try t.expect(!io.usePool(null, false, 513));
++    try t.expect(!io.usePool(&p, false, 512));
++    try t.expect(io.usePool(&p, false, 513));
++    try t.expect(!io.usePool(&p, true, 513));
++    p.bulk_min = 0;
++    try t.expect(io.usePool(&p, true, 1));
++    var raw: [32 * 512]u8 = undefined;
++    var jobs: [io.bulk_depth]@import("engram_pool.zig").Job = undefined;
++    var group = io.Group{ .left = 32 };
++    for (&jobs, 0..) |*j, i| {
++        j.* = .{ .fd = 0, .direct = true, .bi = @intCast(i % 2), .off = i * 512, .size = raw.len - 7, .buf = raw[i * 512 ..][0..512] };
++    }
++    const bad = linux.io_uring_cqe{ .user_data = 32, .res = 512, .flags = 0 };
++    try t.expectError(error.EngramReadFailed, group.take(&jobs, bad));
++    for (0..32) |i| {
++        const k = 31 - i;
++        const c = linux.io_uring_cqe{ .user_data = k, .res = switch (k) {
++            31 => 505,
++            12 => 511,
++            6 => -5,
++            else => 512,
++        }, .flags = 0 };
++        try group.take(&jobs, c);
++        try t.expectError(error.EngramReadFailed, group.take(&jobs, c));
++        try t.expectEqual(k != 12 and k != 6, group.ok[k]);
++        try t.expectEqual(@as(u32, @intCast(k)), group.left);
++    }
++}
++
++test "upstream-io: packed, page-only and mixed completion ownership with an injected main ring failure" {
++    const a = t.allocator;
++    for ([_]u8{ 0, 1, 2 }) |mode| {
++        var tables = [_]io.Table{try io.tableStorage(a, 0, mode != 0, .{ .layer = 1, .lo = 0, .hi = 100, .total = 100, .row_bytes = format.row_bytes }, 4096 + 26400, 16)};
++        defer {
++            tables[0].map.deinit(a);
++            a.free(tables[0].recs);
++            a.free(tables[0].ids);
++            a.free(tables[0].prev);
++            a.free(tables[0].next);
++        }
++        tables[0].sector_memory = mode == 2;
++        const lut = try a.create([65536]u16);
++        defer a.destroy(lut);
++        var p: io.Pool = .{ .bulk_min = 1 };
++        defer p.jobs.deinit(a);
++        var r = Fake{ .gpa = a, .tables = &tables, .lut = lut, .pool = &p };
++        defer r.close();
++        const bi = try r.start(0, &.{ 0, 99 }, false);
++        try t.expectEqual(@as(usize, 0), r.submitted);
++        const b = r.batches.items[bi];
++        try t.expect(b.pooled and b.left == 2);
++        try t.expectEqual(@as(usize, if (mode == 1) format.page else format.sector), b.ext[1].at);
++        try t.expectEqual(@as(usize, if (mode == 1) 8192 else 4096), b.buf.len);
++        for (p.jobs.items) |j| for (j.buf, 0..) |*v, k| {
++            v.* = @truncate(j.off + k);
++        };
++        for (b.rows, 0..) |row, k| for (b.record(k, 0), 0..) |v, j| {
++            try t.expectEqual(@as(u8, @truncate(format.header_bytes + row * format.row_bytes + j)), v);
++        };
++        try t.expectError(error.Injected, r.start(0, &.{50}, true));
++        try t.expectEqual(@as(usize, 1), r.submitted);
++        try t.expectError(error.DrainFailed, io.recover(&r));
++        r.fail_drain = false;
++        try io.recover(&r);
++        try t.expect(!tables[0].map.contains(50) and tables[0].map.contains(99));
++        try t.expectEqual(@as(u32, 2), r.batches.items[bi].left);
++        p.lock();
++        const early = io.completeJobs(&r, p.jobs.items[1..2], &.{false});
++        p.unlock();
++        try t.expect(!early and r.batches.items[bi].failed);
++        try io.recover(&r);
++        try t.expect(r.batches.items[bi].in_use and r.batches.items[bi].left == 1);
++        p.lock();
++        const last = io.completeJobs(&r, p.jobs.items[0..1], &.{true});
++        p.unlock();
++        try t.expect(last and r.batches.items[bi].failed);
++        r.settle(null);
++        try t.expect(!r.batches.items[bi].in_use and !tables[0].map.contains(99));
++    }
++}
++
++test "upstream-io: a worker fault retains outstanding buffers until the owner can prove completion" {
++    var p: io.Pool = .{ .broken = true, .bulk_min = 512 };
++    var left: u32 = 1;
++    p.lock();
++    defer p.unlock();
++    try t.expectError(error.EngramReadFailed, p.waitBulk(&left, 1000));
++    try t.expectEqual(@as(u32, 1), left);
++    left = 0;
++    try p.waitBulk(&left, 1000);
++}
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -98,6 +98,7 @@
+         r.reap_batch = try reapBatchEnv();
+         r.dedup = try dedupEnv();
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
++        const bulk = try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_BULK", 0);
+         const uring_off = !try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_URING", true);
+         r.ring = (if (uring_off) error.PermissionDenied else initRing()) catch |e| blk: {
+             if ((try aioEnv())) {
+@@ -114,6 +115,16 @@
+             } else if (!quiet) std.log.scoped(.dsv41).warn("engram: no io_uring ({t}) and TF_DSV41_ENGRAM_QD=0; rows are read when a window needs them", .{e});
+             break :blk null;
+         };
++        if (bulk != 0 and r.ring != null) {
++            errdefer if (r.ring) |*g| g.deinit();
++            const scratch = try gpa.alignedAlloc(u8, .fromByteUnits(page), page);
++            defer gpa.free(scratch);
++            for (r.tables) |*t| if (t.direct) {
++                t.sector_memory = engram_io.sectorMemory(t.fd, scratch);
++            };
++            try engram_io.startBulk(r, bulk, engram_io.bulk_min);
++            if (!quiet) std.log.scoped(.dsv41).info("engram: {d} bulk readers for read-ahead above {d} extents", .{ bulk, engram_io.bulk_min });
++        } else if (bulk != 0 and !quiet) std.log.scoped(.dsv41).warn("ENGRAM_BULK inactive without io_uring", .{});
+         return r;
+     }
+
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 184, 99, 42, 70 }, counts);
++    try t.expectEqual([4]usize{ 184, 100, 42, 70 }, counts);
++    for ([_][]const u8{ "0", "1", "64" }) |raw| try check("TF_DSV41_ENGRAM_BULK", raw, true);
++    for ([_][]const u8{ "-1", "65", "1.5" }) |raw| try check("TF_DSV41_ENGRAM_BULK", raw, false);
+     for ([_][]const u8{ "0", "off", "1", "stream", "all" }) |raw| try check("TF_DSV41_PF_SEARCH_SPLIT", raw, true);
+     for ([_][]const u8{ "2", "both", "Stream" }) |raw| try check("TF_DSV41_PF_SEARCH_SPLIT", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_ROUTER_SPLIT", raw, true);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -75,6 +75,7 @@
+     .{ .name = "TF_DSV41_L2PF_F_MB", .scope = .dsv41, .kind = .positive_real, .max = 128, .trim = " \t", .forms = "a finite number above 0 up to 128 MiB (unset inherits L2PF_MB)" },
+     .{ .name = "TF_DSV41_BUS_PIECES", .scope = .dsv41, .kind = .u32, .min = 0, .max = 64, .forms = "0..64 (default 0)" },
+     .{ .name = "TF_DSV41_BUS_LEAD_US", .scope = .dsv41, .kind = .u32, .min = 0, .max = 63, .forms = "0..63 (default 0)" },
++    .{ .name = "TF_DSV41_ENGRAM_BULK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 64, .forms = "0..64 (default 0)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

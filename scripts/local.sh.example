@@ -83,3 +83,11 @@ FABRIC_PEER=10.0.0.2
 
 # Optional: disable vision sidecar
 # VISION=0
+
+# Optional v1.8.0 runtime trials (all off by default; zero env overhead when unset):
+# THINKINGLESS_PATH=/path/to/wsp_adapter.safetensors  # 0312 opt-in WSP/PEFT steering (@maybegrim, PR #4)
+# THINKINGLESS_SCALE=1.0
+# PF_SEARCH_SPLIT=all                                 # 0313 TP2 prefill search row split (KV_SPLIT=0; @volfco, Mia #376)
+# PF_ROUTER_SPLIT=1                                   # 0313 TP2 prefill router row split (KV_SPLIT=0; @volfco, Mia #376)
+# ENGRAM_BULK=16                                      # 0314 0..64 sector-packed io_uring Engram read-ahead threads (@totallyareaa, Mia #380)
+# PF_IX=1                                             # 0315 standalone CUDA prefill index kernel (STREAM_RB=2, PSH>=7; @totallyareaa, Mia #380)

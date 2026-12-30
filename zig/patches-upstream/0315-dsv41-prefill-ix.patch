@@ -1,0 +1,723 @@
+Subject: [PATCH] ArcFlash 0315 Optional native streaming RB2 index selection and key comparison for TensorFold 1ce28b9630b8
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #380 by @totallyareaa (0140 PF_IX only). Retain the Triton fallback and production merge. Off by default.
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -666,3 +666,5 @@
+     __shared__ __align__(128) int window[20 * dsv41_attn::PF_KT + 32];
+     dsv41_attn::pf_pipe_body<6, 2>(a, window);
+ }
++
++#include "ix_pf.cuh"
+diff --git a/zig/kernels/cuda/deepseek_v41/ix_pf.cuh b/zig/kernels/cuda/deepseek_v41/ix_pf.cuh
+new file mode 100644
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/ix_pf.cuh
+@@ -0,0 +1,240 @@
++// CSA2's streaming index top-k for prefill in CUDA: _stream_rb2's function (stream_rb.py), 8 rows a CTA, a warp a row.
++// A key tile (128 keys) is copied and dequantized once for the 8 rows: while tile t is scored, t + 1 is dequantized and
++// t + 2 is on its way.
++// Same scores bit for bit: MMA step k takes dims {4 c, 4 c + 1, 4 c + 16, 4 c + 17} + 2 (k & 1) + 32 (k >> 1) for lane
++// column c; the heads fold as fma(x_i, w_i, x_{i+8} w_{i+8}), then i ^ 4, ^ 2, ^ 1, then heads 0-15 + 16-31. The keys
++// are unique, so a split's K best are one set whatever the order they were found in; BUF holds that set, unordered (and the split's candidates while it runs).
++#pragma once
++#include <cstdint>
++#include <cuda_runtime.h>
++
++namespace ix_pf {
++constexpr int D = 128, H = 32, KT = 128, RB = 8, NT = RB * 32, REC = D + 4, KP = D / 2, K = 512, CAP = 2 * K;
++constexpr long long NONE = (long long)0x8000000000000000ull;
++
++struct Args {
++    const uint16_t* q; const float* w; long long ws;   // [R, 32, 128] bf16, [R, ws] fp32
++    const uint8_t* ik; const int* pos; const int* pt;  // 132-byte records (e4m3, fp32 scale), 2^psh a page, psh >= 7
++    long long* buf;                                    // [R, ns, CAP]
++    int R, ns, ratio, split, psh;
++};
++struct Sm {
++    uint32_t kv[2][KT][KP];                            // bf16 pairs in MMA order, key j rotated 4 (j & 7) words: 8 keys spread over the banks
++    uint32_t raw[2][KT * REC / 4];
++};
++
++#define IX_FI __device__ __forceinline__
++IX_FI uint32_t sa(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
++IX_FI void mma(float (&c)[4], const uint32_t (&a)[4], uint2 b) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
++        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
++}
++// two e4m3 bytes (the low half of v) times the record's scale, each rounded once to bf16
++IX_FI uint32_t deq(uint32_t v, float sc) {
++    uint32_t h, d;
++    float a, b;
++    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((unsigned short)v));
++    asm("cvt.f32.f16 %0, %1;" : "=f"(a) : "h"((unsigned short)h));
++    asm("cvt.f32.f16 %0, %1;" : "=f"(b) : "h"((unsigned short)(h >> 16)));
++    a *= sc; b *= sc;
++    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(b), "f"(a));
++    return d;
++}
++IX_FI void fetch(const Args& a, uint32_t* raw, int t0) {
++    const long long row = ((long long)__ldg(a.pt + (t0 >> a.psh)) << a.psh) + (t0 & ((1 << a.psh) - 1));
++    const uint8_t* g = a.ik + row * REC;
++    #pragma unroll
++    for (int i = 0; i < 5; ++i) {
++        const int u = threadIdx.x + i * NT;
++        if (u < KT * REC / 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sa(raw + u * 4)), "l"(g + u * 16) : "memory");
++    }
++    asm volatile("cp.async.commit_group;" ::: "memory");
++}
++// Keeps the K largest of the unique keys c[0, n), K < n <= CAP; returns the K-th. A bit search from the first bit in which
++// the keys differ, on the score words alone until they no longer separate K keys (equal scores).
++IX_FI long long compact(long long* c, int n, int lane) {
++    constexpr int M = CAP / 32;
++    uint32_t h[M], l[M], lo = ~0u, hi = 0;                               // unsigned images; 0: empty (NONE's)
++    #pragma unroll
++    for (int i = 0; i < M; ++i) {
++        const int j = lane + 32 * i;
++        const uint2 v = j < n ? *(const uint2*)(c + j) : make_uint2(0u, 0x80000000u);
++        h[i] = v.y ^ 0x80000000u; l[i] = v.x;
++        hi = max(hi, h[i]);
++        if (j < n) lo = min(lo, h[i]);
++    }
++    hi = __reduce_max_sync(~0u, hi); lo = __reduce_min_sync(~0u, lo);
++    // th: the largest score word with at least K keys at or above it
++    int b = 31 - __clz((hi ^ lo) | 1), k = n;
++    uint32_t th = hi == lo ? hi : hi & ~((2u << b) - 1);
++    if (hi != lo)
++        for (; b >= 0; --b) {
++            const uint32_t t = th | 1u << b;
++            int q = 0;
++            #pragma unroll
++            for (int i = 0; i < M; ++i) q += h[i] >= t;
++            q = __reduce_add_sync(~0u, q);
++            if (q >= K) { th = t; k = q; }
++            if (q == K) break;
++        }
++    uint32_t tl = 0;                                                     // k > K: the same search in th's position words
++    if (k != K)
++        for (int e = 31; e >= 0; --e) {
++            const uint32_t t = tl | 1u << e;
++            int q = 0;
++            #pragma unroll
++            for (int i = 0; i < M; ++i) q += h[i] > th || (h[i] == th && l[i] >= t);
++            q = __reduce_add_sync(~0u, q);
++            if (q >= K) tl = t;
++            if (q == K) break;
++        }
++    unsigned long long kth = ~0ull;
++    int at = 0;
++    __syncwarp();
++    #pragma unroll
++    for (int i = 0; i < M; ++i) {
++        const bool keep = h[i] > th || (h[i] == th && l[i] >= tl);
++        const unsigned m = __ballot_sync(~0u, keep);
++        if (keep) {
++            const unsigned long long u = (unsigned long long)h[i] << 32 | l[i];
++            kth = min(kth, u);
++            c[at + __popc(m & ((1u << lane) - 1))] = (long long)(u ^ 0x8000000000000000ull);
++        }
++        at += __popc(m);
++    }
++    __syncwarp();
++    const uint32_t kh = __reduce_min_sync(~0u, (uint32_t)(kth >> 32)), kl = __reduce_min_sync(~0u, (uint32_t)(kth >> 32) == kh ? (uint32_t)kth : ~0u);
++    return (long long)(((unsigned long long)kh << 32 | kl) ^ 0x8000000000000000ull);
++}
++
++static_assert(sizeof(Args) == 80 && sizeof(Sm) == 99328, "kernels_ops.zig's IxPf");
++
++extern "C" __global__ void __launch_bounds__(NT, 1) dsv41_ix_pf(const Args a) {
++    extern __shared__ __align__(16) unsigned char sm_[];
++    Sm* s = (Sm*)sm_;
++    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, col = lane & 3;
++    const int r0 = blockIdx.x * RB, r = r0 + w, c = blockIdx.y, lo = c * a.split;
++    const int q0 = __ldg(a.pos), last = min(r0 + RB, a.R) - 1;
++    const int h = r < a.R ? min(lo + a.split, (q0 + r + 1) / a.ratio) : lo, hi = min(lo + a.split, (q0 + last + 1) / a.ratio);
++    long long* cand = r < a.R ? a.buf + ((long long)r * a.ns + c) * CAP : a.buf;          // rows past R see no key: never touched
++
++    uint32_t qa[2][8][4];                              // heads 16 m + g and + 8
++    float wt[2][2];
++    #pragma unroll
++    for (int m = 0; m < 2; ++m) {
++        const int rr = min(r, a.R - 1);
++        const uint32_t* q = (const uint32_t*)(a.q + ((size_t)rr * H + m * 16 + g) * D);
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            const int x = (k >> 1) * 16 + col * 2 + (k & 1);
++            qa[m][k][0] = __ldg(q + x);     qa[m][k][1] = __ldg(q + 8 * (D / 2) + x);
++            qa[m][k][2] = __ldg(q + x + 8); qa[m][k][3] = __ldg(q + 8 * (D / 2) + x + 8);
++        }
++        wt[m][0] = __ldg(a.w + rr * a.ws + m * 16 + g) * 0.17677669529663687f;       // 1 / sqrt(32)
++        wt[m][1] = __ldg(a.w + rr * a.ws + m * 16 + g + 8) * 0.17677669529663687f;
++    }
++    int n = 0;
++    long long thr = NONE;
++    const int nt = hi > lo ? (hi - lo + KT - 1) / KT : 0, dk = lane + 32 * (w >> 1), dh = w & 1;
++    if (nt) fetch(a, s->raw[0], lo);
++    #pragma unroll 1
++    for (int t = -1; t < nt; ++t) {
++        const bool more = t + 1 < nt;
++        const int t0 = lo + t * KT;
++        const uint32_t (*kv)[KP] = s->kv[t & 1];
++        if (more) asm volatile("cp.async.wait_group 0;" ::: "memory");
++        __syncthreads();                               // tile t is dequantized, tile t + 1 staged, tile t - 1 read by every row
++        if (more) {
++            if (t + 2 < nt) fetch(a, s->raw[t & 1], t0 + 2 * KT);
++            // tile t + 1 out of raw: 64 dims of one key a thread
++            const uint32_t* rw = s->raw[(t + 1) & 1] + dk * (REC / 4);
++            const float sc = __uint_as_float(rw[D / 4]);
++            uint32_t* d = s->kv[(t + 1) & 1][dk];
++            #pragma unroll
++            for (int i = 0; i < 2; ++i) {              // 32 dims: MMA steps 2 i, 2 i + 1
++                uint32_t y[8];
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) y[j] = rw[dh * 16 + i * 8 + j];
++                #pragma unroll
++                for (int k = 0; k < 2; ++k)
++                    #pragma unroll
++                    for (int p = 0; p < 4; p += 2)
++                        *(uint4*)(d + ((dh * 32 + i * 16 + k * 8 + p * 2 + (dk & 7) * 4) & (KP - 1))) = make_uint4(deq(y[p] >> (16 * k), sc), deq(y[p + 4] >> (16 * k), sc),
++                                                                          deq(y[p + 1] >> (16 * k), sc), deq(y[p + 5] >> (16 * k), sc));
++            }
++        }
++        if (t >= 0) {
++            int key[4]; float sv[4];
++            #pragma unroll
++            for (int hf = 0; hf < 2; ++hf) {           // 64 keys at a time
++                float x[2][8][4] = {};
++                if (t0 + hf * 64 < h) {
++                    #pragma unroll
++                    for (int k = 0; k < 8; ++k)
++                        #pragma unroll
++                        for (int b = 0; b < 8; ++b) {
++                            const uint2 kb = *(const uint2*)&kv[hf * 64 + b * 8 + g][(k * 8 + col * 2 + g * 4) & (KP - 1)];
++                            mma(x[0][b], qa[0][k], kb);
++                            mma(x[1][b], qa[1][k], kb);
++                        }
++                }
++                float z[2][16];
++                #pragma unroll
++                for (int m = 0; m < 2; ++m)
++                    #pragma unroll
++                    for (int b = 0; b < 8; ++b)
++                        #pragma unroll
++                        for (int u = 0; u < 2; ++u) {
++                            const float p = fmaxf(x[m][b][u] * 0.08838834764831845f, 0.f), v = fmaxf(x[m][b][u + 2] * 0.08838834764831845f, 0.f);
++                            z[m][b * 2 + u] = __fmaf_rn(p, wt[m][0], v * wt[m][1]);
++                        }
++                // heads i ^ 4, ^ 2, ^ 1: each step halves the keys a lane keeps
++                #pragma unroll
++                for (int m = 0; m < 2; ++m)
++                    #pragma unroll
++                    for (int e = 0; e < 3; ++e) {
++                        const int half = 8 >> e, o = 16 >> e;
++                        const bool up = lane & o;
++                        #pragma unroll
++                        for (int i = 0; i < half; ++i) {
++                            const float mine = up ? z[m][i + half] : z[m][i], send = up ? z[m][i] : z[m][i + half];
++                            z[m][i] = mine + __shfl_xor_sync(~0u, send, o);
++                        }
++                    }
++                const int b0 = (lane & 16 ? 4 : 0) + (lane & 8 ? 2 : 0) + (lane & 4 ? 1 : 0);
++                #pragma unroll
++                for (int u = 0; u < 2; ++u) { sv[hf * 2 + u] = z[0][u] + z[1][u]; key[hf * 2 + u] = t0 + hf * 64 + b0 * 8 + col * 2 + u; }
++            }
++            long long ky[4];
++            int cnt = 0;
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                int b = __float_as_int(sv[i]);
++                if (sv[i] == 0.f) b = 0;
++                if (sv[i] != sv[i]) b = 0x7fc00000;
++                if (b < 0) b ^= 0x7fffffff;
++                ky[i] = key[i] < h ? (long long)(((unsigned long long)(uint32_t)b << 32) | (uint32_t)(0x7fffffff - key[i])) : NONE;
++                cnt += ky[i] > thr;
++            }
++            cnt = __reduce_add_sync(~0u, cnt);
++            if (cnt) {
++                if (n + cnt > CAP) { thr = compact(cand, n, lane); n = K; }
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const bool k = ky[i] > thr;
++                    const unsigned m = __ballot_sync(~0u, k);
++                    if (k) cand[n + __popc(m & ((1u << lane) - 1))] = ky[i];
++                    n += __popc(m);
++                }
++                __syncwarp();
++            }
++        }
++    }
++    if (r >= a.R) return;
++    if (n > K) { compact(cand, n, lane); n = K; }
++    __syncwarp();
++    #pragma unroll
++    for (int i = 0; i < K / 32; ++i) if (lane + 32 * i >= n) cand[lane + 32 * i] = NONE;
++}
++}  // namespace ix_pf
++#undef IX_FI
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -56,6 +56,7 @@
+     pending("dsv41_x3pf", "_ZN10dsv41_x3pf9pf_kernelILi2ELi4ELi4ELi2ELi16EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", 128, 0, 1, false),
+     pending("dsv41_x3pf", "_ZN10dsv41_x3pf9pf_kernelILi2ELi8ELi2ELi2ELi16EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", 128, 0, 1, false),
+     // ArcFlash v1.4.0 kernels
++    pending("dsv41_attn", "dsv41_ix_pf", 256, 99328, 1, true),
+     pending("dsv41_attn", "tf_dsv41_attn_pf_comp_qk1", 256, 88832, 1, true),
+     pending("dsv41_attn", "tf_dsv41_attn_pf_comp_qk2", 256, 88832, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_packed", 512, 87296, 1, true),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -132,6 +132,7 @@
+     var ops = try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144);
+     if (ops.lowrank_add_bf16 != null or ops.gather_rows_bf16 != null) return error.UnexpectedWsp;
+     ops.installWsp(m[23], true, true);
++    ops.installIx(m[7], 262144);
+     if (ops.shared16_dual != null) return error.UnexpectedDual;
+     try ops.chooseDual(m[15], 262144, true, true);
+     if (ops.ds_head2_wide24x3 != null or ops.ds_head2_wide40x3 != null) return error.UnexpectedWideHead;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -13,6 +13,7 @@
+     for (f.attn) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
+     const split_ps = [_]u32{ 1, 2, 4 };
+     for (f.attn_split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(split_ps[pi]), split_ps[pi]);
++    if (f.ix_pf) |fun| note(fun, 256, o.IxPf.smem, 1);
+     if (f.attn_part) |s| for (s.one) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
+     if (f.attn_part) |s| for (s.split, 0..) |row, pi| for (row) |fun| note(fun, o.attn.NT, o.attn.splitSmem(split_ps[pi]), split_ps[pi]);
+     note(f.topk, o.topk.NT, o.topk.smem(o.topk.MAXEPT), o.topk.MAXCL);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -240,6 +240,11 @@
+         var load_cache = @import("core").checkpoint.cache.Load.begin(io, world > 1);
+         defer load_cache.deinit();
+         try @import("session_protocol.zig").preflight(&m.session.plan);
++        if (try @import("sys").environment.read(bool, "TF_DSV41_PF_IX", false)) {
++            const present = m.kernels.ops.ix_pf != null;
++            try @import("session_protocol.zig").agreeIx(&m.session.plan, present);
++            if (m.tcfg.rank == 0) std.log.scoped(.dsv41).info("PF_IX: CUDA available={any}, only STREAM_RB=2 paged FP8 calls qualify", .{present});
++        }
+         const tile_drafts = try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TOPK", false);
+         const parallel_choice = try @import("sys").environment.read(u8, "TF_DSV41_CHOOSE", 0) == 1;
+         if (tile_drafts or parallel_choice) {
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -23,6 +23,7 @@
+     _ = @import("l2pf.zig");
+     _ = @import("thinkingless.zig");
+     _ = @import("pf_split.zig");
++    _ = @import("ix_pf.zig");
+     _ = @import("launch_bounds_test.zig");
+     _ = @import("front_split_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 184, 100, 42, 70 }, counts);
++    try t.expectEqual([4]usize{ 185, 100, 42, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_IX", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_PF_IX", raw, false);
+     for ([_][]const u8{ "0", "1", "64" }) |raw| try check("TF_DSV41_ENGRAM_BULK", raw, true);
+     for ([_][]const u8{ "-1", "65", "1.5" }) |raw| try check("TF_DSV41_ENGRAM_BULK", raw, false);
+     for ([_][]const u8{ "0", "off", "1", "stream", "all" }) |raw| try check("TF_DSV41_PF_SEARCH_SPLIT", raw, true);
+diff --git a/zig/src/families/deepseek_v41/ix_pf.zig b/zig/src/families/deepseek_v41/ix_pf.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/ix_pf.zig
+@@ -0,0 +1,97 @@
++//! TF_DSV41_PF_IX=1: a `_stream_rb2` launch (the prefill index's streaming top-k) as kernels/cuda/deepseek_v41/ix_pf.cuh.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const calls = @import("block_calls.zig");
++const run_ = @import("run.zig");
++const IxPf = @import("dsv41_kernels").ops.IxPf;
++
++fn arg(c: *const calls.Call, name: []const u8) !calls.Arg {
++    for (c.args) |x| if (std.mem.eql(u8, x.name, name)) return x.arg;
++    return error.MissingArgument;
++}
++fn int(c: *const calls.Call, name: []const u8) !i64 {
++    return switch (try arg(c, name)) {
++        .i => |v| v,
++        .b => |v| @intFromBool(v),
++        else => error.BadArgument,
++    };
++}
++fn ptr(r: *const run_.Runner, c: *const calls.Call, name: []const u8) !u64 {
++    return switch (try arg(c, name)) {
++        .t, .opaque_table => |t| r.tensorAddr(t),
++        .none => 0,
++        else => error.BadArgument,
++    };
++}
++
++/// What the kernel is written for (its constants: 32 heads of 128, top 512, FP8 keys); anything else stays on Triton.
++pub fn takes(a: IxPf.Args, heads: i64, dim: i64, k: i64, cap: i64, fp8: bool) bool {
++    if (heads != 32 or dim != 128 or k != 512 or cap != 1024 or !fp8) return false;
++    // a 128-key tile lies in one page
++    if (a.psh < 7 or a.psh > 30 or a.pt == 0 or a.ik % 16 != 0) return false;
++    if (a.q == 0 or a.w == 0 or a.pos == 0 or a.ik == 0 or a.buf == 0 or a.ws != 32) return false;
++    if (a.q % 4 != 0 or a.w % 4 != 0 or a.pos % 4 != 0 or a.pt % 4 != 0 or a.buf % 8 != 0) return false;
++    return a.R > 0 and a.R <= 16384 and a.ns > 0 and a.ns <= 65535 and a.ratio == 2 and a.split == @import("longpf.zig").split_keys;
++}
++
++/// Launches `c` on the CUDA core; false: not a `_stream_rb2` call, the setting off, or a shape it does not take.
++pub fn run(r: *const run_.Runner, stream: cuda.Stream, c: *const calls.Call) !bool {
++    if (!std.mem.eql(u8, c.name, "_stream_rb2")) return false;
++    const buf = try arg(c, "BUF");
++    if (buf != .t or buf.t.dt != .i64 or buf.t.shape.len != 3 or buf.t.shape[2] != 1024 or
++        buf.t.stride[2] != 1 or buf.t.stride[1] != 1024 or buf.t.stride[0] != 1024 * buf.t.shape[1] or
++        buf.t.shape[0] != try int(c, "R") or buf.t.shape[1] != try int(c, "nsplit")) return false;
++    const a: IxPf.Args = .{
++        .q = try ptr(r, c, "QI"),
++        .w = try ptr(r, c, "W"),
++        .ws = try int(c, "w_stride"),
++        .ik = try ptr(r, c, "IK"),
++        .pos = try ptr(r, c, "POS"),
++        .pt = try ptr(r, c, "PT"),
++        .buf = try ptr(r, c, "BUF"),
++        .R = @intCast(try int(c, "R")),
++        .ns = @intCast(try int(c, "nsplit")),
++        .ratio = @intCast(try int(c, "RATIO")),
++        .split = @intCast(try int(c, "SPLIT")),
++        .psh = @intCast(try int(c, "PSH")),
++    };
++    if (!takes(a, try int(c, "H"), try int(c, "D"), try int(c, "K"), try int(c, "CAP"), try int(c, "KFP8") != 0)) {
++        return false;
++    }
++    return r.kernels.others(stream).ixPf(a);
++}
++
++test "ix pf: only the shapes the kernel is written for" {
++    var a = std.mem.zeroes(IxPf.Args);
++    a.q = 16;
++    a.w = 32;
++    a.ws = 32;
++    a.pos = 48;
++    a.buf = 80;
++    a.R = 2048;
++    a.ns = 8;
++    a.ratio = 2;
++    a.split = 16384;
++    a.psh = 7;
++    a.pt = 64;
++    a.ik = 1 << 20;
++    try std.testing.expect(takes(a, 32, 128, 512, 1024, true));
++    try std.testing.expect(!takes(a, 32, 128, 2048, 4096, true));
++    try std.testing.expect(!takes(a, 32, 128, 512, 1024, false));
++    var b = a;
++    b.psh = 0; // contiguous keys: no page table
++    try std.testing.expect(!takes(b, 32, 128, 512, 1024, true));
++    b = a;
++    for ([_]c_int{ 1, 3, 63, 300, 2047, 2048, 8064, 16256 }) |rows| {
++        b.R = rows;
++        try std.testing.expect(takes(b, 32, 128, 512, 1024, true));
++    }
++    inline for (.{ "q", "w", "pos", "pt", "ik", "buf", "R", "ratio", "split", "ws", "psh", "ns" }) |name| {
++        var invalid = a;
++        @field(invalid, name) = 0;
++        try std.testing.expect(!takes(invalid, 32, 128, 512, 1024, true));
++    }
++    b.ik += 4;
++    try std.testing.expect(!takes(b, 32, 128, 512, 1024, true));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -162,6 +162,8 @@
+         const wsp_steer = std.mem.trim(u8, wsp_env.get(.{}, "TF_DSV41_THINKINGLESS_PATH") orelse "", " \t\r\n").len != 0;
+         const wsp_collect = std.mem.trim(u8, wsp_env.get(.{}, "TF_DSV41_THINKINGLESS_CAPTURE_DIR") orelse "", " \t\r\n").len != 0;
+         if (wsp_steer or wsp_collect) k.ops.installWsp(m[23], wsp_steer, wsp_collect);
++        if (try @import("sys").environment.read(bool, "TF_DSV41_PF_IX", false) and
++            try @import("sys").environment.read(u32, "TF_DSV41_STREAM_RB", 0) == 2) k.ops.installIx(m[7], optin);
+         k.ops.pf_mhc_stores = try @import("sys").environment.read(bool, "TF_DSV41_PF_MHC_STORES", false);
+         if (try @import("sys").environment.value(bool, "TF_DSV41_SHARED16_DUAL", env("TF_DSV41_SHARED16_DUAL"), false)) {
+             const combine = try @import("sys").environment.value(bool, "TF_DSV41_SHARED16_COMBINE", env("TF_DSV41_SHARED16_COMBINE"), false);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -39,6 +39,17 @@
+
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+
++/// ix_pf.cuh (TF_DSV41_PF_IX): the prefill index's streaming top-k, 8 rows a CTA.
++pub const IxPf = struct {
++    pub const symbol = "dsv41_ix_pf";
++    pub const smem: u32 = 99328; // sizeof(ix_pf::Sm)
++    pub const rows = 8;
++    pub const Args = extern struct { q: u64, w: u64, ws: i64, ik: u64, pos: u64, pt: u64, buf: u64, R: c_int, ns: c_int, ratio: c_int, split: c_int, psh: c_int };
++    comptime {
++        std.debug.assert(@sizeOf(Args) == 80);
++    }
++};
++
+ pub const Functions = struct {
+     /// TF_DSV41_PACK12's twins, once pack12_load.zig has made them
+     pack12: ?*const @import("pack12.zig").Set = null,
+@@ -46,6 +57,7 @@
+     attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
+     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+     attn_part: ?@import("kernels_attn_part.zig").Set = null,
++    ix_pf: ?cuda.Function = null,
+     attn_rot: ?@import("kernels_attn_rot.zig").Rot = null, // TF_DSV41_ROT_FOLD bit 1 (Kernels.load, with the knob)
+     attn_wr: ?@import("kernels_attn_wr.zig").Set = null, // TF_DSV41_ATTN_WRITE (Kernels.load, with the knob)
+     attn_few: ?@import("kernels_attn_wr.zig").few.Set = null, // TF_DSV41_ATTN_WRITE_FEW (Kernels.load, with the knob)
+@@ -137,6 +149,13 @@
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+
+     /// This switch is explicit. Both ranks must have both scans and the scratch budget.
++    pub fn installIx(f: *Functions, m: cuda.Module, optin: u32) void {
++        f.ix_pf = null;
++        if (optin < IxPf.smem) return;
++        const fun = m.function(IxPf.symbol) catch return;
++        if (fitShared(fun, IxPf.symbol, IxPf.smem, optin) catch false) f.ix_pf = fun;
++    }
++
+     pub fn installWsp(f: *Functions, m_glue: cuda.Module, wsp_steer: bool, wsp_collect: bool) void {
+         f.lowrank_add_bf16 = if (wsp_steer) m_glue.function("dsv41_lowrank_add_bf16") catch null else null;
+         f.lowrank_add_f32 = if (wsp_steer) m_glue.function("dsv41_lowrank_add_f32") catch null else null;
+@@ -182,6 +201,7 @@
+             if (!try fitShared(f.attn_split[pi][i], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
+         };
+         f.attn_part = try @import("kernels_attn_part.zig").load(m_attn, optin);
++        f.ix_pf = null;
+         f.topk = try m_topk.function(topk.symbol);
+         if (!try fitShared(f.topk, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+         f.topk_b = try m_topk_b.function(topk.symbol_b);
+@@ -522,6 +542,14 @@
+     /// dsv41_rg_route_cuda: GEMV (widened on high-SM GPUs) plus parallel select/group when resolved.
+     pub const route = @import("router_gemv_ops.zig").route;
+
++    pub fn ixPf(o: Ops, a: IxPf.Args) !bool {
++        const f = o.f.ix_pf orelse return false;
++        var args: cuda.Args = .{};
++        args.add(a);
++        try o.go(f, .{ (@as(usize, @intCast(a.R)) + IxPf.rows - 1) / IxPf.rows, @intCast(a.ns), 1 }, 256, IxPf.smem, null, &args);
++        return true;
++    }
++
+     pub const ixWp = @import("kernels_rg_tc.zig").ixWp;
+
+     /// pfdense.cpp gemm: out [M, N] = xh [M, K] (rotated, fp16) through the trellis decoded in the kernel.
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -344,6 +344,7 @@
+         defer arena.deinit();
+         const a = arena.allocator();
+         if (c.triton) {
++            if (r.kernels.ops.ix_pf != null and try @import("ix_pf.zig").run(r, stream, c)) return;
+             var mine: std.ArrayList(cuda.aot.Spec) = .empty;
+             for (r.triton.variants) |v| if (std.mem.eql(u8, v.spec.@"fn", c.name)) try mine.append(a, v.spec);
+             const sp = try tc.split(a, c, mine.items, .{ .ctx = @constCast(r), .of = addrOf });
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -83,7 +83,13 @@
+     wire = withSetting(wire, 61, @intFromBool(use_wsp or capture_wsp));
+     const row_split = try @import("pf_split.zig").read();
+     wire = withSetting(wire, 62, @intFromBool(row_split.any()));
++    const ix = try env.read(bool, "TF_DSV41_PF_IX", false);
++    wire = withSetting(wire, 63, @intFromBool(ix));
+     try agree(plan, fitted.protocol(wire));
++    if (ix) try agree(plan, settingsWire(&trialRaw, 315, &.{
++        "TF_DSV41_STREAM_RB",      "TF_DSV41_STREAM_LAYOUT", "TF_DSV41_ATTN_PF_CUDA", "TF_DSV41_KV_SPLIT",
++        "TF_DSV41_INDEX_TP_SHARD", "TF_DSV41_IDX_SPLIT",     "TF_DSV41_POOL_TOKENS",  "TF_DSV41_INDEX_BUDGET_MIB",
++    }));
+     if (row_split.any()) try agree(plan, settingsWire(&trialRaw, 313, &.{
+         "TF_DSV41_PF_ROUTER_SPLIT",
+         "TF_DSV41_PF_SEARCH_SPLIT",
+@@ -408,6 +414,10 @@
+     for (0..2) |i| try agree(plan, @bitCast(value[16 * i ..][0..16].*));
+ }
+
++pub fn agreeIx(plan: *tp.planlink.PlanLink, ready: bool) !void {
++    try agree(plan, .{ 0x4453563449585031, @intFromBool(ready) });
++}
++
+ pub fn agreeSampling(plan: *tp.planlink.PlanLink, ready: bool) !void {
+     try agree(plan, .{ 0x44535634_53504c31, @intFromBool(ready) });
+     if (!ready) return error.SamplingKernelsUnavailable;
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -76,6 +76,7 @@
+     .{ .name = "TF_DSV41_BUS_PIECES", .scope = .dsv41, .kind = .u32, .min = 0, .max = 64, .forms = "0..64 (default 0)" },
+     .{ .name = "TF_DSV41_BUS_LEAD_US", .scope = .dsv41, .kind = .u32, .min = 0, .max = 63, .forms = "0..63 (default 0)" },
+     .{ .name = "TF_DSV41_ENGRAM_BULK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 64, .forms = "0..64 (default 0)" },
++    .{ .name = "TF_DSV41_PF_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+diff --git a/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig b/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig
+--- a/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig
++++ b/zig/tests/cuda/deepseek_v41/stream_rb_bench.zig
+@@ -2,6 +2,7 @@
+
+ const std = @import("std");
+ const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
+ const check = @import("../check.zig");
+
+ const aot = cuda.aot;
+@@ -137,11 +138,43 @@
+     };
+     if (first) |f| {
+         const o = (f[0] * @as(usize, @intCast(ns)) + f[1]) * CAP + f[2];
+-        std.debug.print("  bits {s}: FAIL ({d} row/splits differ; first row {d} split {d} slot {d}: {d} vs _stream {d})\n", .{ name, bad, f[0], f[1], f[2], got[o], want[o] });
++        std.debug.print("  bits {s}: FAIL ({d} row/splits differ; first row {d} split {d} slot {d}: {d} vs reference {d})\n", .{ name, bad, f[0], f[1], f[2], got[o], want[o] });
+         return false;
+     }
+     std.debug.print("  bits {s}: PASS\n", .{name});
+     return true;
++}
++
++/// Compare the unordered first K packed keys including score bits, ties and padding.
++/// Every row and every split must match. Skip is a failed qualification.
++fn checkIx(c: *const Case, a: std.mem.Allocator, k: *const dk.Kernels, bref: cuda.DeviceBuffer, brb: cuda.DeviceBuffer, want: []i64, got: []i64) !void {
++    if (!try once(c, a, 2, bref, 0xA5, want)) return error.MissingTritonVariant;
++    const args = dk.ops.IxPf.Args{
++        .q = c.qi,
++        .w = c.w,
++        .ws = H,
++        .ik = c.ik,
++        .pos = c.pos,
++        .pt = c.pt,
++        .buf = brb.ptr,
++        .R = @intCast(c.rows),
++        .ns = @intCast(c.ns),
++        .ratio = RATIO,
++        .split = SPLIT,
++        .psh = PSH,
++    };
++    for ([_]u8{ 0x5A, 0xFF }) |poison| {
++        try brb.fill8(poison, c.stream.handle);
++        if (!try k.others(c.stream).ixPf(args)) return error.IxUnavailable;
++        try c.stream.synchronize();
++        try brb.download(0, std.mem.sliceAsBytes(got));
++        for (0..@intCast(c.rows * c.ns)) |j| {
++            const p = j * CAP;
++            std.mem.sort(i64, want[p..][0..K], {}, std.sort.desc(i64));
++            std.mem.sort(i64, got[p..][0..K], {}, std.sort.desc(i64));
++        }
++        if (!compare("dsv41_ix_pf vs _stream_rb2 (sorted)", got, want, c.rows, c.ns)) return error.TestFailed;
++    }
+ }
+
+ pub fn run(gpu: Gpu, rest: []const [:0]const u8) !void {
+@@ -150,11 +183,14 @@
+     if (rest.len < 1) return error.MissingArgument;
+     const dir = rest[0];
+     var reps: usize = 5;
++    var ix = false;
+     var twins_buf: [3]u32 = .{ 1, 2, 4 };
+     var twins: []const u32 = &twins_buf;
+     var i: usize = 1;
+     while (i < rest.len) : (i += 1) {
+-        if (std.mem.eql(u8, rest[i], "--reps") and i + 1 < rest.len) {
++        if (std.mem.eql(u8, rest[i], "--ix")) {
++            ix = true;
++        } else if (std.mem.eql(u8, rest[i], "--reps") and i + 1 < rest.len) {
+             i += 1;
+             reps = try std.fmt.parseInt(usize, rest[i], 10);
+         } else if (std.mem.eql(u8, rest[i], "--twins") and i + 1 < rest.len) {
+@@ -171,6 +207,10 @@
+             twins = twins_buf[0..nt];
+         } else return error.BadArgument;
+     }
++    if (reps == 0) return error.BadArgument;
++    var engine: ?dk.Kernels = if (ix) try dk.Kernels.load(gpu.ctx) else null;
++    defer if (engine) |*k| k.deinit();
++    if (engine) |*k| if (k.ops.ix_pf == null) return error.IxUnavailable;
+     var set = try aot.Set.load(gpa, gpu.io, d, gpu.ctx.device, dir);
+     defer set.deinit();
+     var stream = try cuda.Stream.init(d, false);
+@@ -180,6 +220,8 @@
+     const a = arena_state.allocator();
+     var rng: Rng = .{ .s = 0x9e3779b97f4a7c15 };
+
++    const ix_starts = [_]i64{ 8192, 32569, 32768, 131072 - 2048 };
++    const ix_rows = [_]i64{ 129, 300, 2047, 2048 };
+     const max_rows: usize = @intCast(std.mem.max(i64, &row_counts));
+     const max_keys: usize = @intCast(@divFloor(std.mem.max(i64, &starts) + @as(i64, @intCast(max_rows)), RATIO));
+     const pages = (max_keys >> PSH) + 2;
+@@ -193,6 +235,10 @@
+     const wh = try gpa.alloc(f32, max_rows * H);
+     defer gpa.free(wh);
+     for (wh) |*v| v.* = 2.0 * rng.unit() - 1.0;
++    // The first and final partial warps exercise a full tie at the cutoff.
++    if (ix) for (0..max_rows) |rr| {
++        if (rr % 17 == 0 or rr + 1 == max_rows) @memset(wh[rr * H ..][0..H], 0);
++    };
+     var w = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(wh));
+     defer w.free();
+     // FP8 key rows: D e4m3 bytes (no NaN 0x7F / 0xFF), then the fp32 scale
+@@ -205,13 +251,14 @@
+             b.* = @truncate(rng.next() >> 32);
+             while (b.* & 0x7F == 0x7F) b.* = @truncate(rng.next() >> 32);
+         }
+-        @memcpy(row[D..], &scale);
++        const variant: [4]u8 = @bitCast(@as(f32, 0.0185) + @as(f32, @floatFromInt(r % 17)) * 0.0064);
++        @memcpy(row[D..], if (ix) &variant else &scale);
+     }
+     var ik = try cuda.DeviceBuffer.fromHost(d, ikh);
+     defer ik.free();
+     const pth = try gpa.alloc(i32, pages);
+     defer gpa.free(pth);
+-    for (pth, 0..) |*p, j| p.* = @intCast(j);
++    for (pth, 0..) |*p, j| p.* = @intCast(if (ix) pages - 1 - j else j);
+     var pt = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(pth));
+     defer pt.free();
+     var pos = try cuda.DeviceBuffer.alloc(d, 4);
+@@ -220,7 +267,9 @@
+
+     var failed: usize = 0;
+     var skipped: usize = 0;
+-    for (starts) |start| for (row_counts) |R| {
++    const all_starts: []const i64 = if (ix) &ix_starts else &starts;
++    const all_rows: []const i64 = if (ix) &ix_rows else &row_counts;
++    for (all_starts) |start| for (all_rows) |R| {
+         _ = arena_state.reset(.retain_capacity);
+         const nk = @max(@divFloor(start + R, RATIO), 1);
+         const ns = @divFloor(nk + SPLIT - 1, SPLIT);
+@@ -238,6 +287,10 @@
+         const c: Case = .{ .set = &set, .stream = stream, .qi = qi.ptr, .w = w.ptr, .ik = ik.ptr, .pos = pos.ptr, .pt = pt.ptr, .rows = R, .nk = nk, .ns = ns };
+         std.debug.print("start {d}, rows {d}: {d} keys, {d} splits\n", .{ start, R, nk, ns });
+
++        if (engine) |*k| {
++            try checkIx(&c, a, k, bref, brb, want, got);
++            continue;
++        }
+         const have_ref = try once(&c, a, 0, bref, 0x00, want);
+         var t_ref: f32 = 0;
+         if (have_ref) {
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -45,7 +45,7 @@
+     \\  combine-add        routed combine plus shared add: eager/graph bytes, rounding, bounds and time
+     \\  x3ld-epi [rows,..] [reps]  TF_DSV41_X3LD_EPI: fused x3ld + epilogues against the four launches (bits, time)
+     \\  mhc-alloc [windows]  the 16-row mHC boundary's time with buffers per cuMemAlloc / arena / VMM (TF_DSV41_ARENA)
+-    \\  stream-rb <aot dir> [--reps N]  _stream_rb2 / _rb4 against _stream (Triton AOT set): bits and time (synthetic)
++    \\  stream-rb <aot dir> [--ix] [--reps N]  _stream_rb2 / _rb4 against _stream (Triton AOT set): bits and time (synthetic)
+     \\  lin2 [reps]        TF_DSV41_LIN2's two-tile linears against the originals: bits at 17-32 rows, time (synthetic data)
+     \\  engram-bits <shard> <offset> [image ...]  TF_DSV41_ENGRAM_X8: engram.wkv (F16 [25600, 6144] at a byte offset) in 8 bits against
+     \\                     the served BF16 GEMM, both ranks' halves: values, output bytes at 1-17 rows, time
+@@ -90,7 +90,7 @@
+ }
+
+ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+-    // Triton AOT kernels only: no fatbins needed
++    // stream-rb --ix also needs the native kernel images.
+     if (std.mem.eql(u8, cmd, "stream-rb")) return stream_rb_bench.run(gpu, rest);
+     if (std.mem.eql(u8, cmd, "scores-b")) return scores_b_bench.run(gpu, rest);
+     if (std.mem.eql(u8, cmd, "ix-wp-bits")) return ix_wp_bits.run(gpu);

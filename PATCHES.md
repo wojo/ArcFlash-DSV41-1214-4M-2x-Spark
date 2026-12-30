@@ -1,8 +1,23 @@
 # Patch inventory for `zig/patches-upstream`
 
-ArcFlash `v1.7-dev` carries **310 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0284` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.6.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/36bad31b8f8447598755eded3dbd400ae613ef6d) byte for byte. Apply `0001..0292` and `0294..0311` in filename order. The intentional gap keeps shipped test identifiers stable.
+ArcFlash `v1.8.0-dev` carries **314 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0292` and `0294..0311` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.7.0`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/ca33e0f645c8b69b3b52044d21a90ecb92faaca6) byte for byte. Apply `0001..0292` and `0294..0315` in filename order. The intentional gap at `0293` keeps shipped test identifiers stable.
 
-Build input hashes are `b12bb769b9ca` for the default recipe and `79c4dff36874` with `CUDA_135=1`. The release reference is `d02d492c92ef`. The launcher enables the checkpoint-dependent quality preset described below. The additional switches below are opt-in. The four main profiles retain their validated 0299 defaults.
+Build input hashes are `9175258e331a` for the default recipe and `7793f142658d` with `CUDA_135=1` (from `v1.7.0` `b12bb769b9ca` / `79c4dff36874`). All four new `0312..0315` switches default to off/unset so stock profiles retain their exact `v1.7.0` behavior until hardware-gated.
+
+---
+
+### v1.8.0 Upstream & Community Ports (`0312..0315`)
+
+All four patches are opt-in and default to off/unset. See [credits](CREDITS.md#v180-upstream--community-ports).
+
+| Patch | Origin | Control | Scope |
+|---|---|---|---|
+| `0312-dsv41-thinkingless-wsp.patch` | `@maybegrim` ([ArcFlash #4](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/pull/4)) | `THINKINGLESS_PATH` (unset), `THINKINGLESS_SCALE=1.0` | Opt-in zero-training WSP / low-rank PEFT steering (`ffn` or TP-sharded `shared_w2`) plus `tf-dsv41 capture-wsp` activation capture. Zero buffers, launches, or graph nodes emitted when unset. |
+| `0313-dsv41-prefill-row-split.patch` | `@volfco` ([Mia #376](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/376) `0183`) | `PF_SEARCH_SPLIT=0\|off\|1\|stream\|all`, `PF_ROUTER_SPLIT=0\|1` | TP2 row-halving for eligible replicated-KV (`KV_SPLIT=0`) prefill context searches and unowned router calls (`RG_TC=1` supported). Inactive under `KV_SPLIT=1`; existing row owners keep priority. |
+| `0314-dsv41-engram-bulk.patch` | `@totallyareaa` ([Mia #380](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/380) `0139`) | `ENGRAM_BULK=0..64` (default `0`) | Multi-ring Linux `io_uring` sector-packed read-ahead threads for non-urgent Engram batches exceeding 512 merged extents. Independent of `PREPARED_READERS` and `ADMIT_READERS`. |
+| `0315-dsv41-prefill-ix.patch` | `@totallyareaa` ([Mia #380](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/380) `0140`) | `PF_IX=0\|1` (default `0`) | Standalone CUDA prefill streaming index kernel (`dsv41_ix_pf`) for `STREAM_RB=2` with paged contiguous FP8 keys (`PSH>=7`), including `KV_SPLIT=1`, with Triton fallback. Inactive on the shipped `STREAM_RB=4` path. |
+
+Explicit exclusions from Mia `#380`: `0137` (`PF_COMPACT`, superseded by `GM_FP8=1` on `>=1024`-row prefill), `0138` (`tp.swap`, unused by selected paths), `PF_CSA` (dormant because `ATTN_PF_CUDA=1` + `CQSP` bypass Triton `_fused`), `0140` `PF_PAIR`/`PF_SPLIT` wrappers (incompatible with our `PF_8K`/`PF_16K`/`GM_FP8`/`PF_DENSE_FP8` stack), and `0141` (lossy FP16 expert outputs and prefill pruning).
 
 ---
 

@@ -825,6 +825,37 @@ if (( ATTIC_ACTIVE[1] == 1 )); then
   )
 fi
 
+THINKINGLESS_VOL_R0=()
+THINKINGLESS_VOL_R1=""
+THINKINGLESS_MKDIR_R1=""
+if [[ -n "${THINKINGLESS_PATH:-}" ]]; then
+  if (( ! DRY )) && [[ ! -e "$THINKINGLESS_PATH" ]]; then die "THINKINGLESS_PATH does not exist: $THINKINGLESS_PATH"; fi
+  if [[ "$THINKINGLESS_PATH" == *.safetensors ]]; then
+    _tl_target="/thinkingless/adapter.safetensors"
+    _tl_worker_dir="$WORKER_RUNTIME_CACHE_DIR/thinkingless"
+    _tl_worker_host="$_tl_worker_dir/adapter.safetensors"
+    THINKINGLESS_VOL_R0=(-v "$THINKINGLESS_PATH:$_tl_target:ro")
+    THINKINGLESS_VOL_R1="-v $_tl_worker_host:$_tl_target:ro"
+    THINKINGLESS_MKDIR_R1=" $_tl_worker_dir"
+    if (( ! DRY )); then
+      worker 1 "mkdir -p $_tl_worker_dir" >/dev/null || die "could not prepare worker thinkingless dir"
+      _tl_wdir_expanded=$(worker 1 "eval echo $_tl_worker_dir")
+      scp -q -o BatchMode=yes "$THINKINGLESS_PATH" "$(worker_host 1):$_tl_wdir_expanded/adapter.safetensors" || die "could not sync THINKINGLESS_PATH to worker"
+    fi
+  else
+    _tl_target="/thinkingless"
+    _tl_worker_dir="$WORKER_RUNTIME_CACHE_DIR/thinkingless"
+    THINKINGLESS_VOL_R0=(-v "$THINKINGLESS_PATH:$_tl_target:ro")
+    THINKINGLESS_VOL_R1="-v $_tl_worker_dir:$_tl_target:ro"
+    THINKINGLESS_MKDIR_R1=" $_tl_worker_dir"
+    if (( ! DRY )); then
+      worker 1 "mkdir -p $_tl_worker_dir" >/dev/null || die "could not prepare worker thinkingless dir"
+      _tl_wdir_expanded=$(worker 1 "eval echo $_tl_worker_dir")
+      rsync -az --delete -e "ssh -o BatchMode=yes" "$THINKINGLESS_PATH/" "$(worker_host 1):$_tl_wdir_expanded/" || die "could not sync THINKINGLESS_PATH dir to worker"
+    fi
+  fi
+  log "Thinkingless steering: $THINKINGLESS_PATH (scale=$THINKINGLESS_SCALE)"
+fi
 SESSION_MKDIR_R1=""
 SESSION_VOL_R1=""
 if [[ "$SESSION_DISK" == 1 ]]; then
@@ -832,7 +863,7 @@ if [[ "$SESSION_DISK" == 1 ]]; then
   SESSION_VOL_R1="-v $WORKER_SESSIONS_DIR:/sessions"
 fi
 cmd1="tf-dsv41 follow /model /assets"
-remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_DIR $WORKER_RUNTIME_CACHE_DIR/file-digests && \
+remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1}${THINKINGLESS_MKDIR_R1} $WORKER_RUNTIME_CACHE_DIR $WORKER_RUNTIME_CACHE_DIR/file-digests && \
   docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
     -v $WORKER_MODEL_DIR:/model:ro \
     -v $WORKER_ENGRAM_DIR:/engram:ro \
@@ -840,6 +871,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_D
     -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
     -v $WORKER_PREPARED_DIR:/prepared \
     ${SESSION_VOL_R1} \
+    ${THINKINGLESS_VOL_R1} \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
     -v $WORKER_RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests \
     ${ATTIC_VOL_R1} \
@@ -864,6 +896,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests")
 [[ "$SESSION_DISK" != 1 ]] || here+=(-v "$SESSIONS_DIR:/sessions")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
+if (( ${#THINKINGLESS_VOL_R0[@]} )); then here+=("${THINKINGLESS_VOL_R0[@]}"); fi
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then
   here+=(-v "$ATTIC_SOCK_DIR:/run/spark-attic" -v "$SPARK_ATTIC_KEY_FILE:/etc/spark-attic/key:ro")

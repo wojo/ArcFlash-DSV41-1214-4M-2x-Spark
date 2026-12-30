@@ -1,0 +1,674 @@
+Subject: [PATCH] ArcFlash 0313 Split unowned prefill rows on replicated KV for TensorFold 1ce28b9630b8
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #376 by @volfco. Preserve prior owner paths, key extents and router tiles. Off by default.
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -201,6 +201,7 @@
+     rows: bool = false,
+     /// TF_DSV41_IDX_SPLIT (idx_split.zig): a TP2 prefill's index selection split by rows, the int32 rows gathered
+     idx_split: @import("idx_split.zig").Mode = .off,
++    pf_split: @import("pf_split.zig").Settings = .{},
+     idx_rows: u32 = 0, // TF_DSV41_IDX_ROWS splits long row-mode index selections only
+
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -4,6 +4,7 @@
+ const calls = @import("block_calls.zig");
+ const gm2pf = @import("gm2pf.zig");
+ const mhc_split = @import("mhc_split.zig");
++const pf_split = @import("pf_split.zig");
+ const dk = @import("dsv41_kernels");
+ const gm_fp8 = dk.gm_fp8;
+ const prefill = @import("block_prefill.zig");
+@@ -110,6 +111,34 @@
+     return e.o.pf_router_own and e.o.image_rows == 0 and e.o.format != .release_fp8;
+ }
+
++/// Route a TP2 half and gather contiguous int32 picks and fp32 weight bits in one existing all-gather.
++fn routeSplit(s: *Seg, L: u32, comptime bias: []const u8, x: Arg, half: pf_split.Part, pk: Arg, w6: Arg) !void {
++    const e = s.e;
++    const n = e.n;
++    const ex = e.cfg.expertsOf(L);
++    const topk: i64 = ex.topk;
++    const slots: i64 = topk + 1;
++    const most = @max(half.cut, n - half.cut);
++    const send = try e.buf("L.rs.send", .{}, .i32, &.{ 2, most, slots });
++    const got = try e.buf("L.rs.picks", .{}, .i32, &.{ 2, 2, most, slots });
++    const words = most * slots * 4;
++    const own_x = try rowsOf(e, x, .bf16, half.lo, half.n, e.cfg.hidden);
++    const own_pk = try e.view(send.t.role, .i32, &.{ half.n, slots }, &.{ slots, 1 }, 0);
++    const own_wts = try e.view(send.t.role, .f32, &.{ half.n, slots }, &.{ slots, 1 }, words);
++    try routeRows(s, L, own_x, half.n, bias, own_pk, own_wts, e.kind());
++    try e.glue("select_gather", &.{ send, got });
++    for ([_][2]i64{ .{ 0, half.cut }, .{ half.cut, n - half.cut } }, 0..) |r, q| {
++        const at = 2 * words * @as(i64, @intCast(q));
++        try e.glue("gm_picks", &.{
++            try e.view(got.t.role, .i32, &.{ r[1], slots }, &.{ slots, 1 }, at),
++            try e.view(got.t.role, .f32, &.{ r[1], slots }, &.{ slots, 1 }, at + words),
++            try rowsOf(e, pk, .i32, r[0], r[1], topk),
++            try rowsOf(e, w6, .f32, r[0], r[1], topk),
++        });
++        if (e.o.pf_expert_topp != 0 and e.cfg.isBackbone(L)) try e.appendLast(&.{.{ .i = ex.count }});
++    }
++}
++
+ /// The MoE over `n` rows at `x` into `part`; `again`: the layer's second call (its own MoE ticket).
+ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part: Arg, again: bool) !void {
+     const e = s.e;
+@@ -127,13 +156,18 @@
+     const P = n * topk;
+     const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
+     const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
+-    if (s.routed) s.routed = false else try routeRows(s, L, x, n, bias, pick, wts, e.kind());
+     // the kit's fp16 weights, the shared slot masked, the routed slots' contiguous copies
+     const rs: i64 = if (n == 1) slots else topk;
+     const pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0);
+     const w6 = try e.view(.{ .buf = "L.gm.wts" }, .f32, &.{ n, topk }, &.{ rs, 1 }, 0);
+-    try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
+-    if (e.o.pf_expert_topp != 0 and e.cfg.isBackbone(L)) try e.appendLast(&.{.{ .i = Et }});
++    const half = if (s.routed or s.multi != null or again) pf_split.Part{ .n = n } else pf_split.routerPart(&e.o, n);
++    if (half.cut != 0) {
++        try routeSplit(s, L, bias, x, half, pk, w6);
++    } else {
++        if (s.routed) s.routed = false else try routeRows(s, L, x, n, bias, pick, wts, e.kind());
++        try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
++        if (e.o.pf_expert_topp != 0 and e.cfg.isBackbone(L)) try e.appendLast(&.{.{ .i = Et }});
++    }
+     // one ragged row block: rot, a gate/up launch a gate width present, a down launch a down width, combine
+     const widths = e.w.gm.get(L);
+     const rows: i64 = e.o.expert_rows;
+@@ -404,8 +438,7 @@
+         try s.proj(ew, if (e.o.r1 and E.dense3EligibleWith(K, n_part, try e.w.k2(ew), e.sms(), e.o.dense_plan)) .lanes else .strips, rws, K, n_part, kv_part);
+         const recv = try e.buf("L.engram.recv", .{}, .bf16, &.{ e.o.world, n, n_part });
+         try e.glue("engram_gather", &.{ kv_part, recv, kv });
+-    } else
+-        try s.proj(ew, if (e.o.r1 and E.dense3EligibleWith(K, N, try e.w.k2(ew), e.sms(), e.o.dense_plan)) .lanes else .strips, rws, K, N, kv);
++    } else try s.proj(ew, if (e.o.r1 and E.dense3EligibleWith(K, N, try e.w.k2(ew), e.sms(), e.o.dense_plan)) .lanes else .strips, rws, K, N, kv);
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
+     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;
+@@ -418,18 +451,18 @@
+     const sqrt_d: Arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) };
+     if (e.o.cuda_fuse_dec and e.cfg.hc_mult == 4 and N >= 5 * D and @rem(D, 8) == 0) {
+         try e.ext("tf_dsv41_glue_v1.engram_fuse_dec", &.{
+-            x_in, .{ .i = 4 * D }, kv_in, .{ .i = N }, qk, if (keep != null) keep_in else .none, .none,
+-            eps, clamp, sqrt_d, .{ .i = D }, .{ .b = keep != null }, .{ .b = false },
++            x_in, .{ .i = 4 * D }, kv_in,  .{ .i = N }, qk,                     if (keep != null) keep_in else .none, .none,
++            eps,  clamp,           sqrt_d, .{ .i = D }, .{ .b = keep != null }, .{ .b = false },
+         });
+     } else {
+         try e.triton("_fuse_dec", .{ m, 1, 1 }, &.{
+-            .{ .name = "X", .arg = x_in },          .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+-            .{ .name = "KV", .arg = kv_in },        .{ .name = "kv_stride", .arg = .{ .i = N } },
+-            .{ .name = "QK", .arg = qk },           .{ .name = "KEEP", .arg = keep_in },
+-            .{ .name = "GATE", .arg = qk },         .{ .name = "eps", .arg = eps },
+-            .{ .name = "clamp", .arg = clamp },     .{ .name = "sqrt_d", .arg = sqrt_d },
+-            .{ .name = "D", .arg = .{ .i = D } },   .{ .name = "BK", .arg = .{ .i = 64 } },
+-            .{ .name = "UB", .arg = .{ .i = 1024 } }, .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
++            .{ .name = "X", .arg = x_in },                   .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
++            .{ .name = "KV", .arg = kv_in },                 .{ .name = "kv_stride", .arg = .{ .i = N } },
++            .{ .name = "QK", .arg = qk },                    .{ .name = "KEEP", .arg = keep_in },
++            .{ .name = "GATE", .arg = qk },                  .{ .name = "eps", .arg = eps },
++            .{ .name = "clamp", .arg = clamp },              .{ .name = "sqrt_d", .arg = sqrt_d },
++            .{ .name = "D", .arg = .{ .i = D } },            .{ .name = "BK", .arg = .{ .i = 64 } },
++            .{ .name = "UB", .arg = .{ .i = 1024 } },        .{ .name = "HAS_KEEP", .arg = .{ .b = keep != null } },
+             .{ .name = "HAS_GATE", .arg = .{ .b = false } },
+         });
+     }
+diff --git a/zig/src/families/deepseek_v41/block_prefill_select.zig b/zig/src/families/deepseek_v41/block_prefill_select.zig
+--- a/zig/src/families/deepseek_v41/block_prefill_select.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_select.zig
+@@ -3,6 +3,7 @@
+ const calls = @import("block_calls.zig");
+ const longpf = @import("longpf.zig");
+ const idx_split = @import("idx_split.zig");
++const pf_split = @import("pf_split.zig");
+ const prefill = @import("block_prefill.zig");
+ const E = prefill.E;
+ const Arg = calls.Arg;
+@@ -174,12 +175,18 @@
+             a += st;
+             j += 1;
+         }) {
+-            const rows = @min(st, mine[1] - a);
+-            const p = if (whole) try pos(e) else try s.blockPos(j, a);
++            const all = @min(st, mine[1] - a);
++            const half = pf_split.searchPart(&e.o, all, false, cut != null or s.multi != null);
++            const a0 = a + half.lo;
++            const rows = half.n;
++            const p = if (whole and half.lo == 0) try pos(e) else try s.blockPos(j, a0);
+             const ck = try e.buf("L.ix.ckeys", .{}, .i32, &.{ rows, NK });
+-            try e.glue("cand_keys", &.{ try rowsOf(e, try cands(e), .i32, a, rows, cb), ck, .{ .i = cbs } });
+-            const sc = try s.scores(src, ratio, a, rows, p, NK, ck, 0);
+-            try e.glue("topk", &.{ try s.sortKeys(sc, rows, NK, ck), try rowsOf(e, sel[0], .i32, a, rows, topk), .{ .i = topk } });
++            try e.glue("cand_keys", &.{ try rowsOf(e, try cands(e), .i32, a0, rows, cb), ck, .{ .i = cbs } });
++            const sc = try s.scores(src, ratio, a0, rows, p, NK, ck, 0);
++            try e.glue("topk", &.{ try s.sortKeys(sc, rows, NK, ck), try rowsOf(e, sel[0], .i32, a0, rows, topk), .{ .i = topk } });
++            if (half.cut != 0) {
++                try pf_split.gather(e, try rowsOf(e, sel[0], .i32, a, all, topk), half);
++            }
+         }
+     } else {
+         const cand = e.cfg.isCandidateSource(L);
+@@ -200,12 +207,19 @@
+             a += st;
+             j += 1;
+         }) {
+-            const rows = @min(st, mine[1] - a);
+-            const p = if (whole) try pos(e) else try s.blockPos(j, a);
+-            const nk = if (whole) nvis else @max(@divFloor(e.start + a + rows, ratio), 1);
+-            const sc = try s.scores(src, ratio, a, rows, p, nk, null, 0);
+-            try e.glue("topk", &.{ try s.sortKeys(sc, rows, nk, null), try rowsOf(e, sel[0], .i32, a, rows, topk), .{ .i = topk } });
+-            if (cand) try s.candidates(sc, a, rows, nk, p, ratio);
++            const all = @min(st, mine[1] - a);
++            const half = pf_split.searchPart(&e.o, all, false, cut != null or s.multi != null);
++            const a0 = a + half.lo;
++            const rows = half.n;
++            const p = if (whole and half.lo == 0) try pos(e) else try s.blockPos(j, a0);
++            const nk = if (whole) nvis else @max(@divFloor(e.start + a + all, ratio), 1);
++            const sc = try s.scores(src, ratio, a0, rows, p, nk, null, 0);
++            try e.glue("topk", &.{ try s.sortKeys(sc, rows, nk, null), try rowsOf(e, sel[0], .i32, a0, rows, topk), .{ .i = topk } });
++            if (cand) try s.candidates(sc, a0, rows, nk, p, ratio);
++            if (half.cut != 0) {
++                try pf_split.gather(e, try rowsOf(e, sel[0], .i32, a, all, topk), half);
++                if (cand) try pf_split.gather(e, try rowsOf(e, try cands(e), .i32, a, all, cb), half);
++            }
+         }
+         if (cand) s.cand = true;
+     }
+@@ -257,9 +271,12 @@
+         a += st;
+         j += 1;
+     }) {
+-        const rows = @min(st, row_hi - a);
+-        const p = if (if (shard) a == 0 and st >= row_hi else st >= n and mine[1] - mine[0] == n) try pos(e) else try s.blockPos(j, a);
+-        const nk = @max(@divFloor(e.start + a + rows, ratio), 1);
++        const all = @min(st, row_hi - a);
++        const half = pf_split.searchPart(&e.o, all, true, shard or s.multi != null or mine[0] != 0 or mine[1] != n);
++        const rows = half.n;
++        const a0 = a + half.lo;
++        const p = if (half.lo == 0 and (if (shard) a == 0 and st >= row_hi else st >= n and mine[1] - mine[0] == n)) try pos(e) else try s.blockPos(j, a0);
++        const nk = @max(@divFloor(e.start + a + all, ratio), 1);
+         const ns = longpf.splits(nk);
+         const dense_out = native and (e.o.stream_layout != 0) and ns <= 32 and rows * ns <= 32768;
+         // Never let legacy writers share a reduced-capacity role, even under mixed plans.
+@@ -269,10 +286,10 @@
+             try e.buf("L.ix.stream_pad", .{}, .i64, &.{ rows, ns, 2 * topk })
+         else
+             try e.buf("L.ix.stream", .{}, .i64, &.{ rows, ns, 2 * topk });
+-        const out_row = if (shard) a - row_lo else a;
++        const out_row = if (shard) a - row_lo else a0;
+         if (native) {
+-            const qi = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a) * IH * ID * 2);
+-            const w = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a) * IH * 4);
++            const qi = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a0) * IH * ID * 2);
++            const w = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a0) * IH * 4);
+             if (use_view) {
+                 if (!dense_out) return error.Shape;
+                 try e.ext("tf_dsv41_attn_cuda_v1.stream_view", &.{ qi, w, view, p, .none, buf, .{ .i = 0 }, .{ .i = longpf.split_keys }, .{ .i = ratio } });
+@@ -281,9 +298,11 @@
+             }
+             if (dense_out) {
+                 try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, out_row, rows, topk), .{ .i = topk } });
++                if (half.cut != 0) try pf_split.gather(e, try rowsOf(e, dst, .i32, a, all, topk), half);
+                 continue;
+             }
+             try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, out_row, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
++            if (half.cut != 0) try pf_split.gather(e, try rowsOf(e, dst, .i32, a, all, topk), half);
+             continue;
+         }
+         if (e.o.stream_rb == 1 or e.o.stream_rb == 2 or e.o.stream_rb == 4) {
+@@ -294,8 +313,8 @@
+                 2 => "_stream_rb2",
+                 else => "_stream_rb4",
+             }, .{ cdiv(rows, rb), ns, 1 }, &.{
+-                .{ .name = "QI", .arg = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a) * IH * ID * 2) },
+-                .{ .name = "W", .arg = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a) * IH * 4) },
++                .{ .name = "QI", .arg = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a0) * IH * ID * 2) },
++                .{ .name = "W", .arg = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a0) * IH * 4) },
+                 .{ .name = "w_stride", .arg = .{ .i = IH } },
+                 .{ .name = "IK", .arg = try indexKeys(e, src) },
+                 .{ .name = "POS", .arg = p },
+@@ -316,11 +335,12 @@
+                 .{ .name = "KFP8", .arg = .{ .b = true } },
+             });
+             try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, out_row, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
++            if (half.cut != 0) try pf_split.gather(e, try rowsOf(e, dst, .i32, a, all, topk), half);
+             continue;
+         }
+         try e.triton("_stream", .{ rows, ns, 1 }, &.{
+-            .{ .name = "QI", .arg = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a) * IH * ID * 2) },
+-            .{ .name = "W", .arg = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a) * IH * 4) },
++            .{ .name = "QI", .arg = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ rows, IH, ID }, &.{ IH * ID, ID, 1 }, (e.row0 + a0) * IH * ID * 2) },
++            .{ .name = "W", .arg = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ rows, IH }, &.{ IH, 1 }, (e.row0 + a0) * IH * 4) },
+             .{ .name = "w_stride", .arg = .{ .i = IH } },
+             .{ .name = "IK", .arg = try indexKeys(e, src) },
+             .{ .name = "POS", .arg = p },
+@@ -346,6 +366,7 @@
+         });
+         // the merge's gathered keys [rows, ns x topk] share the materialised path's sort keys' storage
+         try e.glue("stream_merge", &.{ buf, try rowsOf(e, dst, .i32, out_row, rows, topk), .{ .i = topk }, try e.buf("L.ix.keys", .{}, .i64, &.{ rows, ns * topk }) });
++        if (half.cut != 0) try pf_split.gather(e, try rowsOf(e, dst, .i32, a, all, topk), half);
+     }
+     if (shard) try e.glue("select_gather", &.{ dst, out });
+ }
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -22,6 +22,7 @@
+     _ = @import("prompt_logprobs.zig");
+     _ = @import("l2pf.zig");
+     _ = @import("thinkingless.zig");
++    _ = @import("pf_split.zig");
+     _ = @import("launch_bounds_test.zig");
+     _ = @import("front_split_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,11 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 183, 99, 42, 69 }, counts);
++    try t.expectEqual([4]usize{ 184, 99, 42, 70 }, counts);
++    for ([_][]const u8{ "0", "off", "1", "stream", "all" }) |raw| try check("TF_DSV41_PF_SEARCH_SPLIT", raw, true);
++    for ([_][]const u8{ "2", "both", "Stream" }) |raw| try check("TF_DSV41_PF_SEARCH_SPLIT", raw, false);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_ROUTER_SPLIT", raw, true);
++    try check("TF_DSV41_PF_ROUTER_SPLIT", "2", false);
+     for ([_][]const u8{ "", "0", "1", " 0.75 ", "-0.5", "1.25" }) |raw| try check("TF_DSV41_THINKINGLESS_SCALE", raw, true);
+     for ([_][]const u8{ "nan", "inf", "fast", "1.0x" }) |raw| try check("TF_DSV41_THINKINGLESS_SCALE", raw, false);
+     try check("TF_DSV41_THINKINGLESS_PATH", "/tmp/wsp.safetensors", true);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -181,6 +181,17 @@
+
+ /// The forward's prefill programs at `rows` (`plan` without the workspace).
+ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !void {
++    try planProgramsOnce(f, p, rows, layers);
++    // Shorter segments can fall back to whole rows even when the largest plan split.
++    if (f.opts.pf_split.any() and @import("pf_split.zig").eligible(&f.opts)) {
++        const save = f.opts.pf_split;
++        defer f.opts.pf_split = save;
++        f.opts.pf_split = .{};
++        try planProgramsOnce(f, p, rows, layers);
++    }
++}
++
++fn planProgramsOnce(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !void {
+     // The second streams buffer runs at up to split_rows rows, so plan a program there too.
+     const split_below: u32 = if (f.opts.mhc_pf_split) @intCast(@import("mhc_split.zig").min_rows - 1) else 0;
+     const pf_below: u32 = if (f.opts.mhc_pf_fused) @intCast(block_prefill.pf_rows - 1) else 0;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -69,6 +69,17 @@
+ }
+
+ pub fn planTier(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const u32, seg_rows: u32) !void {
++    try planTierOnce(f, wp, rows, layers, seg_rows);
++    // Shorter segments can fall back to whole rows even when the largest plan split.
++    if (f.opts.pf_split.any() and @import("pf_split.zig").eligible(&f.opts)) {
++        const save = f.opts.pf_split;
++        defer f.opts.pf_split = save;
++        f.opts.pf_split = .{};
++        try planTierOnce(f, wp, rows, layers, seg_rows);
++    }
++}
++
++fn planTierOnce(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const u32, seg_rows: u32) !void {
+     // Each index_scratch.plan call reserves ix_w64 up to that namespace's segment limit.
+     const replay = pf.state(f).mode == .replay;
+     if (pf.state(f).k4) {
+diff --git a/zig/src/families/deepseek_v41/idx_split_oracle_test.zig b/zig/src/families/deepseek_v41/idx_split_oracle_test.zig
+--- a/zig/src/families/deepseek_v41/idx_split_oracle_test.zig
++++ b/zig/src/families/deepseek_v41/idx_split_oracle_test.zig
+@@ -588,3 +588,126 @@
+     const b1 = try plant(aa, on[1], "glue.ix_gather", 0, Defect.cutOff);
+     try testing.expectError(error.Mismatch, compare(aa, md, off, .{ b0, b1 }, n, start, fx.cfg.candidate_blocks));
+ }
++
++test "upstream-rows: streamed layers across a stream-split boundary select every row as the replicated program" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const fx = try Fix.init(aa);
++    const enc = encoder();
++    // ratio-2 keys cross the 16,384-key split: the replicated launch has two splits, rank 0's part one
++    for ([_][2]i64{ .{ 333, 32568 }, .{ 257, 32640 }, .{ 1000, 9000 } }) |c| {
++        const n = c[0];
++        const start = c[1];
++        const base = opts(64 << 20);
++        const off = try bp.emitReplay(aa, &fx.cfg, &fx.w, base, &enc, n, start, .encoder);
++        var on: [2][]const calls.Call = undefined;
++        for (0..2) |r| {
++            var o = base;
++            o.pf_split.search = .all;
++            o.rank = @intCast(r);
++            on[r] = try bp.emitReplay(aa, &fx.cfg, &fx.w, o, &enc, n, start, .encoder);
++        }
++        try compare(aa, fx.model(), off, on, n, start, fx.cfg.candidate_blocks);
++    }
++}
++
++test "upstream-rows: materialised layers, the candidate source and its reindex layers, in many row blocks a rank" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    var fx = try Fix.init(aa);
++    fx.cfg.candidate_blocks = 128; // fewer blocks than visible: the candidate selection drops blocks
++    var layers: [40]u32 = undefined;
++    for (&layers, 0..) |*l, i| l.* = @intCast(i);
++    for ([_][2]i64{ .{ 300, 4000 }, .{ 263, 9011 } }) |c| for ([_]i64{ 1 << 20, 64 << 20 }) |budget| {
++        const n = c[0];
++        const start = c[1];
++        const off = try bp.emitPrefill(aa, &fx.cfg, &fx.w, opts(budget), &layers, n, start, false);
++        var on: [2][]const calls.Call = undefined;
++        for (0..2) |r| {
++            var o = opts(budget);
++            o.pf_split.search = .all;
++            o.rank = @intCast(r);
++            on[r] = try bp.emitPrefill(aa, &fx.cfg, &fx.w, o, &layers, n, start, false);
++        }
++        try compare(aa, fx.model(), off, on, n, start, fx.cfg.candidate_blocks);
++    };
++}
++
++test "upstream-rows: production E4M3 prefill routes once, owner precedence and KV split opt out" {
++    const seal = @import("forward_prefill_k4.zig");
++    const t = std.testing;
++    for ([_]u32{ 129, 512, 1024, 8064, 16256 }) |n| for (0..4) |mode| for (0..2) |rank| {
++        var ar = std.heap.ArenaAllocator.init(t.allocator);
++        defer ar.deinit();
++        const a = ar.allocator();
++        const fx = try Fix.init(a);
++        const enc = encoder();
++        var o = opts(64 << 20);
++        if (n > 2048) o = seal.k4OptionsRows(o, n);
++        o.rank = @intCast(rank);
++        o.world = 2;
++        o.rg_tc = true;
++        o.rg_tc_min_rows = 512;
++        o.gm_fp8 = true;
++        o.gm_fp8_v2 = true;
++        o.pf_dense_fp8 = true;
++        o.attn_pf_cuda = true;
++        o.stream_rb = 4;
++        o.stream_layout = 2;
++        o.pf_split = .{ .search = .all, .router = true };
++        o.mhc_pf_split = mode == 1;
++        o.pf_router_own = mode == 1;
++        o.idx_split = if (mode == 2) .all else .off;
++        if (mode == 3) o.pool = .{ .comp_pages = 1024, .ik_pages = 1024, .pts = 1024, .split = true };
++        const cs = try bp.emitReplay(a, &fx.cfg, &fx.w, o, &enc, n, 131072, .encoder);
++        const half = @import("pf_split.zig").routerPart(&o, n);
++        const owns = mode == 1 and n >= 1024;
++        const split = mode != 3 and !owns;
++        var gathers: usize = 0;
++        var picks: usize = 0;
++        var routed: i64 = 0;
++        var selected: usize = 0;
++        var covered: i64 = 0;
++        for (cs) |c| {
++            if (std.mem.eql(u8, c.name, "glue.ix_gather")) selected += 1;
++            if (std.mem.eql(u8, c.name, "glue.select_gather") and c.args[0].arg.t.role == .buf and std.mem.eql(u8, c.args[0].arg.t.role.buf, "L.rs.send")) {
++                try t.expect(split);
++                try t.expectEqual(half.n, routed);
++                try t.expectEqual(@as(i64, 2), c.args[0].arg.t.shape[0]);
++                try t.expectEqual(@max(half.cut, n - half.cut), c.args[0].arg.t.shape[1]);
++                try t.expectEqual(@as(i64, 7), c.args[0].arg.t.shape[2]);
++                try t.expectEqual(@as(i64, 2), c.args[1].arg.t.shape[0]);
++                gathers += 1;
++                routed = 0;
++            }
++            if (std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route") and split) {
++                const x = c.args[0].arg.t;
++                try t.expectEqual((half.lo + routed) * fx.cfg.hidden * 2, x.offset);
++                try t.expectEqual(@as(i64, if (n >= 512) 64 else 16), c.args[10].arg.i);
++                routed += x.shape[0];
++            }
++            if (std.mem.eql(u8, c.name, "glue.gm_picks")) {
++                const src = c.args[0].arg.t;
++                const out = c.args[2].arg.t;
++                try t.expectEqual(src.shape[0], out.shape[0]);
++                if (split) {
++                    try t.expectEqual(covered * 6 * 4, out.offset);
++                    try t.expectEqual(out.offset, c.args[3].arg.t.offset);
++                    try t.expectEqual(@max(half.cut, n - half.cut) * 7 * 4, c.args[1].arg.t.offset - src.offset);
++                    covered += src.shape[0];
++                    if (picks % 2 == 1) {
++                        try t.expectEqual(@as(i64, n), covered);
++                        covered = 0;
++                    }
++                }
++                picks += 1;
++            }
++        }
++        try t.expectEqual(@as(usize, if (split) 20 else 0), gathers);
++        try t.expectEqual(@as(usize, if (split) 40 else 20), picks);
++        try t.expect((selected == 0) == (mode == 3));
++        if (n > 2048) try @import("prefill_scratch.zig").validate(try bp.ownCalls(a, cs, seal.K4.tag));
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/index_scratch.zig b/zig/src/families/deepseek_v41/index_scratch.zig
+--- a/zig/src/families/deepseek_v41/index_scratch.zig
++++ b/zig/src/families/deepseek_v41/index_scratch.zig
+@@ -20,6 +20,17 @@
+
+ /// Dispatch samples seed reachable branches; enlarge their roles and include every possible row-block position.
+ pub fn plan(p: *buffers.Plan, rows: u32, o: block.Options, cfg: *const Config, comptime tag: []const u8) !void {
++    if (o.pf_split.any() and @import("pf_split.zig").eligible(&o)) {
++        // An owned sample can miss an unowned tail, and the larger half is rounded to a tile.
++        if (o.pf_split.router and rows >= 128) {
++            const most = (@as(u64, rows) + 64) / 2;
++            const wire = 2 * most * (@as(u64, cfg.expertsOf(0).topk) + 1) * 4;
++            try p.hold("L." ++ tag ++ "rs.send", wire);
++            try p.hold("L." ++ tag ++ "rs.picks", 2 * wire);
++        }
++        if (o.pf_split.search != .off and rows >= 32)
++            try p.hold("L." ++ tag ++ "ix.gather", (@as(u64, rows) + 16) * @max(cfg.index_topk, cfg.candidate_blocks) * 4);
++    }
+     // A TC-only sample omits this role. Fallback uses all physical rows, even
+     // when a short join selects its kernel by the smallest constituent piece.
+     if (o.rg_tc) try p.hold("L." ++ tag ++ "ix_w64", @as(u64, rows) * cfg.index_heads * @sizeOf(f64));
+diff --git a/zig/src/families/deepseek_v41/pf_split.zig b/zig/src/families/deepseek_v41/pf_split.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pf_split.zig
+@@ -0,0 +1,109 @@
++//! Mia #376 TP2 prompt splitting. Existing ownership always takes priority.
++const std = @import("std");
++const block = @import("block.zig");
++const idx = @import("idx_split.zig");
++const calls = @import("block_calls.zig");
++
++pub const Search = enum(u8) { off, stream, all };
++pub const Settings = struct {
++    router: bool = false,
++    search: Search = .off,
++
++    pub fn any(self: Settings) bool {
++        return self.router or self.search != .off;
++    }
++};
++
++pub fn read() !Settings {
++    const env = @import("sys").environment;
++    return .{
++        .router = try env.read(bool, "TF_DSV41_PF_ROUTER_SPLIT", false),
++        .search = @fromBackingInt(try env.read(u8, "TF_DSV41_PF_SEARCH_SPLIT", 0)),
++    };
++}
++
++pub fn install(o: *block.Options, rank: u32) !void {
++    const flags = try read();
++    if (!flags.any()) return;
++    // The pool may not be attached yet. Recheck the actual layout at emission.
++    if (try @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT", false) or !eligible(o)) {
++        if (rank == 0 and !@import("builtin").is_test) std.log.scoped(.dsv41).warn("prompt row split inactive (requires TP2 EXL3 with replicated KV)", .{});
++        return;
++    }
++    o.pf_split = flags;
++    if (rank == 0 and !@import("builtin").is_test) std.log.scoped(.dsv41).info("prompt rows: router={any}, search={t} on unowned blocks", .{ flags.router, flags.search });
++}
++
++pub fn eligible(o: *const block.Options) bool {
++    return o.world == 2 and o.format == .exl3 and !o.rows and !o.pf_tbo and
++        (o.pool == null or !o.pool.?.split);
++}
++
++pub const Part = struct {
++    lo: i64 = 0,
++    n: i64,
++    cut: i64 = 0,
++};
++
++fn part(rank: u32, rows: i64, unit: i64) Part {
++    const cut = @divFloor(rows + unit, 2 * unit) * unit;
++    return if (rank == 0) .{ .n = cut, .cut = cut } else .{ .lo = cut, .n = rows - cut, .cut = cut };
++}
++
++pub fn routerPart(o: *const block.Options, rows: i64) Part {
++    if (!o.pf_split.router or rows < 128 or !eligible(o) or o.image_rows != 0 or o.image_keep) return .{ .n = rows };
++    // Preserve the 64-row tile on the tensor core route. routeRows still chunks each half.
++    return part(o.rank, rows, if (o.rg_tc) 64 else 32);
++}
++
++pub fn searchPart(o: *const block.Options, rows: i64, long: bool, owned: bool) Part {
++    const mode = o.pf_split.search;
++    if (mode == .off or (mode == .stream and !long) or owned or rows < @as(i64, if (long) 64 else 32) or !eligible(o)) return .{ .n = rows };
++    return part(o.rank, rows, 16);
++}
++
++pub fn gather(e: *block.Emitter, data: calls.Arg, half: Part) !void {
++    const c: idx.Cut = .{ .n = data.t.shape[0], .h0 = half.cut };
++    try e.glue("ix_gather", &.{ data, try e.buf("L.ix.gather", .{}, .i32, &.{ 2, c.big(), data.t.shape[1] }), .{ .i = half.cut } });
++}
++
++test "pf_split: whole, already owned, ragged and tensor core halves" {
++    const t = std.testing;
++    var o = block.Options{ .world = 2 };
++    try t.expectEqual(@as(i64, 0), routerPart(&o, 8064).cut);
++    try t.expectEqual(@as(i64, 0), searchPart(&o, 8064, true, false).cut);
++    o.pf_split = .{ .router = true, .search = .stream };
++    try t.expectEqual(@as(i64, 0), searchPart(&o, 8064, false, false).cut);
++    try t.expectEqual(@as(i64, 0), searchPart(&o, 8064, true, true).cut);
++    o.pf_split.search = .all;
++    for ([_]bool{ false, true }) |tc| {
++        o.rg_tc = tc;
++        for (1..16257) |u| {
++            const n: i64 = @intCast(u);
++            for (0..3) |k| {
++                o.rank = 0;
++                const a = if (k == 2) routerPart(&o, n) else searchPart(&o, n, k == 1, false);
++                o.rank = 1;
++                const b = if (k == 2) routerPart(&o, n) else searchPart(&o, n, k == 1, false);
++                const least: i64 = switch (k) {
++                    0 => 32,
++                    1 => 64,
++                    else => 128,
++                };
++                if (n < least) {
++                    try t.expect(a.n == n and b.n == n and a.cut == 0 and b.cut == 0);
++                } else {
++                    try t.expect(a.lo == 0 and a.n == b.lo and a.cut == b.cut and a.n + b.n == n);
++                    try t.expect(a.n > 0 and b.n > 0 and @rem(a.cut, 16) == 0);
++                    if (tc and k == 2) try t.expect(@rem(a.cut, 64) == 0);
++                }
++            }
++        }
++    }
++    o.pool = .{ .comp_pages = 16, .ik_pages = 16, .pts = 16, .split = true };
++    try t.expect(routerPart(&o, 8064).cut == 0 and searchPart(&o, 8064, true, false).cut == 0);
++    o.pool.?.split = false;
++    try t.expect(routerPart(&o, 8064).cut > 0 and searchPart(&o, 8064, true, false).cut > 0);
++    o.world = 1;
++    try t.expect(routerPart(&o, 8064).cut == 0 and searchPart(&o, 8064, true, false).cut == 0);
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -97,6 +97,7 @@
+     f.opts.index_tp_shard = try pk.indexTpShardFor(&env, f.opts.world);
+     // TF_DSV41_IDX_SPLIT: the ranks agreed on it at the TP bootstrap (cuda_model.zig: tp.Config.family)
+     f.opts.idx_split = try idx_split.mode(&env);
++    try @import("pf_split.zig").install(&f.opts, rank);
+     f.opts.idx_rows = try idx_split.rowsMode(&env);
+     if (f.opts.idx_rows != 0) {
+         if (f.opts.world != 2 or f.opts.front_stage or f.opts.trace or !f.opts.index_bound or f.opts.format != .exl3)
+diff --git a/zig/src/families/deepseek_v41/session_identity.zig b/zig/src/families/deepseek_v41/session_identity.zig
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -31,7 +31,7 @@
+                 if (comptime T == @import("block.zig").Options and (std.mem.eql(u8, field, "l2pf_x_bytes") or
+                     std.mem.eql(u8, field, "l2pf_o_bytes") or std.mem.eql(u8, field, "l2pf_f_bytes") or
+                     std.mem.eql(u8, field, "bus_pieces") or std.mem.eql(u8, field, "bus_lead_us") or
+-                    std.mem.eql(u8, field, "l2pf_o_late") or std.mem.eql(u8, field, "reindex_first"))) continue;
++                    std.mem.eql(u8, field, "l2pf_o_late") or std.mem.eql(u8, field, "reindex_first") or std.mem.eql(u8, field, "pf_split"))) continue;
+                 // Keep the 0284 digest until a trial actually changes the reduction.
+                 const save = if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "dense_k12_w8"))
+                     item.dense_k12_w8
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -81,7 +81,44 @@
+     const use_wsp = @import("thinkingless.zig").pathFromEnv() != null;
+     const capture_wsp = @import("thinkingless.zig").captureEnabled();
+     wire = withSetting(wire, 61, @intFromBool(use_wsp or capture_wsp));
++    const row_split = try @import("pf_split.zig").read();
++    wire = withSetting(wire, 62, @intFromBool(row_split.any()));
+     try agree(plan, fitted.protocol(wire));
++    if (row_split.any()) try agree(plan, settingsWire(&trialRaw, 313, &.{
++        "TF_DSV41_PF_ROUTER_SPLIT",
++        "TF_DSV41_PF_SEARCH_SPLIT",
++        "TF_DSV41_PREFILL",
++        "TF_DSV41_PREFILL_ROWS",
++        "TF_DSV41_PF_4K",
++        "TF_DSV41_PF_8K",
++        "TF_DSV41_PF_16K",
++        "TF_DSV41_PF_TBO",
++        "TF_DSV41_KV_SPLIT",
++        "TF_DSV41_BIAS_VL",
++        "TF_DSV41_IMAGES",
++        "TF_DSV41_POOL_TOKENS",
++        "TF_DSV41_CONTEXT",
++        "TF_DSV41_PIECE_RUNS",
++        "TF_DSV41_REPLAY_RUNS",
++        "TF_DSV41_STREAM_RB",
++        "TF_DSV41_ATTN_PF_CUDA",
++        "TF_DSV41_STREAM_LAYOUT",
++        "TF_DSV41_INDEX_BUDGET_MIB",
++        "TF_DSV41_INDEX_TP_SHARD",
++        "TF_DSV41_IDX_SPLIT",
++        "TF_DSV41_IDX_ROWS",
++        "TF_DSV41_RG_TC",
++        "TF_DSV41_RG_TC_MIN_ROWS",
++        "TF_DSV41_ROUTER_OWN",
++        "TF_DSV41_MHC_PF_SPLIT",
++        "TF_DSV41_MHC_PF_FUSED",
++        "TF_DSV41_ENC_CQSP64",
++        "TF_DSV41_ENC_CQSP64_START",
++        "TF_DSV41_PF_OVERLAP",
++        "TF_DSV41_PF_OVERLAP_SITE",
++        "TF_DSV41_PF_EXPERT_TOPP",
++        "TF_DSV41_PF_EXPERT_PAIR",
++    }));
+     if (use_wsp or capture_wsp) try agree(plan, .{ @intFromBool(use_wsp), @intFromBool(capture_wsp) });
+     if (use_wsp) try agree(plan, settingsWire(&trialRaw, 312, &.{"TF_DSV41_THINKINGLESS_SCALE"}));
+     if (bus_on) {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -110,6 +110,8 @@
+     .{ .name = "TF_DSV41_IDX_BLK8", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 cache eight-key maxima, 2 fuse with the dense selector" },
+     .{ .name = "TF_DSV41_IDX_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 split long decode buckets 16..64, 2 include 6/8/12" },
+     .{ .name = "TF_DSV41_IDX_SPLIT", .scope = .dsv41, .kind = .word, .trim = " \t", .ignore_case = true, .words = &.{ "0", "off", "auto", "1", "on" }, .forms = "0, off, auto, 1 or on, in any case (unset or blank: off)" },
++    .{ .name = "TF_DSV41_PF_ROUTER_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (each rank routes half a prompt segment's rows; the same on both ranks; default 0)" },
++    .{ .name = "TF_DSV41_PF_SEARCH_SPLIT", .scope = .dsv41, .kind = .word, .trim = " \t", .words = &.{ "0", "off", "1", "stream", "all" }, .word_values = &.{ 0, 0, 1, 1, 2 }, .forms = "0 or off (default), 1 or stream, or all: each rank searches for half a prompt segment's rows; the same on both ranks" },
+     .{ .name = "TF_DSV41_IDX_IOTA", .scope = .dsv41, .kind = .flag, .trim = " ", .blank_default = false, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROT_FOLD", .scope = .dsv41, .kind = .word, .trim = " \t\r\n", .words = &.{ "0", "1", "2", "3" }, .forms = "0, 1, 2 or 3 (bit 0 wo_a -> wo_b, bit 1 attention -> wo_a)" },
+     .{ .name = "TF_DSV41_PF_SCRATCH_ALIAS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
