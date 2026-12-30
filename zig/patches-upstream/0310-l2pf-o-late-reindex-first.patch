@@ -1,0 +1,351 @@
+Subject: [PATCH] ArcFlash 0310 Independent O and F budgets and search ordering for TensorFold 1ce28b9630b8
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #374 and #381 by @volfco. Default schedule unchanged.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -457,6 +457,10 @@
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CPU` | tool, test | other |
+ | `TF_DSV41_ENGRAM_OFF_PLAN` | tool, test | other |
++| `TF_DSV41_L2PF_O_LATE` | tool, test | other |
++| `TF_DSV41_REINDEX_FIRST` | tool, test | other |
++| `TF_DSV41_L2PF_O_MB` | tool, test | other |
++| `TF_DSV41_L2PF_F_MB` | tool, test | other |
+ | `TF_DSV41_L2PF_X_MB` | tool, test | other |
+ | `TF_DSV41_DENSE_K12_W8` | tool, test | other |
+ | `TF_DSV41_ENGRAM_DEDUP` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -689,6 +689,10 @@
+ | `TF_DSV41_ENGRAM_DEDUP` | 0 or 1 (1 decodes each unique Engram row once and copies to duplicate outputs; default 0) |
+ | `TF_DSV41_ENGRAM_CPU` | auto or off (default off). auto: the Engram gate's worker leaves the launch thread's pinned core for the other fast cores |
+ | `TF_DSV41_ENGRAM_OFF_PLAN` | 0 or 1 (default 0). On Linux move fallback Engram I/O readers off the plan, RoCE and bulk CPUs within the saved CPU set. No effect on io_uring or AIO. |
++| `TF_DSV41_L2PF_O_LATE` | Default 0. With L2PF and branches, set 1 to schedule O behind the last local index score tile. Layers without scores keep their normal O site. |
++| `TF_DSV41_REINDEX_FIRST` | Default 0. With branches, set 1 to form the reindex query on main before the second fork. SEARCH_FIRST still controls new-key layers. |
++| `TF_DSV41_L2PF_O_MB` | Optional positive finite MiB up to 128 for O. Inherits L2PF_MB. Round to bytes then align down to a nonzero multiple of 16. Requires L2PF. |
++| `TF_DSV41_L2PF_F_MB` | Optional positive finite MiB up to 128 for F, including the PACK12 alternate table. Inherits L2PF_MB. Same alignment as L2PF_O_MB. Requires L2PF. |
+ | `TF_DSV41_L2PF_X_MB` | With L2PF on, 1..128 whole MiB for the x and xc tables only. Unset inherits L2PF_MB (12 MiB by default). |
+ | `TF_DSV41_DENSE_K12_W8` | 0 by default. 1 trials eight-warp split-K on eligible six-bit R1 EXL3 decode groups on 48 SMs, up to 16 rows. Requires a separate output parity check. |
+ | `TF_DSV41_ENGRAM_SPIN_US` | a whole count of microseconds from 0 to 20000 (default 0): how long the gate's worker watches for the next round before sleeping (requires `TF_DSV41_ENGRAM_CPU=auto`) |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -82,6 +82,10 @@
+     /// TF_DSV41_L2PF_MB (bytes), _CHUNK_KB, _PACE_GBPS, _PACE_CTAS; the GPU's SMs (a segments launch's grid bound)
+     l2pf_budget: u64 = 12 << 20,
+     l2pf_x_bytes: u64 = 0,
++    l2pf_o_bytes: u64 = 0,
++    l2pf_f_bytes: u64 = 0,
++    l2pf_o_late: bool = false,
++    reindex_first: bool = false,
+     l2pf_chunk: i64 = 32768,
+     l2pf_pace_gbps: f64 = 150,
+     l2pf_pace_ctas: i64 = 2,
+@@ -525,7 +529,12 @@
+     /// What a site prefetches, in read order: a weight, a projection's trellis words, or an expert entry's trellis.
+     pub const L2Src = struct { kind: enum { weight, words, expert }, name: []const u8, index: u32 = 0, bytes: u64, offset: u64 = 0 };
+     pub fn budgetFor(o: Options, site: L2Site) u64 {
+-        return if (site == .x and o.l2pf_x_bytes != 0) o.l2pf_x_bytes else o.l2pf_budget;
++        const cap = switch (site) {
++            .o => o.l2pf_o_bytes,
++            .f => o.l2pf_f_bytes,
++            .x => o.l2pf_x_bytes,
++        };
++        return if (cap == 0) o.l2pf_budget else cap;
+     }
+
+     pub const L2Site = enum { o, f, x };
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -304,6 +304,8 @@
+     // fork the compressor + new keys to the side stream first while main builds the query; fall back cleanly
+     // when compressor weights are fused EXL3 (e.g. K2=16 checkpoints).
+     const first = e.o.search_first and own_kv and e.branching() and plain_comp;
++    // Mia #374's value 1 moves just the reindex query. The first fork still produces ix_wp.
++    const requery = md == .reindex and e.o.reindex_first and e.branching() and !@import("block_index.zig").iotaSelects(e, L);
+     // the indexer's head weights (a bf16 GEMV over the normed input)
+     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
+     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
+@@ -405,6 +407,7 @@
+         try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
+         try headWeights(e, L, x, iw);
+     }
++    if (requery) try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
+     if (indexer) e.fork();
+     if (own_kv and !first) {
+         // the compressor: pooled rows, normed, into the pool; the indexer's keys from the same rows
+@@ -414,7 +417,7 @@
+         try newKeys(e, L, lat, ratio, false);
+     }
+     if (indexer) {
+-        if (!first) try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
++        if (!first and !requery) try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
+         try e.index(L, iw);
+     }
+     const early: ?Received = if (early_on)
+@@ -425,7 +428,7 @@
+     // q group: wq_b
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+     try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
+-    try e.prefetchO(L);
++    if (!@import("block_index.zig").lateO(e, L)) try e.prefetchO(L);
+     if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
+     if (indexer) try e.swaStore(L, kv, kvn);
+     if (first and !early_on) {
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -126,9 +126,17 @@
+     const p = try e.blockPos(0, a, n);
+     const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
+     try e.scoreRows(qi, iw, src, ratio, a, n, p, nk, sc, if (e.cfg.mode(L) == .reindex) cp else null);
++    if (lateO(e, L)) try e.prefetchO(L);
+     try topkRange(e, L, sc, cp, nk, ratio, e.o.index_bound, n, sel, p);
+     try gatherRows(e, all[0], n);
+     try e.glue("counts", &.{ all[0], all[1], try e.buf("w.pos64", .{}, .i64, &.{e.n}), .{ .i = ratio } });
++}
++
++/// A layer that really scores keys issues O once, after its last local score tile.
++pub fn lateO(e: *const Emitter, L: u32) bool {
++    if (!e.o.l2pf_o_late or !e.branching() or e.o.format == .release_fp8) return false;
++    const md = e.cfg.mode(L);
++    return (md == .full or md == .reindex) and !iotaSelects(e, L);
+ }
+
+ /// The indexer behind `indexQuery`: scores over the keys, top-k (and a candidate source's blocks).
+@@ -158,6 +166,7 @@
+     }
+     const sc = try e.buf("L.scores", .{}, .f32, &.{ n, nk });
+     if (!iota) try e.scoreRows(qi, iw, src, ratio, 0, n, try e.pos(), nk, sc, if (reindex) cand else null);
++    if (lateO(e, L)) try e.prefetchO(L);
+     try e.topkOf(L, sc, cand, nk, ratio, e.o.index_bound);
+ }
+
+@@ -258,6 +267,7 @@
+         const nk = if (st >= n or e.o.rows) nvis else @max(@divFloor(e.start + a + rows, ratio), 1);
+         const sc = try e.buf("L.scores", .{}, .f32, &.{ rows, nk });
+         try e.scoreRows(qi, iw, src, ratio, a, rows, p, nk, sc, null);
++        if (a + rows == part.start + part.rows and lateO(e, L)) try e.prefetchO(L);
+         if (directTile(e, L, nk, rows)) {
+             // Keep the exact score tile, position slice, local ownership, collective and final recount.
+             // The original counts span can have a nonzero offset. No tile issues a count write.
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -110,7 +110,7 @@
+     if (e.o.format == .release_fp8) return; // no trellis words to prefetch: the release path runs without L2PF
+     const sizes = try e.srcSizes(try e.l2pfSources(L, .o));
+     var total: u64 = 0;
+-    var left = e.o.l2pf_budget;
++    var left = Emitter.budgetFor(e.o, .o);
+     for (sizes) |s| {
+         if (left < 16) break;
+         const n = @min(left, s) / 16 * 16;
+@@ -119,7 +119,7 @@
+     }
+     const pieces = std.math.divCeil(u64, total, @intCast(e.o.l2pf_chunk)) catch 1;
+     const grid: i64 = @max(1, @min(e.o.sms, @as(i64, @intCast(std.math.divCeil(u64, pieces, 128) catch 1))));
+-    const rows = e.take(sizes);
++    const rows = tableRows(Emitter.budgetFor(e.o, .o), sizes);
+     try e.ext("tf_dsv41_l2pf_v1.segments", &.{ .{ .opaque_table = (try e.buf("s.L{d}.pf.o", .{L}, .i64, &.{ rows, 2 })).t }, .{ .i = grid }, .{ .i = 128 }, .{ .i = e.o.l2pf_chunk }, .{ .b = true } });
+ }
+
+@@ -131,7 +131,7 @@
+ /// Site "f" (after the attention sublayer): the router's gate, then the shared expert's gate and up trellises.
+ pub fn prefetchF(e: *Emitter, L: u32) !void {
+     if (e.o.format == .release_fp8) return;
+-    try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.take(try e.srcSizes(try e.l2pfSources(L, .f))));
++    try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), tableRows(Emitter.budgetFor(e.o, .f), try e.srcSizes(try e.l2pfSources(L, .f))));
+ }
+
+ /// Site "x" of the block before `nxt` (after its MoE): `nxt`'s x group, then its q group.
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,15 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 181, 97, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 183, 97, 41, 67 }, counts);
++    for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_L2PF_O_LATE", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes" }) |raw| try check("TF_DSV41_L2PF_O_LATE", raw, false);
++    for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_REINDEX_FIRST", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes" }) |raw| try check("TF_DSV41_REINDEX_FIRST", raw, false);
++    for ([_][]const u8{ "0.5", "10.75", "128" }) |raw| try check("TF_DSV41_L2PF_O_MB", raw, true);
++    for ([_][]const u8{ "0", "-1", "128.1", "nan", "inf" }) |raw| try check("TF_DSV41_L2PF_O_MB", raw, false);
++    for ([_][]const u8{ "0.5", "10.75", "128" }) |raw| try check("TF_DSV41_L2PF_F_MB", raw, true);
++    for ([_][]const u8{ "0", "-1", "128.1", "nan", "inf" }) |raw| try check("TF_DSV41_L2PF_F_MB", raw, false);
+     for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_DRAFT_FULL_MARKOV", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes" }) |raw| try check("TF_DSV41_DRAFT_FULL_MARKOV", raw, false);
+     try check("TF_DSV41_IDX_BLK8", "2", true);
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -41,10 +41,27 @@
+     return get(buf[0..name.len :0]);
+ }
+
+-/// Applies TF_DSV41_L2PF_MB, _PACE_GBPS and _PACE_CTAS before planning (defaults 12 / 150 / 2).
++/// Same rounding as the shared cap. The zero sentinel means inherit and cannot be explicit.
++fn siteBytes(read: Get, comptime key: [:0]const u8) !u64 {
++    const raw = read(key) orelse return 0;
++    if (std.mem.trim(u8, raw, " \t").len == 0) return 0;
++    const mb = try @import("sys").environment.value(f64, key, raw, 0);
++    const n = @as(u64, @intFromFloat(@round(mb * (1 << 20)))) / 16 * 16;
++    if (n < 16) return error.InvalidEnvironment;
++    return n;
++}
++
++/// Resolve the caps once, before both the emitter and table plan.
+ pub fn apply(o: *block.Options, read: Get) !void {
+     const env = @import("sys").environment;
+-    if (try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0) == 0) return;
++    o.reindex_first = try env.value(bool, "TF_DSV41_REINDEX_FIRST", read("TF_DSV41_REINDEX_FIRST"), false);
++    o.l2pf_o_late = try env.value(bool, "TF_DSV41_L2PF_O_LATE", read("TF_DSV41_L2PF_O_LATE"), false);
++    o.l2pf_o_bytes = try siteBytes(read, "TF_DSV41_L2PF_O_MB");
++    o.l2pf_f_bytes = try siteBytes(read, "TF_DSV41_L2PF_F_MB");
++    if (try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0) == 0) {
++        if (o.l2pf_o_late or o.l2pf_o_bytes != 0 or o.l2pf_f_bytes != 0) return error.InvalidEnvironment;
++        return;
++    }
+     o.l2pf_x_bytes = try xBytes(read);
+     if (read("TF_DSV41_L2PF_MB")) |v| {
+         const mb = try env.value(f64, "TF_DSV41_L2PF_MB", v, mib(o.l2pf_budget));
+@@ -72,6 +89,7 @@
+     var s: Settings = .{};
+     s.mode = @fromBackingInt(@intCast(try env.value(u8, "TF_DSV41_L2PF", read("TF_DSV41_L2PF"), 0)));
+     s.match_f = try @import("serve_knobs.zig").matchF(read);
++    if (o.l2pf_o_bytes != try siteBytes(read, "TF_DSV41_L2PF_O_MB") or o.l2pf_f_bytes != try siteBytes(read, "TF_DSV41_L2PF_F_MB")) return error.InvalidEnvironment;
+     if (s.mode == .off) return s;
+     if (o.l2pf_x_bytes != try xBytes(read)) return error.InvalidEnvironment;
+     s.rows = try env.value(u32, "TF_DSV41_L2PF_ROWS", read("TF_DSV41_L2PF_ROWS"), s.rows);
+@@ -262,7 +280,7 @@
+     }
+     if (s.match_f) log.info("l2pf: {d} BF16 site f tables for windows over {d} rows, {d} bytes", .{ p.gates.offsets.count(), p.gates.limit, host.items.len * @sizeOf(i64) });
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, {d:.1} MiB per o/f site, x cap {d:.1} MiB, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), mib(block.Emitter.budgetFor(f.opts, .x)), p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, caps o {d:.3} / f {d:.3} / x {d:.3} MiB, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(block.Emitter.budgetFor(f.opts, .o)), mib(block.Emitter.budgetFor(f.opts, .f)), mib(block.Emitter.budgetFor(f.opts, .x)), p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -261,7 +261,10 @@
+                 const main = r.stream;
+                 r.stream = b.stream;
+                 defer r.stream = main;
+-                try r.issueOn(b.stream, c, r.scratch);
++                if (std.mem.startsWith(u8, c.name, "tf_dsv41_l2p"))
++                    try r.prefetch(c)
++                else
++                    try r.issueOn(b.stream, c, r.scratch);
+                 if (c.mark > 0) try (b.marks[c.mark - 1] orelse return error.NoBranchMark).record(b.stream);
+                 return;
+             }
+@@ -279,19 +282,22 @@
+                 return r.issueOn(d.stream, c, r.scratch);
+             }
+         }
+-        if (std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) {
+-            const p = r.l2pf orelse return;
+-            if (r.rows > p.rows) {
+-                p.skipped_rows += 1;
+-                return;
+-            }
+-            try p.fork.record(r.stream);
+-            try p.stream.wait(p.fork);
+-            p.open = true;
+-            p.launches += 1;
+-            return r.issueOn(p.stream, c, r.scratch);
+-        }
++        if (std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) return r.prefetch(c);
+         return r.issueOn(r.stream, c, r.scratch);
++    }
++
++    /// An L2 prefetch on its own stream, behind what the runner's stream (or the branch's) has issued so far.
++    fn prefetch(r: *Runner, c: *const calls.Call) !void {
++        const p = r.l2pf orelse return;
++        if (r.rows > p.rows) {
++            p.skipped_rows += 1;
++            return;
++        }
++        try p.fork.record(r.stream);
++        try p.stream.wait(p.fork);
++        p.open = true;
++        p.launches += 1;
++        return r.issueOn(p.stream, c, r.scratch);
+     }
+
+     /// The main stream waits for the deferred coefficients' stream (mhc.await_coefs).
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -107,6 +107,7 @@
+     f.opts.rot_fold = try rotFold(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
++    if ((f.opts.l2pf_o_late or f.opts.reindex_first) and !f.opts.branches) return error.InvalidEnvironment;
+     if (try pk.searchFirst(&env)) {
+         if (!f.opts.branches) {
+             std.log.scoped(.dsv41).err("TF_DSV41_SEARCH_FIRST=1 needs TF_DSV41_BRANCHES=1 (the side stream its keys go to)", .{});
+diff --git a/zig/src/families/deepseek_v41/session_identity.zig b/zig/src/families/deepseek_v41/session_identity.zig
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -26,8 +26,10 @@
+     switch (@typeInfo(T)) {
+         .@"struct" => if (@hasDecl(T, "items")) hashValue(h, item.items()) else {
+             inline for (@typeInfo(T).@"struct".field_names) |field| {
+-                // The X cap affects only how many immutable weight bytes are prefetched.
+-                if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "l2pf_x_bytes")) continue;
++                // Prefetch and stream ordering leave the persisted tensors unchanged.
++                if (comptime T == @import("block.zig").Options and (std.mem.eql(u8, field, "l2pf_x_bytes") or
++                    std.mem.eql(u8, field, "l2pf_o_bytes") or std.mem.eql(u8, field, "l2pf_f_bytes") or
++                    std.mem.eql(u8, field, "l2pf_o_late") or std.mem.eql(u8, field, "reindex_first"))) continue;
+                 // Keep the 0284 digest until a trial actually changes the reduction.
+                 const save = if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "dense_k12_w8"))
+                     item.dense_k12_w8
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -69,7 +69,22 @@
+     wire = withSetting(wire, 54, @intFromBool(prefill_pace2));
+     const full_markov = try env.read(bool, "TF_DSV41_DRAFT_FULL_MARKOV", false);
+     wire = withSetting(wire, 55, @intFromBool(full_markov));
++    const late_o = try env.read(bool, "TF_DSV41_L2PF_O_LATE", false);
++    const requery = try env.read(bool, "TF_DSV41_REINDEX_FIRST", false);
++    const site_caps = trialRaw("TF_DSV41_L2PF_O_MB") != null or trialRaw("TF_DSV41_L2PF_F_MB") != null;
++    wire = withSetting(wire, 56, @intFromBool(late_o or requery));
++    wire = withSetting(wire, 57, @intFromBool(site_caps));
+     try agree(plan, fitted.protocol(wire));
++    if (late_o or requery or site_caps) {
++        try agree(plan, settingsWire(&trialRaw, 310, &.{
++            "TF_DSV41_L2PF_O_LATE",    "TF_DSV41_REINDEX_FIRST", "TF_DSV41_SEARCH_FIRST", "TF_DSV41_BRANCHES",
++            "TF_DSV41_BRANCHES_ROWS",  "TF_DSV41_L2PF",          "TF_DSV41_L2PF_MB",      "TF_DSV41_L2PF_ROWS",
++            "TF_DSV41_L2PF_O_MB",      "TF_DSV41_L2PF_F_MB",     "TF_DSV41_L2PF_X_MB",    "TF_DSV41_L2PF_PACE_GBPS",
++            "TF_DSV41_L2PF_PACE_CTAS", "TF_DSV41_PACK12_L2PF_F", "TF_DSV41_IDX_IOTA",     "TF_DSV41_QKV_COLS",
++        }));
++        if (((late_o or requery) and !try env.read(bool, "TF_DSV41_BRANCHES", false)) or
++            ((late_o or site_caps) and try env.read(u8, "TF_DSV41_L2PF", 0) == 0)) return error.InvalidEnvironment;
++    }
+     if (full_markov) {
+         try agree(plan, settingsWire(&trialRaw, 308, &.{
+             "TF_DSV41_DRAFTS",        "TF_DSV41_DRAFT_GRAPHS",     "TF_DSV41_SLOT_DRAFTS",       "TF_DSV41_DS_HEAD2",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -69,6 +69,10 @@
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_FULL_MARKOV", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_O_LATE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_REINDEX_FIRST", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_O_MB", .scope = .dsv41, .kind = .positive_real, .max = 128, .trim = " \t", .forms = "a finite number above 0 up to 128 MiB (unset inherits L2PF_MB)" },
++    .{ .name = "TF_DSV41_L2PF_F_MB", .scope = .dsv41, .kind = .positive_real, .max = 128, .trim = " \t", .forms = "a finite number above 0 up to 128 MiB (unset inherits L2PF_MB)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

@@ -65,6 +65,71 @@ class Profiles(unittest.TestCase):
         return self.bash("-euc", 'source scripts/config.sh; check_session_fairness; check_session_disk_knobs; check_prefill_rows; '
                          'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
 
+    def test_v170_markov_and_l2pf(self):
+        values = dict(DRAFT_FULL_MARKOV="1", L2PF_O_LATE="1", REINDEX_FIRST="1", BUS_PIECES="4",
+                      BUS_LEAD_US="18", L2PF_O_MB="6", L2PF_F_MB="10.75", L2PF_PACE_GBPS="200")
+        for profile in ("quality", "rb-quality", "sprint", "turbo", "balanced", "strict"):
+            active = profile in ("turbo", "quality", "rb-quality", "sprint")
+            capped = profile in ("quality", "rb-quality")
+            base = self.engine(PROFILE=profile)
+            for key in values:
+                pref = "TF_DSV41_" + key + "="
+                if key == "L2PF_PACE_GBPS":
+                    exp = [pref + ("200" if capped else "150")]
+                elif key in ("L2PF_O_MB", "L2PF_F_MB"):
+                    exp = [pref + values[key]] if capped else []
+                else:
+                    exp = [pref + values[key]] if active else []
+                self.assertEqual([v for v in base if v.startswith(pref)], exp, (profile, key))
+            for prefix in ("", "TF_DSV41_"):
+                live = self.engine(PROFILE=profile, **{prefix + k: v for k, v in values.items()})
+                for key, v in values.items():
+                    pref = "TF_DSV41_" + key + "="
+                    self.assertEqual([x for x in live if x.startswith(pref)], [pref + v])
+                if active:
+                    for setting in ("DRAFT_TOPK=1", "CHOOSE=par", "DRAFT_GRAPHS=1", "DS_HEAD2=1", "PACK12_L2PF_F=1"):
+                        self.assertIn("TF_DSV41_" + setting, live)
+            off = self.engine(PROFILE=profile, DRAFT_FULL_MARKOV="0", L2PF_O_LATE="0",
+                              REINDEX_FIRST="0", BUS_PIECES="0", BUS_LEAD_US="0")
+            for key in ("DRAFT_FULL_MARKOV", "L2PF_O_LATE", "REINDEX_FIRST", "BUS_PIECES", "BUS_LEAD_US"):
+                self.assertFalse(any(x.startswith("TF_DSV41_" + key + "=") for x in off), (profile, key))
+        for slots in range(1, 17):
+            live = self.engine(PROFILE="turbo", PARALLEL=str(slots), DRAFT_FULL_MARKOV="1")
+            self.assertIn("TF_DSV41_DRAFT_FULL_MARKOV=1", live)
+            self.assertIn("TF_DSV41_SLOTS=" + str(slots), live)
+        for pieces, lead in (("1", "0"), ("64", "63")):
+            live = self.engine(BUS_PIECES=pieces, BUS_LEAD_US=lead, L2PF_F_MB="128", L2PF_O_MB="0.5")
+            self.assertIn("TF_DSV41_BUS_PIECES=" + pieces, live)
+            self.assertEqual("TF_DSV41_BUS_LEAD_US=" + lead in live, lead != "0")
+        for kwargs in (dict(DRAFT_TOPK="0", CHOOSE="serial"), dict(DS_HEAD2="0")):
+            self.assertIn("TF_DSV41_DRAFT_FULL_MARKOV=1", self.engine(DRAFT_FULL_MARKOV="1", **kwargs))
+
+    def test_v170_markov_l2pf_refusals_and_reset(self):
+        keys = "DRAFT_FULL_MARKOV REINDEX_FIRST L2PF_O_LATE BUS_PIECES BUS_LEAD_US L2PF_O_MB L2PF_F_MB L2PF_PACE_GBPS".split()
+        for bad in (dict(DRAFT_FULL_MARKOV="1", PARALLEL="17"), dict(DRAFT_FULL_MARKOV="1", DRAFTS="0"),
+                    dict(DRAFT_FULL_MARKOV="1", EXTRA_TF_ENV="TF_DSV41_SLOT_DRAFTS=0"),
+                    dict(DRAFT_FULL_MARKOV="1", TF_DSV41_DRAFT_GRAPHS="0"),
+                    dict(REINDEX_FIRST="1", BRANCHES="0"), dict(L2PF_O_LATE="1", L2PF="0"),
+                    dict(BUS_PIECES="65"), dict(BUS_PIECES="4", BUS_LEAD_US="64"),
+                    dict(BUS_PIECES="0", BUS_LEAD_US="12"), dict(BUS_PIECES="1", L2PF="0"), dict(L2PF_O_MB="0"),
+                    dict(L2PF_F_MB="0.0000001"), dict(L2PF_PACE_GBPS="1801"), dict(L2PF_O_MB="128.1"),
+                    dict(L2PF_F_MB="10,75"), dict(L2PF_O_MB="10.75", L2PF="0")):
+            with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(**bad)
+        for k in keys:
+            alias = "TF_DSV41_" + k
+            for bad in ({k: "nan"}, {alias: "-1"}, {k: "1", alias: "2"}, {"EXTRA_TF_ENV": alias + "=1"}):
+                with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**bad)
+        local = self.root / "scripts/local.sh"
+        local.write_text("PROFILE=turbo\nPORT=9020\n" + "".join(
+            f"export {k}=1\nTF_DSV41_{k}=1\n" for k in keys))
+        self.bash("scripts/switch.sh", "strict", "--no-restart")
+        self.assertIn("PORT=9020", local.read_text())
+        self.assertIn("PROFILE=strict", local.read_text())
+        for key in keys:
+            self.assertNotIn(key, local.read_text())
+
     def test_v170_plus_runtime_only(self):
         keys = "VERIFY40 IDX_BLK8 IDX_DIRECT COPY_CHAIN COPY_DOT PREFILL_LONG_512 PREFILL_PACE2".split()
         default_on = {"COPY_CHAIN", "COPY_DOT"}

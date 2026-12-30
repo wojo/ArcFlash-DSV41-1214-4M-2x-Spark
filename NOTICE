@@ -137,3 +137,7 @@ spark-attic (optional GB10 display carveout lending)
 
 libjpeg-turbo & libwebp (image decoding libraries installed in vision container)
   BSD-3-Clause / IJG / zlib (libjpeg-turbo) and BSD-3-Clause (libwebp).
+
+ArcFlash 0308 through 0311 adapt community contributions from @mbicz
+(ArcFlash PR 3), @plotarmordev (Mia PR 372) and @volfco (Mia PRs 374,
+375 and 381). See CREDITS.md for source revisions and modifications.

@@ -112,10 +112,10 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
 #   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 (L0..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
 #   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=auto (+ ENGRAM_X8_TP=1 & ENGRAM_OWN_PF=auto on plain-BF16 engram.wkv checkpoints), ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
-#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, 128/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=3, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
+#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, DRAFT_FULL_MARKOV=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, L2PF_O_LATE=1, REINDEX_FIRST=1, BUS_PIECES=4, BUS_LEAD_US=18, L2PF_O_MB=6, L2PF_F_MB=10.75, L2PF_PACE_GBPS=200, 128/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=3, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
-#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 L0..19, PF_16K=1, PF_KEEP_WS=1, LIN2_ROT=1, X3LD_COMPACT_TILES=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
+#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 L0..19, PF_16K=1, PF_KEEP_WS=1, LIN2_ROT=1, X3LD_COMPACT_TILES=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, DRAFT_FULL_MARKOV=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, L2PF_O_LATE=1, REINDEX_FIRST=1, BUS_PIECES=4, BUS_LEAD_US=18, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
 # ArcFlash v1.7.0. Opt-in trials stay 0/off by default; proven bit-exact winners resolve per profile in v170_defaults().
 ENGRAM_OFF_PLAN="${ENGRAM_OFF_PLAN:-${TF_DSV41_ENGRAM_OFF_PLAN:-0}}"
 GAP="${GAP:-${TF_DSV41_GAP:-0}}"
@@ -563,14 +563,18 @@ ENGRAM_REAP_BATCH="${ENGRAM_REAP_BATCH:-1}"
 ENGRAM_CACHE="${ENGRAM_CACHE:-524288}"
 L2PF="${L2PF:-1}"
 L2PF_MB="${L2PF_MB:-12}"
-L2PF_O_MB="${L2PF_O_MB:-16}"
-L2PF_F_MB="${L2PF_F_MB:-11}"
+# acbbd40 declared 16/11 here but sent neither. Only explicit caps (or quality/rb-quality profile defaults in v170_defaults) override the shared budget.
+_v170_o_mb="${L2PF_O_MB:-${TF_DSV41_L2PF_O_MB:-}}"
+_v170_f_mb="${L2PF_F_MB:-${TF_DSV41_L2PF_F_MB:-}}"
+_v170_pace_explicit="${L2PF_PACE_GBPS:-${TF_DSV41_L2PF_PACE_GBPS:-}}"
+L2PF_O_MB="${_v170_o_mb:-16}"
+L2PF_F_MB="${_v170_f_mb:-11}"
 L2PF_X_MB="${L2PF_X_MB:-${TF_DSV41_L2PF_X_MB:-}}"  # unset inherits L2PF_MB
 L2PF_HEAD_MB="${L2PF_HEAD_MB:-16}"
 L2PF_DELAY_US="${L2PF_DELAY_US:-}"
 L2PF_ENGRAM_LATE="${L2PF_ENGRAM_LATE:-1}"
 ENGRAM_WKV_SHARD="${ENGRAM_WKV_SHARD:-1}"
-L2PF_PACE_GBPS="${L2PF_PACE_GBPS:-150}"
+L2PF_PACE_GBPS="${_v170_pace_explicit:-150}"
 L2PF_SITE_MASK="${L2PF_SITE_MASK:-}"
 L2PF_O_NO_IX="${L2PF_O_NO_IX:-}"
 L2PF_F2="${L2PF_F2:-1}"
@@ -881,6 +885,35 @@ v170_defaults() {
   fi
   _v170_set_default PACK12_L2PF_F "$pack12_l2f_def"
   _v170_set_default DRAFT_TOPK "$topk_def"
+  local markov_def=0 l2_olate_def=0 reindex_def=0 bus_pieces_def=0 bus_lead_def=0
+  if (( active )); then
+    if [[ "$TP" == 2 && "$DRAFTS" == 1 && "$PARALLEL" =~ ^([1-9]|1[0-6])$ &&
+          "${DRAFT_GRAPHS:-1}" == 1 && "${TF_DSV41_DRAFT_GRAPHS:-1}" == 1 &&
+          "${TF_DSV41_DRAFTS:-1}" == 1 && "${TF_DSV41_SLOTS:-$PARALLEL}" == "$PARALLEL" &&
+          "${TF_DSV41_SLOT_DRAFTS:-1}" == 1 &&
+          "${EXTRA_TF_ENV:-}" != *TF_DSV41_SLOT_DRAFTS=0* &&
+          "${EXTRA_TF_ENV:-}" != *TF_DSV41_DRAFT_GRAPHS=0* ]]; then
+      markov_def=1
+    fi
+    if [[ "$TP" == 2 && "$BRANCHES" == 1 ]]; then
+      reindex_def=1
+      [[ "$L2PF" == 1 ]] && l2_olate_def=1
+    fi
+    if [[ "$TP" == 2 && "$L2PF" == 1 ]]; then
+      bus_pieces_def=4
+      if [[ "$PROFILE" == quality || "$PROFILE" == rb-quality ]]; then
+        if [[ -z "$_v170_o_mb" ]]; then _v170_o_mb=6; L2PF_O_MB=6; fi
+        if [[ -z "$_v170_f_mb" ]]; then _v170_f_mb=10.75; L2PF_F_MB=10.75; fi
+        if [[ -z "$_v170_pace_explicit" ]]; then L2PF_PACE_GBPS=200; fi
+      fi
+    fi
+  fi
+  _v170_set_default DRAFT_FULL_MARKOV "$markov_def"
+  _v170_set_default L2PF_O_LATE "$l2_olate_def"
+  _v170_set_default REINDEX_FIRST "$reindex_def"
+  _v170_set_default BUS_PIECES "$bus_pieces_def"
+  [[ "$BUS_PIECES" != 0 ]] && (( active )) && [[ "$TP" == 2 && "$L2PF" == 1 ]] && bus_lead_def=18
+  _v170_set_default BUS_LEAD_US "$bus_lead_def"
   _v170_set_default CHOOSE "$choose_def"
   _v170_set_default PF_MHC_STORES "$mhc_st_def"
   _v170_set_default C1_TEMPLATE_DRAFT "$c1_tpl_def"
@@ -1181,12 +1214,41 @@ arc_fit_apply() {
 
 check_v170_knobs() {
   local key extra raw
-  for key in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES PAGE_SORT; do
+  for key in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES PAGE_SORT DRAFT_FULL_MARKOV L2PF_O_LATE REINDEX_FIRST; do
     raw=TF_DSV41_$key
     [[ "${!key}" == 0 || "${!key}" == 1 ]] || die "$key must be 0 or 1"
     [[ "${!raw:-${!key}}" == "${!key}" ]] || die "$key conflicts with $raw"
     [[ "${!key}" == 0 || "$TP" == 2 ]] || die "$key requires TP=2"
   done
+  local l2_trial=0
+  for key in BUS_PIECES BUS_LEAD_US L2PF_O_MB L2PF_F_MB L2PF_PACE_GBPS; do
+    raw=TF_DSV41_$key
+    [[ "${!raw:-${!key}}" == "${!key}" ]] || die "$key conflicts with $raw"
+  done
+  [[ "$BUS_PIECES" =~ ^(0|[1-9]|[1-5][0-9]|6[0-4])$ ]] || die "BUS_PIECES must be 0..64"
+  [[ "$BUS_LEAD_US" =~ ^(0|[1-9]|[1-5][0-9]|6[0-3])$ ]] || die "BUS_LEAD_US must be 0..63"
+  [[ "$BUS_PIECES" != 0 || "$BUS_LEAD_US" == 0 ]] || die "BUS_LEAD_US needs BUS_PIECES=1..64"
+  [[ "$L2PF_O_LATE$REINDEX_FIRST" == 00 || "$BRANCHES" == 1 ]] || die "L2PF_O_LATE and REINDEX_FIRST require BRANCHES=1"
+  if [[ "$BUS_PIECES" != 0 || "$L2PF_O_LATE" == 1 || -n "$_v170_o_mb$_v170_f_mb" ]]; then
+    l2_trial=1
+    [[ "$TP" == 2 && "$L2PF" == 1 ]] || die "Site budgets, L2PF_O_LATE and BUS_PIECES require TP=2 L2PF=1"
+  fi
+  for key in L2PF_O_MB L2PF_F_MB L2PF_PACE_GBPS; do
+    [[ "$key" != L2PF_O_MB || -n "$_v170_o_mb" ]] || continue
+    [[ "$key" != L2PF_F_MB || -n "$_v170_f_mb" ]] || continue
+    [[ "${!key}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] || die "$key must be numeric"
+    if [[ "$key" == L2PF_PACE_GBPS ]]; then
+      LC_ALL=C awk -v v="${!key}" 'BEGIN { exit !(v+0 >= 1 && v+0 <= 1800) }' || die "$key must be 1..1800"
+    else
+      LC_ALL=C awk -v v="${!key}" 'BEGIN { exit !(v*1048576 >= 15.5 && v+0 <= 128) }' || die "$key must round to at least 16 bytes and be at most 128 MiB"
+    fi
+  done
+  if [[ "$DRAFT_FULL_MARKOV" == 1 ]]; then
+    [[ "$DRAFTS" == 1 && "$PARALLEL" =~ ^([1-9]|1[0-6])$ && "${DRAFT_GRAPHS:-1}" == 1 &&
+       "${TF_DSV41_DRAFT_GRAPHS:-1}" == 1 && "${TF_DSV41_DRAFTS:-1}" == 1 &&
+       "${TF_DSV41_SLOTS:-$PARALLEL}" == "$PARALLEL" && "${TF_DSV41_SLOT_DRAFTS:-1}" == 1 ]] ||
+      die "DRAFT_FULL_MARKOV requires DRAFTS=1 DRAFT_GRAPHS=1 and PARALLEL=1..16"
+  fi
   if [[ "$PACK12_L2PF_F" == 1 ]]; then
     [[ ( "$PACK12" == router || "$PACK12" == both ) && "$L2PF" == 1 ]] ||
       die "PACK12_L2PF_F requires L2PF=1 with PACK12=router or both"
@@ -1197,10 +1259,10 @@ check_v170_knobs() {
   esac
   [[ "${TF_DSV41_CHOOSE:-$CHOOSE}" == "$CHOOSE" ]] || die "CHOOSE conflicts with TF_DSV41_CHOOSE"
   local sampling=0
-  if [[ "$DRAFT_TOPK" == 1 || "$CHOOSE" == par ]]; then
+  if [[ "$DRAFT_TOPK" == 1 || "$CHOOSE" == par || "$DRAFT_FULL_MARKOV" == 1 ]]; then
     sampling=1
     [[ "$TP" == 2 && "$DRAFTS" == 1 && "${TF_DSV41_DRAFT_GRAPHS:-1}" == 1 ]] ||
-      die "DRAFT_TOPK or CHOOSE=par requires TP=2 and DRAFTS=1 with draft graphs"
+      die "DRAFT_TOPK, CHOOSE=par or DRAFT_FULL_MARKOV requires TP=2 and DRAFTS=1 with draft graphs"
   fi
   if [[ "$PAGE_SORT" == 1 ]]; then
     [[ "$ARENA" == pack && "${TF_DSV41_ARENA:-pack}" == pack ]] || die "PAGE_SORT requires ARENA=pack"
@@ -1240,6 +1302,8 @@ check_v170_knobs() {
   fi
   for extra in ${EXTRA_TF_ENV:-}; do
     case "${extra%%=*}" in
+      TF_DSV41_DRAFT_FULL_MARKOV|TF_DSV41_L2PF_O_LATE|TF_DSV41_REINDEX_FIRST|TF_DSV41_BUS_PIECES|TF_DSV41_BUS_LEAD_US|\
+      TF_DSV41_L2PF_O_MB|TF_DSV41_L2PF_F_MB|TF_DSV41_L2PF_PACE_GBPS|\
       TF_DSV41_PACK12_L2PF_F|TF_DSV41_C1_TEMPLATE_DRAFT|TF_DSV41_VISION_CUT_IN|\
       TF_DSV41_DRAFT_TOPK|TF_DSV41_CHOOSE|TF_DSV41_PF_MHC_STORES|TF_DSV41_PAGE_SORT)
         die "Set ${extra%%=*} directly so both ranks validate it" ;;
@@ -1263,7 +1327,12 @@ check_v170_knobs() {
         die "Set ${extra%%=*} directly so both ranks validate it" ;;
       TF_DSV41_R1|TF_DSV41_KV_NORM_STORE|TF_DSV41_MHC_DEFER|TF_DSV41_MHC_DEFER_AT|TF_DSV41_COEF_LATE)
         [[ "$FRONT_SPLIT" == off || "$FRONT_SPLIT" == 0 ]] || die "FRONT_SPLIT conflicts with ${extra%%=*} in EXTRA_TF_ENV" ;;
+      TF_DSV41_SLOT_DRAFTS)
+        [[ "$DRAFT_FULL_MARKOV" == 0 || "${extra#*=}" == 1 ]] || die "DRAFT_FULL_MARKOV needs slot drafts" ;;
+      TF_DSV41_BRANCHES)
+        [[ "$L2PF_O_LATE$REINDEX_FIRST" == 00 || "${extra#*=}" == 1 ]] || die "Search ordering needs BRANCHES=1" ;;
       TF_DSV41_L2PF)
+        [[ "$l2_trial" == 0 || "${extra#*=}" == 1 ]] || die "Prefetch trials need L2PF=1"
         [[ -z "$L2PF_X_MB" ]] || die "L2PF_X_MB conflicts with TF_DSV41_L2PF in EXTRA_TF_ENV"
         [[ "$PACK12_L2PF_F" == 0 || "${extra#*=}" == 1 ]] || die "PACK12_L2PF_F conflicts with ${extra%%=*}" ;;
     esac
@@ -1742,6 +1811,14 @@ dsv41_engine_env() {
   [[ "$PACK12" == off || "$PACK12" == 0 ]] || _out+=("TF_DSV41_PACK12=$PACK12")
   [[ "$DENSE_K12_W8" == 0 ]] || _out+=("TF_DSV41_DENSE_K12_W8=$DENSE_K12_W8")
   [[ -z "$L2PF_X_MB" ]] || _out+=("TF_DSV41_L2PF_X_MB=$L2PF_X_MB")
+  # These are runtime switches. They add no AOT shapes.
+  if [[ "$1" != AOT_ENV ]]; then
+    [[ -z "$_v170_o_mb" ]] || _out+=("TF_DSV41_L2PF_O_MB=$_v170_o_mb")
+    [[ -z "$_v170_f_mb" ]] || _out+=("TF_DSV41_L2PF_F_MB=$_v170_f_mb")
+    for knob in DRAFT_FULL_MARKOV L2PF_O_LATE REINDEX_FIRST BUS_PIECES BUS_LEAD_US; do
+      [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=${!knob}")
+    done
+  fi
   [[ "$CHOOSE" != par ]] || _out+=("TF_DSV41_CHOOSE=par")
   for knob in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES; do
     [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=1")

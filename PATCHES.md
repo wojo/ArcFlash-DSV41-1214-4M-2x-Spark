@@ -1,10 +1,25 @@
 # Patch inventory for `zig/patches-upstream`
 
-ArcFlash `v1.7-dev` carries **306 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0284` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.6.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/36bad31b8f8447598755eded3dbd400ae613ef6d) byte for byte. Apply `0001..0292` and `0294..0307` in filename order. The intentional gap keeps shipped test identifiers stable.
+ArcFlash `v1.7-dev` carries **310 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0284` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.6.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/36bad31b8f8447598755eded3dbd400ae613ef6d) byte for byte. Apply `0001..0292` and `0294..0311` in filename order. The intentional gap keeps shipped test identifiers stable.
 
-Build input hashes are `6445bea52ff4` for the default recipe and `3ce569823475` with `CUDA_135=1`. The release reference is `d02d492c92ef`. The launcher enables the checkpoint-dependent quality preset described below. All trial switches remain opt-in.
+Build input hashes are `b12bb769b9ca` for the default recipe and `79c4dff36874` with `CUDA_135=1`. The release reference is `d02d492c92ef`. The launcher enables the checkpoint-dependent quality preset described below. The additional switches below are opt-in. The four main profiles retain their validated 0299 defaults.
 
 ---
+
+### Full Markov, DSML and prefetch experiments
+
+This overlay preserves all 306 patch files in `acbbd409d6747981da18bd8416c5160b15e2d2e2`. The earlier default build input hash was `6445bea52ff4`. All five new switches default to zero. See [credits](CREDITS.md#community-ports-after-0307).
+
+| Patch | Control | Scope |
+|---|---|---|
+| `0308-draft-full-markov.patch` | `DRAFT_FULL_MARKOV=1` | TP2 device drafting at 1..16 slots. Apply Markov over the sharded vocabulary, refine an eligible DS_HEAD2 scan after bias and select the local shortlist at each step. DRAFT_TOPK remains independent. CHOOSE still controls the target. |
+| `0309-dsml-unoffered-tools.patch` | Parser correction, always active | Whole and streamed chat report well-formed undeclared DSML invokes after the block closes. Preserve explicit tool suppression and incomplete Unicode markers during paced output. Clients must validate names and arguments against their own allowlist before any execution. |
+| `0310-l2pf-o-late-reindex-first.patch` | `L2PF_O_LATE=1`, `REINDEX_FIRST=1` | Independently move O behind local score reads and reindex queries to main. Requires branches. New-key SEARCH_FIRST stays independent. Add optional O/F MiB overrides with the same 16-byte alignment as the common budget. |
+| `0311-bus-pieces.patch` | `BUS_PIECES=1..64`, `BUS_LEAD_US=0..63` | Alternate L2 hint kernel over the existing O, F and X lists including xc and relocated O. Lead requires pieces. F and X include 410 ns per row after the first. |
+
+The shell previously declared O and F values of 16 and 11 without forwarding them. Unset O/F still inherit `L2PF_MB`, normally 12 MiB. Explicit `L2PF_O_MB=6 L2PF_F_MB=10.75 L2PF_PACE_GBPS=200` is a test configuration. The existing pace default is 150. The X cap, PACK12 alternate F tables and independent head settings retain their prior scope.
+
+For sampled drafts, each next shortlist uses a greedy provisional predecessor. The chain uses its actual preceding token. The proposal distribution can change. Target verification is unchanged. Measure acceptance, elapsed time and output correctness on both ranks before enabling any experiment.
 
 ## 1. Base Optimization Stack: `jayleaton` `PF_8K` CUDA/FP8 Kernel Stack (`0001..0147`, 64,575 lines)
 

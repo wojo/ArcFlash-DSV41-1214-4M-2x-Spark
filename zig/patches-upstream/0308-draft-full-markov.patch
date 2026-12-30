@@ -1,0 +1,670 @@
+Subject: [PATCH] ArcFlash 0308 Full-vocabulary Markov draft ranking with staged top-k for TensorFold 1ce28b9630b8
+Rebased from wojo/ArcFlash-DSV41-1214-4M-2x-Spark #3 by @mbicz. Default off.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -442,6 +442,7 @@
+ | `TF_DSV41_DRAFT_TEMP_SCALE` | tool, test | other |
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
+ | `TF_DSV41_CHOOSE` | tool, test | other |
++| `TF_DSV41_DRAFT_FULL_MARKOV` | tool, test | other |
+ | `TF_DSV41_DRAFT_TOPK` | tool, test | other |
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_DS_HEAD2` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -824,6 +824,7 @@
+ | `TF_DSV41_DRAFT_ATTN_SPLIT_ROWS` | a whole row count from 0 to 128 (default 0) |
+ | `TF_DSV41_DRAFT_TIMED` | 0 or 1 |
+ | `TF_DSV41_CHOOSE` | Default `serial` (also `0` or `off`). Set `par` on both TP2 ranks for parallel exponentials and keyed draws in the speculative GPU token choice. The host still decides the accepted token. |
++| `TF_DSV41_DRAFT_FULL_MARKOV` | Default 0. Set 1 on both TP2 ranks to rank each DSpark step across the vocabulary using the previous greedy candidate. Requires device drafts and at most 16 slots. The existing chain still samples the shortlist. |
+ | `TF_DSV41_DRAFT_TOPK` | Default 0. Set 1 on both TP2 ranks to accelerate the fixed 64 local DSpark candidates per row. Applies before request-specific sampling, including greedy passes, where each rank has 64 through 65,536 columns. Keeps the same candidate width, logits and ordering. |
+ | `TF_DSV41_ENGRAM_AIO` | 0 or 1 |
+ | `TF_DSV41_ENGRAM_POLL` | 0 or 1 |
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -691,6 +691,151 @@
+         }
+     }
+ }
++
++// -- Full-vocabulary semi-autoregressive Markov draft candidate scoring (TF_DSV41_DRAFT_FULL_MARKOV) ----------------
++
++// Seed prev[s] = s64[s * n] (the staged anchor token for each slot s in 0..S-1). Grid (1, 1, 1), block (32, 1, 1).
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_ds_fm_init(const long long* __restrict__ s64, int S, int n, int vocab_total, int* __restrict__ prev) {
++    const int s = (int)threadIdx.x;
++    if (s >= S) return;
++    const long long a = s64[(long long)s * n];
++    prev[s] = (a >= 0 && a < vocab_total) ? (int)a : -1;
++}
++
++// For draft step j (0 <= j < n), write scores[s, v] = base[(s * n + j) * V + v] + dot(w2[vocab_lo + v], w1[prev[s]]).
++// Grid (blocks, 1, 1), block (256, 1, 1) = 8 warps/CTA, 1 warp per vocab row v. Reads w2 once across all S slots.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_fm_score(const float* __restrict__ base, const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
++                  const int* __restrict__ prev, float* __restrict__ scores, int S, int n, int j, int V, int vocab_lo,
++                  int vocab_total, int R) {
++    const int tid = (int)threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    if (R == 256 && S <= 16) {
++        __shared__ __align__(16) uint16_t sh_w1[16][256];
++        for (int s = 0; s < S; ++s) {
++            const int p = prev[s];
++            sh_w1[s][tid] = (p >= 0 && p < vocab_total) ? w1[(size_t)p * 256 + tid] : (uint16_t)0;
++        }
++        __syncthreads();
++        for (int v = (int)blockIdx.x * 8 + warp; v < V; v += (int)gridDim.x * 8) {
++            const uint4 wv = ef_ld_nc_evict_first128(w2 + (size_t)(vocab_lo + v) * 256 + lane * 8);
++            float wf[8];
++            ef_widen8(wv, wf);
++            for (int s = 0; s < S; ++s) {
++                const uint4 av = *reinterpret_cast<const uint4*>(&sh_w1[s][lane * 8]);
++                float af[8];
++                ef_widen8(av, af);
++                float dot = 0.0f;
++#pragma unroll
++                for (int i = 0; i < 8; ++i) dot = __fadd_rn(dot, __fmul_rn(wf[i], af[i]));
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffffu, dot, o));
++                if (lane == 0) scores[(size_t)s * V + v] = __fadd_rn(base[(size_t)(s * n + j) * V + v], dot);
++            }
++        }
++    } else {
++        for (int v = (int)blockIdx.x * 8 + warp; v < V; v += (int)gridDim.x * 8) {
++            const uint16_t* row2 = w2 + (size_t)(vocab_lo + v) * R;
++            for (int s = 0; s < S; ++s) {
++                const int p = prev[s];
++                float dot = 0.0f;
++                if (p >= 0 && p < vocab_total) {
++                    const uint16_t* row1 = w1 + (size_t)p * R;
++                    for (int r = lane; r < R; r += 32) dot = __fadd_rn(dot, __fmul_rn(bf(row2[r]), bf(row1[r])));
++                }
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffffu, dot, o));
++                if (lane == 0) scores[(size_t)s * V + v] = __fadd_rn(base[(size_t)(s * n + j) * V + v], dot);
++            }
++        }
++    }
++}
++
++// One CTA per slot s: find global greedy argmax over gathered step_all [W][S][2*k] (Markov-biased scores),
++// subtract dot(w2[id], w1[old_prev]) in exact sequential order, write standard [W][S*n][2*k] row (s*n + j) into
++// gathered_dst, and update prev[s] = best_id for step j + 1. Grid (S, 1, 1), block (256, 1, 1).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_fm_step(const float* __restrict__ step_all, const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
++                 int* __restrict__ prev, float* __restrict__ gathered_dst, int W, int S, int n, int j, int k,
++                 int vocab_total, int R) {
++    __shared__ float sh_val[256];
++    __shared__ int sh_id[256];
++    __shared__ __align__(16) uint16_t sh_w1[256];
++    const int s = (int)blockIdx.x;
++    const int tid = (int)threadIdx.x;
++    if (s >= S) return;
++    const int old_prev = prev[s];
++    if (R == 256) {
++        sh_w1[tid] = (old_prev >= 0 && old_prev < vocab_total) ? w1[(size_t)old_prev * 256 + tid] : (uint16_t)0;
++    }
++    const int C = W * k;
++    float bv = -INFINITY;
++    int bi = -1;
++    for (int idx = tid; idx < C; idx += 256) {
++        const int w = idx / k;
++        const int t = idx - w * k;
++        const float* in_row = step_all + ((long long)w * S + s) * 2 * k;
++        const float sc = in_row[t];
++        const int id = __float_as_int(in_row[k + t]);
++        if (id >= 0 && (bi < 0 || sc > bv || (sc == bv && id < bi))) {
++            bv = sc;
++            bi = id;
++        }
++    }
++    sh_val[tid] = bv;
++    sh_id[tid] = bi;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (tid < stride) {
++            const float ov = sh_val[tid + stride];
++            const int oi = sh_id[tid + stride];
++            const float cv = sh_val[tid];
++            const int ci = sh_id[tid];
++            if (oi >= 0 && (ci < 0 || ov > cv || (ov == cv && oi < ci))) {
++                sh_val[tid] = ov;
++                sh_id[tid] = oi;
++            }
++        }
++        __syncthreads();
++    }
++    const int best_id = sh_id[0];
++    const long long rows = (long long)S * n;
++    for (int idx = tid; idx < C; idx += 256) {
++        const int w = idx / k;
++        const int t = idx - w * k;
++        const float* in_row = step_all + ((long long)w * S + s) * 2 * k;
++        const float sc = in_row[t];
++        const int id = __float_as_int(in_row[k + t]);
++        float out_val = sc;
++        if (id >= 0 && id < vocab_total && old_prev >= 0 && old_prev < vocab_total) {
++            float dot = 0.0f;
++            if (R == 256) {
++                const uint16_t* row2 = w2 + (size_t)id * 256;
++                for (int r = 0; r < 256; r += 8) {
++                    const uint4 a = *reinterpret_cast<const uint4*>(&sh_w1[r]);
++                    const uint4 b = *reinterpret_cast<const uint4*>(row2 + r);
++                    float af[8], bf8[8];
++                    ef_widen8(a, af);
++                    ef_widen8(b, bf8);
++#pragma unroll
++                    for (int u = 0; u < 8; ++u) dot = __fadd_rn(dot, __fmul_rn(af[u], bf8[u]));
++                }
++            } else {
++                const uint16_t* row1 = w1 + (size_t)old_prev * R;
++                const uint16_t* row2 = w2 + (size_t)id * R;
++                for (int r = 0; r < R; ++r) dot = __fadd_rn(dot, __fmul_rn(bf(row1[r]), bf(row2[r])));
++            }
++            out_val = __fsub_rn(sc, dot);
++        }
++        float* out_row = gathered_dst + ((long long)w * rows + (long long)s * n + j) * 2 * k;
++        out_row[t] = out_val;
++        out_row[k + t] = __int_as_float(id);
++    }
++    __syncthreads();
++    if (tid == 0 && best_id >= 0 && best_id < vocab_total) prev[s] = best_id;
++}
+ }  // namespace dsv41_glue
+
+ #include "ds_head2.cuh"  // TF_DSV41_DS_HEAD2: the drafter's head in two steps
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -62,6 +62,9 @@
+     pending("dsv41_attn", "tf_dsv41_attn_pf_pipe_62", 256, 88832, 1, true),
+     pending("dsv41_glue", "dsv41_ds_head2_wide24x3", 256, 69120, 1, true),
+     pending("dsv41_glue", "dsv41_ds_head2_wide40x3", 256, 80640, 1, true),
++    pending("dsv41_glue", "dsv41_ds_fm_init", 32, 0, 1, false),
++    pending("dsv41_glue", "dsv41_ds_fm_score", 256, 0, 1, false),
++    pending("dsv41_glue", "dsv41_ds_fm_step", 256, 0, 1, false),
+     pending("dsv41_kvsplit", "tf_dsv41_kv_restore_dense", 256, 0, 1, false),
+     pending("dsv41_lin2", "tf_dsv41_lin3_rot_12", 128, 16384, 1, false),
+     pending("dsv41_lin2", "tf_dsv41_lin3_rot_16", 128, 16384, 1, false),
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -80,6 +80,9 @@
+     if (f.ds_head2_wide24x3) |fun| note(fun, 256, dk.ops.head2_wide24_shared, 1);
+     if (f.ds_head2_wide40x3) |fun| note(fun, 256, dk.ops.head2_wide40_shared, 1);
+     if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
++    if (f.ds_fm_init) |fun| note(fun, 32, 0, 1);
++    if (f.ds_fm_score) |fun| note(fun, 256, 0, 1);
++    if (f.ds_fm_step) |fun| note(fun, 256, 0, 1);
+ }
+ fn gm(f: dk.exl3.Gm) void {
+     note(f.f, f.threads, f.smem, 1);
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -34,9 +34,15 @@
+ pub const check_passes = 8;
+
+ /// TF_DSV41_DS_HEAD2: the drafter's output head read in two steps (2-bit scan + 6-bit top-4/2048 refinement).
+-/// Off by default; both ranks must agree at boot.
++/// Both ranks must agree at boot. Off by default.
+ pub fn head2FromEnv() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_DS_HEAD2", false);
++}
++
++/// TF_DSV41_DRAFT_FULL_MARKOV: rank full-vocabulary Markov-biased candidates per draft step on GPU (default 0).
++/// Both ranks must agree at boot. Off by default.
++pub fn fullMarkovFromEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_DRAFT_FULL_MARKOV", false);
+ }
+
+ pub const Dev = struct {
+@@ -75,6 +81,31 @@
+     chain: ?*Chain = null,
+     /// TF_DSV41_DS_HEAD2: this rank's 2-bit+4-bit copy of the drafter's head; null: full EXL3 head
+     head2: ?cuda.DeviceBuffer = null,
++    /// Full-vocabulary Markov ranking runs on the GPU when enabled.
++    fm: ?FullMarkov = null,
++    /// Rotated head input saved by launchHead2 when fm != null, consumed by launch in the same pass
++    fm_xh: u64 = 0,
++
++    pub const FullMarkov = struct {
++        scores: cuda.DeviceBuffer,
++        prev: cuda.DeviceBuffer,
++        step_send: cuda.DeviceBuffer,
++        step_dst: cuda.DeviceBuffer,
++        w1: u64,
++        w2: u64,
++        V: usize,
++        vocab_total: usize,
++        block: usize,
++        rank: usize,
++        max_slots: usize,
++
++        pub fn free(fm: *FullMarkov) void {
++            fm.scores.free();
++            fm.prev.free();
++            fm.step_send.free();
++            fm.step_dst.free();
++        }
++    };
+
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, comm: tp.collective.Collective, stream: cuda.Stream, want: Mode, k: usize, hidden: usize, rows_max: usize, conf: bool, region_bytes: usize, regions: usize, vocab_lo: u32) !*Dev {
+         const x = try gpa.create(Dev);
+@@ -139,6 +170,7 @@
+         x.send.free();
+         x.gathered.free();
+         if (x.head2) |*b| b.free();
++        if (x.fm) |*fm| fm.free();
+         x.host.free();
+         x.done.deinit();
+         x.agreement.deinit();
+@@ -298,6 +330,57 @@
+         return true;
+     }
+
++    /// TF_DSV41_DRAFT_FULL_MARKOV: allocate scratch and bind GPU Markov weights for per-step full-vocab candidate
++    /// selection on the device. Both ranks must opt in at boot.
++    pub fn initFullMarkov(x: *Dev, r: *run.Runner, max_slots: usize, V: usize, vocab_total: usize, block: usize, rank: usize) !bool {
++        if (!try fullMarkovFromEnv()) return false;
++        const ko = r.kernels.others(r.stream).f;
++        const have = ko.ds_fm_init != null and ko.ds_fm_score != null and ko.ds_fm_step != null;
++        const w1 = r.weights.get("dspark.markov.w1");
++        const w2 = r.weights.get("dspark.markov.w2");
++        const need = 2 * vocab_total * rank;
++        const weights_ok = w1 != null and w2 != null and w1.?.kind == .bf16 and w2.?.kind == .bf16 and w1.?.len >= need and w2.?.len >= need;
++        const shape_ok = max_slots >= 1 and max_slots <= 16 and V >= 1 and @as(usize, x.vocab_lo) + V <= vocab_total and block >= 1 and rank >= 1;
++        var fm: ?FullMarkov = null;
++        errdefer if (fm) |*f| f.free();
++        if (have and weights_ok and shape_ok) {
++            alloc: {
++                var scores = cuda.DeviceBuffer.alloc(x.d, max_slots * V * 4) catch break :alloc;
++                defer if (fm == null) scores.free();
++                var prev = cuda.DeviceBuffer.alloc(x.d, @max(max_slots * 4, 256)) catch break :alloc;
++                defer if (fm == null) prev.free();
++                var step_send = cuda.DeviceBuffer.alloc(x.d, @max(max_slots * 2 * x.k * 4, 256)) catch break :alloc;
++                defer if (fm == null) step_send.free();
++                var step_dst = cuda.DeviceBuffer.alloc(x.d, @max(x.world * max_slots * 2 * x.k * 4, 256)) catch break :alloc;
++                defer if (fm == null) step_dst.free();
++                fm = .{
++                    .scores = scores,
++                    .prev = prev,
++                    .step_send = step_send,
++                    .step_dst = step_dst,
++                    .w1 = w1.?.ptr,
++                    .w2 = w2.?.ptr,
++                    .V = V,
++                    .vocab_total = vocab_total,
++                    .block = block,
++                    .rank = rank,
++                    .max_slots = max_slots,
++                };
++            }
++        }
++        const ag = x.agreement.agree();
++        if (!try ag.all(ag.ctx, fm != null)) {
++            if (fm) |*f| f.free();
++            fm = null;
++            std.log.scoped(.dsv41).err("full Markov unavailable on one or more ranks (local kernels {}, weights {}, shape {})", .{ have, weights_ok, shape_ok });
++            return error.FullMarkovUnavailable;
++        }
++        x.fm = fm;
++        fm = null;
++        if (x.comm.rank() == 0) std.log.scoped(.dsv41).info("draft full markov: on (TF_DSV41_DRAFT_FULL_MARKOV=1): V={d}/{d}, rank={d}, block={d}, max_slots={d}, head2={}", .{ V, vocab_total, rank, block, max_slots, x.head2 != null });
++        return true;
++    }
++
+     /// Eight synthetic rows through the full EXL3 head and through the 2-bit copy: squared error over squared scores.
+     fn head2Apart(x: *Dev, r: *run.Runner, sp: HeadSpec, trellis: u64, svh: u64, h: dk.ops.Head2) !f64 {
+         const M = 8;
+@@ -356,7 +439,8 @@
+     }
+
+     /// Two-step draft head (glue.ds_head2): 2-bit scan over all V words, then in-place 6-bit refinement of the top-4
+-    /// words per 2,048-word stretch in every row before ds_out runs dsCandidates.
++    /// words per 2,048-word stretch in every row before ds_out runs dsCandidates. When full_markov is active, defers
++    /// 6-bit refinement to ds_out so it runs per step over Markov-biased scores.
+     pub fn launchHead2(x: *Dev, r: *run.Runner, xh: calls.Tensor, logits: calls.Tensor) !void {
+         const rows: usize = @intCast(logits.shape[0]);
+         const V: usize = @intCast(logits.shape[1]);
+@@ -364,7 +448,49 @@
+         const ops = r.kernels.others(r.stream);
+         const xh_ptr = try r.tensorAddr(xh);
+         const lg_ptr = try r.tensorAddr(logits);
++        if (x.fm != null) {
++            try h.projectScanOnly(ops, xh_ptr, lg_ptr, rows);
++            x.fm_xh = xh_ptr;
++            return;
++        }
+         try h.project(ops, xh_ptr, lg_ptr, rows);
++    }
++
++    /// 0299 uses the tail of send. Each step can reuse the same group slice on this stream.
++    fn selectRows(x: anytype, ops: anytype, logits: u64, V: usize, rows: usize, at: usize, send: u64) !void {
++        const k = x.k;
++        if (x.draft_tiles and dk.ops.glue.draftFits(x.world, V, k)) {
++            const step = dk.ops.glue.draft_row_bytes;
++            const offset = x.rows_max * 2 * k * 4 + at * step;
++            if (offset + rows * step > x.send.len) return error.Shape;
++            try ops.dsTopk(logits, V, rows, V, x.vocab_lo, send, x.send.ptr + offset);
++        } else try ops.dsCandidates(logits, V, rows, V, k, x.vocab_lo, send);
++    }
++
++    /// A step ranks with the previous greedy ID. The existing chain samples the
++    /// gathered shortlists using its actual history and request parameters.
++    pub fn rankRows(x: anytype, r: anytype, ops: anytype, logits: u64, V: usize, rows: usize, at: usize, send: u64, dst: u64) !void {
++        const k = x.k;
++        if (x.fm) |*fm| {
++            const fm_xh = x.fm_xh;
++            x.fm_xh = 0;
++            if (rows % fm.block != 0) return error.Shape;
++            const S = rows / fm.block;
++            if (S == 0 or S > fm.max_slots or S > 16 or V != fm.V) return error.Shape;
++            const s64 = r.addressOf("w.ds.i64") orelse return error.Unbound;
++            const h2 = if (fm_xh != 0) x.head2Of(V) else null;
++            try ops.dsFmInit(s64, S, fm.block, fm.vocab_total, fm.prev.ptr);
++            for (0..fm.block) |j| {
++                try ops.dsFmScore(logits, fm.w1, fm.w2, fm.prev.ptr, fm.scores.ptr, S, fm.block, j, V, x.vocab_lo, fm.vocab_total, fm.rank);
++                if (h2) |h| try ops.dsHead2Again(fm.scores.ptr, logits, fm_xh, h, S, fm.block, j, 1.0);
++                try selectRows(x, ops, fm.scores.ptr, V, S, at, fm.step_send.ptr);
++                try x.comm.allGather(fm.step_send.ptr, fm.step_dst.ptr, S * 2 * k, .f32, r.stream.handle);
++                try ops.dsFmStep(fm.step_dst.ptr, fm.w1, fm.w2, fm.prev.ptr, dst, x.world, S, fm.block, j, k, fm.vocab_total, fm.rank);
++            }
++        } else {
++            try selectRows(x, ops, logits, V, rows, at, send);
++            try x.comm.allGather(send, dst, rows * 2 * k, .f32, r.stream.handle);
++        }
+     }
+
+     /// ds_out on the device for `rows` rows at offset `at` (no sync or alloc; graphable): candidates, gather, copies.
+@@ -377,13 +503,7 @@
+         const send = x.send.ptr + at * 2 * k * 4;
+         const dst = x.gathered.ptr + at * 2 * k * 4 * x.world;
+         const logits = try r.tensorAddr(logits_t);
+-        if (x.draft_tiles and dk.ops.glue.draftFits(x.world, V, k)) {
+-            const step = dk.ops.glue.draft_row_bytes;
+-            const offset = x.rows_max * 2 * k * 4 + at * step;
+-            if (offset + rows * step > x.send.len) return error.Shape;
+-            try ops.dsTopk(logits, V, rows, V, x.vocab_lo, send, x.send.ptr + offset);
+-        } else try ops.dsCandidates(logits, V, rows, V, k, x.vocab_lo, send);
+-        try x.comm.allGather(send, dst, rows * 2 * k, .f32, r.stream.handle);
++        try rankRows(x, r, ops, logits, V, rows, at, send, dst);
+         if (x.chain) |ch| try ch.layout(r, x.gathered.ptr, x.world, rows, k, at, try r.tensorAddr(hid_t));
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + at * 2 * k * 4 * x.world, dst, pk * x.world, r.stream.handle), "cuMemcpyDtoHAsync");
+         if (x.conf) {
+@@ -418,10 +538,35 @@
+     }
+
+     /// A check pass: this rank's logits rows on the host's rule against its part of region `at`; differences counted.
++    /// Full Markov checks rank ID bounds and finiteness. Base-only top-k is a different reference.
+     pub fn check(x: *Dev, logits: u64, V: usize, rows: usize, at: usize) !void {
+         if (x.checked >= check_passes) return;
+         x.checked += 1;
+         const k = x.k;
++        const rank = x.comm.rank();
++        const all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, x.host.bytes[at * 2 * k * 4 * x.world ..][0 .. rows * 2 * k * 4 * x.world]));
++        if (x.fm != null) {
++            const lo: i64 = x.vocab_lo;
++            const hi: i64 = lo + @as(i64, @intCast(V));
++            for (0..rows) |i| {
++                const got = all[(rank * rows + i) * 2 * k ..][0 .. 2 * k];
++                var live: usize = 0;
++                var bad = false;
++                for (0..k) |j| {
++                    const gid: i32 = @bitCast(got[k + j]);
++                    const gv = got[j];
++                    if (gid == -1) continue;
++                    if (gid < lo or gid >= hi or !std.math.isFinite(gv)) {
++                        if (x.mismatches < 4) std.log.err("draft full markov: invalid candidate (row {d} slot {d}: id {d} val {e}, rank range [{d}, {d}))", .{ i, j, gid, gv, lo, hi });
++                        bad = true;
++                        break;
++                    }
++                    live += 1;
++                }
++                if (bad or live == 0) x.mismatches += 1;
++            }
++            return;
++        }
+         const host = try x.gpa.alloc(f32, rows * V);
+         defer x.gpa.free(host);
+         try cuda.DeviceBuffer.download(.{ .d = x.d, .ptr = logits, .len = 4 * host.len }, 0, std.mem.sliceAsBytes(host));
+@@ -429,8 +574,6 @@
+         defer x.gpa.free(ids);
+         const vals = try x.gpa.alloc(f32, k);
+         defer x.gpa.free(vals);
+-        const rank = x.comm.rank();
+-        const all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, x.host.bytes[at * 2 * k * 4 * x.world ..][0 .. rows * 2 * k * 4 * x.world]));
+         for (0..rows) |i| {
+             try dspark.candidates(x.gpa, host[i * V ..][0..V], x.vocab_lo, ids, vals);
+             const got = all[(rank * rows + i) * 2 * k ..][0 .. 2 * k];
+@@ -486,6 +629,11 @@
+             out[m] = b.ptr;
+             m += 1;
+         };
++        if (x.fm) |fm| {
++            const fw = [_]u64{ fm.scores.ptr, fm.prev.ptr, fm.step_send.ptr, fm.step_dst.ptr, fm.w1, fm.w2 };
++            @memcpy(out[m..][0..fw.len], &fw);
++            m += fw.len;
++        }
+         return m;
+     }
+ };
+@@ -669,7 +817,7 @@
+
+ /// The fingerprint of a pass: the runner's owned buffers, its scratch, the pass's own and `extra`.
+ pub fn fingerprint(r: *const run.Runner, x: *const Dev, extra: []const u64) u64 {
+-    var words: [80]u64 = undefined;
++    var words: [96]u64 = undefined;
+     var m: usize = 0;
+     for (r.owned.items) |b| {
+         if (m + 2 > 60) break;
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -146,11 +146,14 @@
+         const mode = try dsd.modeFromEnv();
+         if (mode != .host) {
+             if (r.kernels.others(r.stream).f.ds_cands == null) {
++                if (try dsd.fullMarkovFromEnv()) return error.FullMarkovUnavailable;
+                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
+             } else {
+                 // every buffer a graphed pass bakes in, at its largest: the embedding's and exchanges' send
+                 _ = try x.device(&x.send, 2 * @as(usize, @intCast(n)) * cfg.hidden);
+-                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, k, cfg.hidden, @intCast(n), conf != null, dsd.Dev.regionBytes(@intCast(st.len64()), @intCast(st.len32())), 1, (try @import("partition.zig").share(cfg.vocab, f.opts.rank, world)).lo);
++                const vp = try @import("partition.zig").share(cfg.vocab, f.opts.rank, world);
++                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, k, cfg.hidden, @intCast(n), conf != null, dsd.Dev.regionBytes(@intCast(st.len64()), @intCast(st.len32())), 1, vp.lo);
++                _ = try x.dev.?.initFullMarkov(r, 1, vp.len, cfg.vocab, @intCast(n), rank);
+                 // the speculative pass from the device pick (needs TF_DSV41_GREEDY_GPU's pick and ds_stage)
+                 if (r.kernels.others(r.stream).f.ds_stage != null) {
+                     publish_pick = true;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -199,11 +199,13 @@
+         if (mode != .host) {
+             const r = f.runner;
+             if (r.kernels.others(r.stream).f.ds_cands == null) {
++                if (try dsd.fullMarkovFromEnv()) return error.FullMarkovUnavailable;
+                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
+             } else {
+                 _ = try x.device(&x.send, 2 * R * f.cfg.hidden); // the embedding's and exchanges' send, at its largest
+                 x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
+                 if (try x.dev.?.initHead2(r, x.programs[0], f.opts.l2pf_budget)) try x.rewriteHead2();
++                _ = try x.dev.?.initFullMarkov(r, group, V, f.cfg.vocab, n, f.cfg.dspark_markov_rank);
+                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
+                 const ko = r.kernels.others(r.stream).f;
+                 if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= iface.max_slots) {
+@@ -250,8 +252,8 @@
+                     } else x.bproj = bp;
+                 }
+             }
+-        } else if (try overlapFromEnv() or try dsd.chainFromEnv() or try batchProjFromEnv() != .off) {
+-            if (!quiet) std.log.scoped(.dsv41).warn("draft overlap / chain / batched main_proj: they need TF_DSV41_DRAFT_GRAPHS' device path: off", .{});
++        } else if (try overlapFromEnv() or try dsd.chainFromEnv() or try dsd.fullMarkovFromEnv() or try batchProjFromEnv() != .off) {
++            if (!quiet) std.log.scoped(.dsv41).warn("draft overlap / chain / full markov / batched main_proj: they need TF_DSV41_DRAFT_GRAPHS' device path: off", .{});
+         }
+         std.log.scoped(.dsv41).info("slot drafts: {d} slots, DSpark passes of up to {d} slots ({d} rows); chain on the {s}, ingests {s}, main_proj {t}", .{ nslots, group, R, if (x.dev != null and x.dev.?.chain != null) "device" else "host", if (x.side != null) "overlapped" else "serial", x.bproj });
+         f.ext = .{ .ptr = x, .run = followFn };
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -430,6 +430,7 @@
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+     _ = stream;
+     // Only the head launches in subgroups. Keep one ds_out over the pass's original slot order.
++    if (x.dev) |dv| dv.fm_xh = 0;
+     const index = x.cur_k - 1;
+     const two = if (index < x.head2_programs.len) x.head2_programs[index] else null;
+     try x.f.runner.window(two orelse x.programs[index]);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 180, 97, 39, 67 }, counts);
++    try t.expectEqual([4]usize{ 181, 97, 39, 67 }, counts);
++    for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_DRAFT_FULL_MARKOV", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes" }) |raw| try check("TF_DSV41_DRAFT_FULL_MARKOV", raw, false);
+     try check("TF_DSV41_IDX_BLK8", "2", true);
+     try check("TF_DSV41_IDX_BLK8", "3", false);
+     try check("TF_DSV41_VERIFY40", "1", true);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -422,6 +422,19 @@
+             try o.dsHead2Again(y, 0, x, h, count, 1, 0, 1.0);
+         }
+     }
++
++    /// Coarse 2-bit scan only (skipping pre-Markov 6-bit refinement). TF_DSV41_DRAFT_FULL_MARKOV runs dsHead2Again per step.
++    pub fn projectScanOnly(h: Head2, o: anytype, xh: u64, logits: u64, rows: usize) !void {
++        if (rows == 0 or rows > 64) return error.Shape;
++        if ((rows == 20 or rows == 40) and try o.dsHead2Wide(xh, h, logits, rows)) return;
++        var start: usize = 0;
++        while (start < rows) : (start += 16) {
++            const count = @min(16, rows - start);
++            const x = xh + start * head2_k * @sizeOf(f16);
++            const y = logits + start * h.V * @sizeOf(f32);
++            try o.dsHead2Scan(x, h, y, count);
++        }
++    }
+ };
+
+ /// Words [v, v + n) of the copy from their unpacked EXL3 weights `wq` [K, n] f16; `turned` [n, K] f32 is scratch, `bad` an i32 count.
+@@ -484,3 +497,38 @@
+     a.add(alpha);
+     try o.go(f, .{ (h.V + 2047) / 2048, slots, 1 }, 256, 0, null, &a);
+ }
++
++/// Seed full-Markov prev[0..S) from staged w.ds.i64 anchors (at s * n).
++pub fn dsFmInit(o: Ops, s64: u64, S: usize, n: usize, vocab_total: usize, prev: u64) !void {
++    const f = o.f.ds_fm_init orelse return error.Unsupported;
++    if (S == 0 or S > 32 or n == 0 or vocab_total == 0) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(s64);
++    a.add(@as(c_int, @intCast(S)));
++    a.add(@as(c_int, @intCast(n)));
++    a.add(@as(c_int, @intCast(vocab_total)));
++    a.add(prev);
++    try o.go(f, .{ 1, 1, 1 }, 32, 0, null, &a);
++}
++
++/// Add Markov bias for step j across all local vocab words V for S slots: scores[s, v] = base[(s*n+j)*V+v] + dot.
++pub fn dsFmScore(o: Ops, base: u64, w1: u64, w2: u64, prev: u64, scores: u64, S: usize, n: usize, j: usize, V: usize, vocab_lo: u32, vocab_total: usize, R: usize) !void {
++    const f = o.f.ds_fm_score orelse return error.Unsupported;
++    if (S == 0 or S > 16 or n == 0 or j >= n or V == 0 or R == 0 or @as(usize, vocab_lo) + V > vocab_total) return error.Shape;
++    var a: cuda.Args = .{};
++    for ([_]u64{ base, w1, w2, prev, scores }) |p| a.add(p);
++    for ([_]usize{ S, n, j, V, vocab_lo, vocab_total, R }) |v| a.add(@as(c_int, @intCast(v)));
++    const rows_cta = (V + 7) / 8;
++    const blocks = @max(@as(usize, 1), @min(rows_cta, @max(o.sms, 1) * 4));
++    try o.go(f, .{ blocks, 1, 1 }, 256, 0, null, &a);
++}
++
++/// Pick global greedy argmax over gathered step_all [W][S][2*k], strip Markov bias into standard gathered_dst [W][S*n][2*k], advance prev.
++pub fn dsFmStep(o: Ops, step_all: u64, w1: u64, w2: u64, prev: u64, gathered_dst: u64, W: usize, S: usize, n: usize, j: usize, k: usize, vocab_total: usize, R: usize) !void {
++    const f = o.f.ds_fm_step orelse return error.Unsupported;
++    if (W == 0 or S == 0 or S > 16 or n == 0 or j >= n or k == 0 or vocab_total == 0 or R == 0) return error.Shape;
++    var a: cuda.Args = .{};
++    for ([_]u64{ step_all, w1, w2, prev, gathered_dst }) |p| a.add(p);
++    for ([_]usize{ W, S, n, j, k, vocab_total, R }) |v| a.add(@as(c_int, @intCast(v)));
++    try o.go(f, .{ S, 1, 1 }, 256, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -122,6 +122,10 @@
+     ds_head2_again: ?cuda.Function = null,
+     ds_head2_turn: ?cuda.Function = null,
+     ds_head2_pack: ?cuda.Function = null,
++    /// glue.cu's full-vocabulary semi-autoregressive Markov draft scoring (TF_DSV41_DRAFT_FULL_MARKOV). Optional
++    ds_fm_init: ?cuda.Function = null,
++    ds_fm_score: ?cuda.Function = null,
++    ds_fm_step: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+
+     /// This switch is explicit. Both ranks must have both scans and the scratch budget.
+@@ -238,6 +242,9 @@
+         f.ds_head2_again = m_glue.function("dsv41_ds_head2_again") catch null;
+         f.ds_head2_turn = m_glue.function("dsv41_ds_head2_turn") catch null;
+         f.ds_head2_pack = m_glue.function("dsv41_ds_head2_pack") catch null;
++        f.ds_fm_init = m_glue.function("dsv41_ds_fm_init") catch null;
++        f.ds_fm_score = m_glue.function("dsv41_ds_fm_score") catch null;
++        f.ds_fm_step = m_glue.function("dsv41_ds_fm_step") catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         return f;
+     }
+@@ -723,6 +730,9 @@
+     pub const dsHead2Scan = glue_ops.dsHead2Scan;
+     pub const dsHead2Wide = glue_ops.dsHead2Wide;
+     pub const dsHead2Again = glue_ops.dsHead2Again;
++    pub const dsFmInit = glue_ops.dsFmInit;
++    pub const dsFmScore = glue_ops.dsFmScore;
++    pub const dsFmStep = glue_ops.dsFmStep;
+
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+     pub fn l2Segments(o: Ops, table: u64, n: usize, grid: usize, threads: usize, chunk: u32, bulk: bool) !void {
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -67,7 +67,22 @@
+     wire = withSetting(wire, 53, @intFromBool(prefill_long_512));
+     const prefill_pace2 = try env.read(bool, "TF_DSV41_PREFILL_PACE2", false);
+     wire = withSetting(wire, 54, @intFromBool(prefill_pace2));
++    const full_markov = try env.read(bool, "TF_DSV41_DRAFT_FULL_MARKOV", false);
++    wire = withSetting(wire, 55, @intFromBool(full_markov));
+     try agree(plan, fitted.protocol(wire));
++    if (full_markov) {
++        try agree(plan, settingsWire(&trialRaw, 308, &.{
++            "TF_DSV41_DRAFTS",        "TF_DSV41_DRAFT_GRAPHS",     "TF_DSV41_SLOT_DRAFTS",       "TF_DSV41_DS_HEAD2",
++            "TF_DSV41_SLOTS",         "TF_DSV41_DRAFT_CHAIN",      "TF_DSV41_CED_DRAFT_VALID",   "TF_DSV41_SESSIONS",
++            "TF_DSV41_SPEC_DRAFT",    "TF_DSV41_SLOT_DRAFT_GROUP", "TF_DSV41_DS_HEAD2_MAX_ROWS", "TF_DSV41_DS_HEAD2_WIDE3",
++            "TF_DSV41_ROWS_CAP",      "TF_DSV41_DRAFT_TOPK",       "TF_DSV41_CHOOSE",            "TF_DSV41_DRAFT_CAPTURE",
++            "TF_DSV41_DRAFT_OVERLAP", "TF_DSV41_DRAFT_BATCH_PROJ", "TF_DSV41_DRAFT_GRAPHS_MAX",
++        }));
++        const slot_count = try env.read(u32, "TF_DSV41_SLOTS", 1);
++        if (plan.world != 2 or !try env.read(bool, "TF_DSV41_DRAFTS", false) or
++            try env.read(u8, "TF_DSV41_DRAFT_GRAPHS", 0) == 0 or slot_count > 16 or
++            (slot_count > 1 and !try env.read(bool, "TF_DSV41_SLOT_DRAFTS", false))) return error.InvalidEnvironment;
++    }
+     if (prefill_long_512 or prefill_pace2) try agree(plan, settingsWire(&trialRaw, 307, &.{
+         "TF_DSV41_PREFILL_PIECES",
+         "TF_DSV41_OWN_PREFILL",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -68,6 +68,7 @@
+     .{ .name = "TF_DSV41_PREFILL_PIECES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DRAFT_FULL_MARKOV", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
