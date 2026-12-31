@@ -175,6 +175,24 @@ A `4,194,304`-token pure FP8 MLA KV pool (`KV_SPLIT=1`) with `PF_8K=1` (`8064`-r
 
 > **Dedicated-Spark tip:** After running local `docker build` / BuildKit builds or `docker load` syncs (`./scripts/prepare.sh`), restart `docker` once on **both** Sparks while stopped (`sudo systemctl restart docker`) so `dockerd` releases BuildKit/load cache RSS before serving `4.0M` + `CQSP-64` + Vision.
 
+### Memory & Big-Image Sizing Guide (Measured GB10 Per-Rank Footprints)
+
+Measured per-rank unified-memory accounting (`1,060 B/tok` for `KV_SPLIT=1` pure FP8 MLA KV; `1,790 B/tok` for `KV_SPLIT=0` `sprint`; `1.91 GiB` offloaded to the GB10 display carveout when `spark-attic` is active; `3.02 GiB` transient `PF_8K` slab falling back cleanly to `~0.85 GiB` `2K` segments; `~2.9-4.5 GiB` transient `dsv41-vision` big-image wakeup spike on the vision node):
+
+- **Steady-state engine UMA (excluding `1.91 GiB` `spark-attic` carveout, `4.0M` `KV_SPLIT=1`):**
+  - **BeastLlama `3.00 bpw`:** `~110.3 GiB` with attic (`~112.2 GiB` without attic) -> `7.0 / 7.2 GiB` post-boot `MemAvailable` at `117.3 GiB` pre-boot
+  - **Mia `2.92 bpw`:** `~108.7 GiB` with attic (`~110.6 GiB` without attic) -> `~8.5-8.6 GiB` post-boot `MemAvailable` at `117.3 GiB` pre-boot
+  - **Plus-Ten `2.80 bpw`:** `~107.1 GiB` with attic (`~109.0 GiB` without attic) -> `~10.2 GiB` post-boot `MemAvailable` at `117.3 GiB` pre-boot
+
+| Host Setup (Pre-Boot `MemAvailable`) | Auto-Guardrail `POOL_TOKENS` (`KV_SPLIT=1`) | KV UMA Saved vs `4.0M` No-Attic | BeastLlama / Mia / Plus-Ten Post-Boot Free | Recommended Big-Image / Guardrail Settings |
+|---|---|---|---|---|
+| **Headless + `spark-attic`** (`117-120 GiB`) | **`4,194,304` (`4.0M`, unchanged)** | `1.91 GiB` (carveout) | `~7.0 / 8.5 / 10.2 GiB` | Default (`GRAPHS_MAX=48`, `PF_WS_FLOOR_GIB=1.4`, `VISION_IDLE_UNLOAD_S=60`); add `VISION_ADAPTIVE_TOKENS=1` for very large multi-tile images |
+| **Headless without `spark-attic`** (`114-116 GiB`) | **`2,097,152` (`2.0M`, auto-capped)** | `+2.07 GiB/rank` | `~6.0-7.2 / 7.5-8.7 / 9.2-10.4 GiB` | Auto-applied when `POOL_TOKENS` unset; add `VISION_ADAPTIVE_TOKENS=1` if feeding large multi-image batches |
+| **Light Desktop / Tight Host** (`111-113.9 GiB`) | **`1,572,864` (`1.5M`, auto-capped)** | `+2.59 GiB/rank` | `~4.5-6.2 / 6.0-7.7 / 7.7-9.4 GiB` | Auto-tightens non-explicit `PF_WS_FLOOR_GIB=2.0`, `GRAPH_FLOOR_GIB=4.0`, `GRAPHS_MAX=32`, `VISION_IDLE_UNLOAD_S=15`; recommend `VISION_ADAPTIVE_TOKENS=1` |
+| **Desktop GUI (GNOME/Xorg)** (`108-110.9 GiB`) | **`1,048,576` (`1.0M`, auto-capped)** | `+3.10 GiB/rank` | `~3.0-5.1 / 4.5-6.6 / 6.2-8.3 GiB` | Full `1M` single-stream context retained; auto-tightens floors/graphs/vision idle; strongly recommend `VISION_ADAPTIVE_TOKENS=1` (or `VISION=0` if unused) |
+
+Explicit `POOL_TOKENS=...` in `scripts/local.sh` (or `AUTO_HEADROOM_GUARDRAIL=0`) always overrides the auto-guardrail, and `PROFILE=sprint` (`KV_SPLIT=0`, `POOL_TOKENS=1894400`) is untouched.
+
 ---
 
 ## What's New in `v1.7.0` (`0285..0311`, `310` Clean Patches Total, Image `b12bb769b9ca`)

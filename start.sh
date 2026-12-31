@@ -658,49 +658,6 @@ foreground() {
   exit "$code"
 }
 
-dsv41_engine_env ENGINE_ENV
-arc_trial_apply
-arc_fit_apply
-MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
-ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
-envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }
-
-RUN_ARGS="--init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
-[[ -z "$LOG_MAX_SIZE" ]] || RUN_ARGS+=" --log-driver json-file --log-opt max-size=$LOG_MAX_SIZE --log-opt max-file=$LOG_MAX_FILE"
-
-SECCOMP_LOCAL="$PWD/scripts/seccomp-io-uring.json"
-SECCOMP_WORKER="\$HOME/.local/state/dsv41-tensorfold/seccomp-io-uring.json"
-SECCOMP_ARG_LOCAL=""
-SECCOMP_ARG_WORKER=""
-if [[ "${SECCOMP_IO_URING:-1}" == 1 && -s "$SECCOMP_LOCAL" ]]; then
-  SECCOMP_ARG_LOCAL="--security-opt seccomp=$SECCOMP_LOCAL"
-  SECCOMP_ARG_WORKER="--security-opt seccomp=$SECCOMP_WORKER"
-  if (( ! DRY )); then
-    worker 1 "mkdir -p \$HOME/.local/state/dsv41-tensorfold"
-    scp -q "$SECCOMP_LOCAL" "$(worker_host 1):.local/state/dsv41-tensorfold/seccomp-io-uring.json"
-  fi
-fi
-
-AUTH=()
-if [[ "$API_KEY" == 1 ]]; then
-  if (( DRY )); then log "DRY_RUN: API_KEY=1 would read $API_KEY_FILE"
-  else api_key_ensure; AUTH=(-H "@$(api_header_file)"); fi
-fi
-
-# Multi-host TP bootstrap requires a shared rank secret file (mode 600) on every rank
-RANK_SECRET_FILE="$STATE_DIR/rank-secret"
-WORKER_RANK_SECRET_FILE="\$HOME/.local/state/dsv41-tensorfold/rank-secret"
-if (( ! DRY )); then
-  if [[ ! -s "$RANK_SECRET_FILE" ]]; then
-    ( umask 077; head -c 32 /dev/urandom | base64 > "$RANK_SECRET_FILE" )
-    chmod 600 "$RANK_SECRET_FILE"
-  fi
-  worker 1 "mkdir -p \$HOME/.local/state/dsv41-tensorfold && chmod 700 \$HOME/.local/state/dsv41-tensorfold"
-  scp -q "$RANK_SECRET_FILE" "$(worker_host 1):.local/state/dsv41-tensorfold/rank-secret"
-  worker 1 "chmod 600 $WORKER_RANK_SECRET_FILE"
-fi
-ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret" "HOME=/cache")
-
 # ---------------------------------------------------------------- spark-attic (GB10 display carveout)
 ATTIC_ACTIVE=(0 0)
 ATTIC_MIB=(0 0)
@@ -801,6 +758,60 @@ if [[ "$SPARK_ATTIC" != 0 ]]; then
   done
   unset _ahost _ares _astatus _amib _asize _aver
 fi
+
+_min_preboot_gib=""
+if [[ "${HERE_GB:-}" =~ ^[0-9]+(\.[0-9]+)?$ && "${WORKER_GB:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  _min_preboot_gib=$(LC_ALL=C awk -v a="$HERE_GB" -v b="$WORKER_GB" 'BEGIN { print (a < b ? a : b) }')
+elif [[ "${HERE_GB:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  _min_preboot_gib="$HERE_GB"
+elif [[ "${WORKER_GB:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  _min_preboot_gib="$WORKER_GB"
+fi
+apply_headroom_guardrail "${ATTIC_ACTIVE[0]}" "${ATTIC_ACTIVE[1]}" "$_min_preboot_gib"
+unset _min_preboot_gib
+
+dsv41_engine_env ENGINE_ENV
+arc_trial_apply
+arc_fit_apply
+MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
+ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
+envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }
+
+RUN_ARGS="--init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
+[[ -z "$LOG_MAX_SIZE" ]] || RUN_ARGS+=" --log-driver json-file --log-opt max-size=$LOG_MAX_SIZE --log-opt max-file=$LOG_MAX_FILE"
+
+SECCOMP_LOCAL="$PWD/scripts/seccomp-io-uring.json"
+SECCOMP_WORKER="\$HOME/.local/state/dsv41-tensorfold/seccomp-io-uring.json"
+SECCOMP_ARG_LOCAL=""
+SECCOMP_ARG_WORKER=""
+if [[ "${SECCOMP_IO_URING:-1}" == 1 && -s "$SECCOMP_LOCAL" ]]; then
+  SECCOMP_ARG_LOCAL="--security-opt seccomp=$SECCOMP_LOCAL"
+  SECCOMP_ARG_WORKER="--security-opt seccomp=$SECCOMP_WORKER"
+  if (( ! DRY )); then
+    worker 1 "mkdir -p \$HOME/.local/state/dsv41-tensorfold"
+    scp -q "$SECCOMP_LOCAL" "$(worker_host 1):.local/state/dsv41-tensorfold/seccomp-io-uring.json"
+  fi
+fi
+
+AUTH=()
+if [[ "$API_KEY" == 1 ]]; then
+  if (( DRY )); then log "DRY_RUN: API_KEY=1 would read $API_KEY_FILE"
+  else api_key_ensure; AUTH=(-H "@$(api_header_file)"); fi
+fi
+
+# Multi-host TP bootstrap requires a shared rank secret file (mode 600) on every rank
+RANK_SECRET_FILE="$STATE_DIR/rank-secret"
+WORKER_RANK_SECRET_FILE="\$HOME/.local/state/dsv41-tensorfold/rank-secret"
+if (( ! DRY )); then
+  if [[ ! -s "$RANK_SECRET_FILE" ]]; then
+    ( umask 077; head -c 32 /dev/urandom | base64 > "$RANK_SECRET_FILE" )
+    chmod 600 "$RANK_SECRET_FILE"
+  fi
+  worker 1 "mkdir -p \$HOME/.local/state/dsv41-tensorfold && chmod 700 \$HOME/.local/state/dsv41-tensorfold"
+  scp -q "$RANK_SECRET_FILE" "$(worker_host 1):.local/state/dsv41-tensorfold/rank-secret"
+  worker 1 "chmod 600 $WORKER_RANK_SECRET_FILE"
+fi
+ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret" "HOME=/cache")
 
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
 

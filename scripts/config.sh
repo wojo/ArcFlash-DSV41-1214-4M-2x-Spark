@@ -161,6 +161,12 @@ case "$_explicit_front_split" in
 esac
 unset _explicit_front_split
 
+# Capture whether POOL_TOKENS / GRAPHS_MAX were explicitly set by the caller before profile defaults run.
+_POOL_TOKENS_EXPLICIT=0
+[[ -n "${POOL_TOKENS:-}" ]] && _POOL_TOKENS_EXPLICIT=1
+_GRAPHS_MAX_EXPLICIT=0
+[[ -n "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] && _GRAPHS_MAX_EXPLICIT=1
+
 PROFILE="${PROFILE:-turbo}"
 case "$PROFILE" in
   turbo)
@@ -335,8 +341,14 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-1048576}"
 _POOL_TOKENS_DEFAULTED=0
-[[ -n "${POOL_TOKENS:-}" ]] || _POOL_TOKENS_DEFAULTED=1
+if (( ! _POOL_TOKENS_EXPLICIT )) && [[ "$PROFILE" != sprint ]]; then
+  _POOL_TOKENS_DEFAULTED=1
+fi
 POOL_TOKENS="${POOL_TOKENS:-4194304}"
+# Auto-headroom guardrail (v1.8.0): when POOL_TOKENS is not explicitly set on a 4.0M split-KV profile,
+# step default POOL_TOKENS (and non-explicit floors/graphs/vision idle) down if spark-attic is inactive
+# or pre-boot MemAvailable is below the headless band (e.g. desktop GUI). Set 0 to disable.
+AUTO_HEADROOM_GUARDRAIL="${AUTO_HEADROOM_GUARDRAIL:-1}"
 PARALLEL="${PARALLEL:-8}"
 MAX_TOKENS="${MAX_TOKENS:-262144}"
 THINKING="${THINKING:-1}"
@@ -1027,6 +1039,67 @@ check_runtime_memory_knobs() {
   if [[ "$MEMGUARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v g="$GRAPH_FLOOR_GIB" -v m="$MEMGUARD_GIB" 'BEGIN { exit !(m > 0 && g <= m) }'; then
     warn "GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB is at or below MEMGUARD_GIB=$MEMGUARD_GIB; graph captures may trip memguard"
   fi
+}
+
+# Auto-headroom guardrail for 4.0M split-KV profiles (KV_SPLIT=1, default POOL_TOKENS=4194304):
+# Protects non-attic and desktop-GUI Sparks from OOM / memguard kills when PF_8K (3.02 GiB) or
+# dsv41-vision big-image wakeups (~3.0-4.5 GiB spike on worker) collide with a 4.14 GiB KV pool.
+# Headless rigs with spark-attic active on both ranks and >=114 GiB pre-boot stay untouched at 4.0M.
+# Usage: apply_headroom_guardrail <attic_r0:0|1> <attic_r1:0|1> [min_preboot_gib]
+apply_headroom_guardrail() {
+  local attic0="${1:-0}" attic1="${2:-0}" min_gib="${3:-}"
+  [[ "${AUTO_HEADROOM_GUARDRAIL:-1}" == 1 ]] || return 0
+  (( _POOL_TOKENS_DEFAULTED )) || return 0
+  [[ "${KV_SPLIT:-0}" == 1 ]] || return 0
+  (( POOL_TOKENS > 2097152 )) || return 0
+
+  local have_attic=0
+  (( attic0 == 1 && attic1 == 1 )) && have_attic=1
+  local low_band=0 heavy_gui=0
+  if [[ "$min_gib" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    LC_ALL=C awk -v m="$min_gib" 'BEGIN { exit !(m < 114.0) }' && low_band=1
+    LC_ALL=C awk -v m="$min_gib" 'BEGIN { exit !(m < 111.0) }' && heavy_gui=1
+  fi
+
+  if (( have_attic && ! low_band )); then
+    return 0
+  fi
+
+  local old_pool="$POOL_TOKENS" target_pool reason tip=""
+  if (( heavy_gui )); then
+    target_pool=1048576
+    reason="low pre-boot MemAvailable (${min_gib} GiB < 111 GiB, likely desktop GUI)"
+    tip=" Also consider VISION_ADAPTIVE_TOKENS=1 for large images."
+  elif (( low_band )); then
+    target_pool=1572864
+    reason="tight pre-boot MemAvailable (${min_gib} GiB < 114 GiB)"
+    tip=" Also consider VISION_ADAPTIVE_TOKENS=1 for large images."
+  else
+    target_pool=2097152
+    reason="spark-attic inactive on rank(s) (rank0=$attic0 rank1=$attic1; -1.91 GiB carveout)"
+  fi
+
+  POOL_TOKENS="$target_pool"
+  local extra=""
+  if (( low_band )); then
+    if (( ! _PF_WS_FLOOR_EXPLICIT )) && LC_ALL=C awk -v w="${PF_WS_FLOOR_GIB:-0}" 'BEGIN { exit !(w < 2.0) }'; then
+      PF_WS_FLOOR_GIB="2.0"
+      extra+=", PF_WS_FLOOR_GIB=2.0"
+    fi
+    if (( ! _GRAPH_FLOOR_EXPLICIT )) && LC_ALL=C awk -v g="${GRAPH_FLOOR_GIB:-0}" 'BEGIN { exit !(g < 4.0) }'; then
+      GRAPH_FLOOR_GIB="4.0"
+      extra+=", GRAPH_FLOOR_GIB=4.0"
+    fi
+    if (( ! _GRAPHS_MAX_EXPLICIT && GRAPHS_MAX > 32 )); then
+      GRAPHS_MAX=32
+      extra+=", GRAPHS_MAX=32"
+    fi
+    if (( ! _VISION_IDLE_UNLOAD_EXPLICIT )) && [[ "${VISION:-0}" == 1 ]] && (( VISION_IDLE_UNLOAD_S == 0 || VISION_IDLE_UNLOAD_S > 15 )); then
+      VISION_IDLE_UNLOAD_S=15
+      extra+=", VISION_IDLE_UNLOAD_S=15"
+    fi
+  fi
+  warn "Auto-headroom guardrail: ${reason}; stepping default POOL_TOKENS ${old_pool} -> ${POOL_TOKENS}${extra}. Install spark-attic (headless) or set POOL_TOKENS=4194304 explicitly to override.${tip}"
 }
 
 check_session_disk_knobs() {

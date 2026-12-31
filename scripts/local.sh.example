@@ -63,9 +63,15 @@ FABRIC_PEER=10.0.0.2
 
 # Optional: automatic vision sidecar placement by free RAM (0=head, 1=worker default, auto=freer node)
 # VISION_ON_WORKER=auto
-# VISION_ADAPTIVE_TOKENS=1
+# VISION_ADAPTIVE_TOKENS=1    # recommended for large / multi-tile images on non-attic or desktop-GUI hosts
 
-# Optional: memory-guard headroom for PROFILE=quality with VISION=1 on the worker and several long sessions.
+# Optional: auto-headroom guardrail (default 1). When POOL_TOKENS is unset on a 4.0M split-KV profile,
+# automatically caps default POOL_TOKENS to 2097152 (no spark-attic), 1572864 (<114 GiB pre-boot), or
+# 1048576 (<111 GiB desktop GUI) and tightens non-explicit floors/graphs/vision idle. Headless + spark-attic
+# stays untouched at 4.0M. Set AUTO_HEADROOM_GUARDRAIL=0 (or set POOL_TOKENS explicitly) to disable.
+# AUTO_HEADROOM_GUARDRAIL=1
+
+# Optional: memory-guard headroom for PROFILE=quality with VISION=1 on the worker and big images / long sessions.
 # Seen on 2x Spark (v1.6.1, PARALLEL=4, POOL_TOKENS=524288): four 153K-208K-token sessions plus a 2.86 GiB
 # vision worker held the worker's MemAvailable under MEMGUARD_GIB=1.5 for 4047 ms and memguard killed rank 1.
 # 16 shorter or shallower dips the same day recovered on their own. These trade a little cache for headroom:
@@ -74,9 +80,9 @@ FABRIC_PEER=10.0.0.2
 # FLOOR_HARD_GIB=1.8          # quality default 1.4
 # PF_WS_FLOOR_GIB=2.0         # quality default 1.4; long prompts run 2048-row segments when tighter
 # GRAPH_FLOOR_GIB=4.0         # derived default 3.5; new graph captures run eager below it
-# GRAPHS_MAX=32               # quality default
+# GRAPHS_MAX=32               # quality default 48
 # SESSION_RESIDENT_GIB=0.25   # use with SESSION_DISK=1; resumed sessions read from NVMe
-# VISION_IDLE_UNLOAD_S=5      # frees the vision worker sooner, reloads more often
+# VISION_IDLE_UNLOAD_S=15     # default 60 on worker; frees the vision worker sooner after big images
 
 # Optional: disable unencrypted direct 10.0.0.x CX7 fabric sync (fall back to SSH rsync/docker load)
 # UNENCRYPTED_FABRIC_SYNC=0
