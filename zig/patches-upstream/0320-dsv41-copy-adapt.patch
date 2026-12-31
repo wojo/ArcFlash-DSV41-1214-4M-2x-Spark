@@ -1,0 +1,222 @@
+Subject: [PATCH] ArcFlash 0320 Widen confirmed greedy prompt spans only after an exact bonus match for TensorFold 1ce28b9630b8
+Opt-in single-stream adjustment. Reuse ranked literal spans and existing target windows, with reset on the first miss.
+
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -19,6 +19,8 @@
+     minority_match: u32 = 0,
+     /// Optional second choice after pricing for a lone, unconstrained copy. The target verifies it normally.
+     solo_copy: ?*const fn (*anyopaque, []const u32, i64, []const u32) []const u32 = null,
++    /// A final adjustment of a literal, lone greedy copy. Never consulted for a grammar.
++    greedy_span: ?*const fn (*anyopaque, []const u32, i64, []const u32) []const u32 = null,
+     /// Priced copies can request validation under each parent mask, including completion budgets.
+     check_grammar_copy: bool = false,
+     reuse_chain: bool = false,
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -240,12 +240,21 @@
+                 (if (p.check_grammar_copy and c.active and !c.finished()) p.grammar_solo_copy else null)
+             else
+                 p.solo_copy;
++            var chosen = base;
+             if (offer) |choose| {
+                 if (e.alone and s.drafts and s.logprobs == null and s.draft_hint == null and
+                     (e.cfg.root_copies or !e.cfg.context_copies) and limit > 0)
+-                    return .{ .tokens = choose(p.ptr, s.context.items, limit, base) };
++                    chosen = choose(p.ptr, s.context.items, limit, base);
+             }
+-            return .{ .tokens = base };
++            if (p.greedy_span) |span| {
++                if (e.alone and !s.shared_round and s.drafts and s.grammar == null and
++                    s.logprobs == null and s.draft_hint == null and s.images.len == 0 and s.audios.len == 0 and
++                    (s.sampling == null or s.sampling.?.temperature == 0) and e.cfg.copy_cap == null and
++                    !e.cfg.root_copies and !e.cfg.context_copies and limit > 0 and
++                    chosen.len == base.len and chosen.ptr == base.ptr)
++                    chosen = span(p.ptr, s.context.items, @min(limit, @as(i64, e.cfg.batch_rows -| 1)), base);
++            }
++            return .{ .tokens = chosen };
+         }
+         const copied = p.proposeAfter(s.context.items, &.{}, @min(@as(i64, @import("shared_copy.zig").width(e, s, width)), s.draftRoom() - 1)) catch &.{};
+         const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
+diff --git a/zig/src/families/deepseek_v41/draft/copy_adapt.zig b/zig/src/families/deepseek_v41/draft/copy_adapt.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/copy_adapt.zig
+@@ -0,0 +1,70 @@
++//! Widen a priced, literal prompt copy only after the same source also predicted
++//! the previous bonus. Every proposed token is still a normal target verify row.
++const std = @import("std");
++
++const Span = struct {
++    history: usize,
++    source: usize,
++    count: usize,
++};
++
++pub const State = struct {
++    asked: ?Span = null,
++    confirmed: ?Span = null,
++    wider: u64 = 0,
++    offered: u64 = 0,
++    kept: u64 = 0,
++    misses: u64 = 0,
++    original: usize = 0,
++
++    pub fn offer(s: *State, p: anytype, context: []const u32, limit: i64, base: []const u32) []const u32 {
++        s.asked = null;
++        const r = &p.req;
++        // Keep the ranked candidate, price and source selected for this exact position.
++        if (r.kind != .lookup or r.last_json or r.rewrite.pending != null or r.prompt_offset != 0 or
++            r.band == 0 or !r.doubled and base.len < 6 or p.synced != context.len or
++            base.len == 0 or base.len != p.kept_k or base.ptr != r.out.items.ptr or
++            base.len > 63 or limit < 1 or p.planner.set.max_rows < 2) return base;
++        if (p.records) |records| if (records.active) return base;
++        const at = r.index.source orelse return base;
++        const n = context.len;
++        if (r.prompt_len > n or at < 10 or at >= r.prompt_len or n < 10) return base;
++        const bound: usize = @intCast(@min(limit, p.planner.set.max_rows - 1, 63));
++        const cap = @min(bound, r.prompt_len - at, r.out.items.len);
++        if (base.len > cap or !std.mem.eql(u32, context[at - 10 .. at], context[n - 10 ..])) return base;
++        if (std.mem.findNone(u32, context[n - 10 ..], &.{context[n - 1]}) == null) return base;
++        if (!std.mem.eql(u32, base, context[at..][0..base.len])) return base;
++        s.original = base.len;
++        s.asked = .{ .source = at, .history = n, .count = base.len };
++        const old = s.confirmed orelse return base;
++        if (!r.doubled or n != old.history + old.count + 1 or at != old.source + old.count + 1 or
++            !std.mem.eql(u32, context[old.source..at], context[old.history..n])) return base;
++        // Stage by total rows (including the pending token). Never shrink the parent offer.
++        const goal: usize = if (base.len >= 48 or old.count >= 47) 63 else if (base.len >= 40 or old.count >= 31) 47 else 31;
++        var end = base.len;
++        while (end < @min(goal, cap)) : (end += 1) {
++            const token = r.out.items[end];
++            if (token >= (1 << 24) or token != context[at + end] or
++                std.mem.indexOfScalar(u32, p.eos, token) != null) break;
++        }
++        if (end == base.len) return base;
++        s.asked.?.count = end;
++        return r.out.items[0..end];
++    }
++
++    pub fn finish(s: *State, rows: u32, accepted: u32) void {
++        const pending = s.asked;
++        s.asked = null;
++        s.confirmed = null;
++        const a = pending orelse return;
++        const full = rows == a.count + 1 and accepted == a.count;
++        if (a.count > s.original and rows > 1 + s.original) {
++            // A scheduler may price the same history more than once. Count committed windows only.
++            s.wider += 1;
++            s.offered += @min(rows - 1, a.count) - s.original;
++            s.kept += @min(accepted, a.count) -| s.original;
++            s.misses += @intFromBool(!full);
++        }
++        if (full and a.count >= 6) s.confirmed = a;
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -51,6 +51,7 @@
+     copy_drafter: bool = false,
+     copy_chain: bool = false,
+     copy_dot: bool = false,
++    copy_adapt: bool = false,
+     rewrite: u32 = 0,
+     template_draft: bool = false,
+     grammar_copy: u32 = 0,
+@@ -95,6 +96,7 @@
+         s.rewrite = try @import("sys").environment.read(u32, "TF_DSV41_COPY_REWRITE", 0);
+         if (s.rewrite > 0 and !s.copy_drafter) return error.CopyRewriteRequiresCopyDrafter;
+         s.copy_dot = try @import("sys").environment.read(bool, "TF_DSV41_COPY_DOT", false);
++        s.copy_adapt = try @import("sys").environment.read(bool, "TF_DSV41_COPY_ADAPT", false);
+         if (s.copy_dot and (s.rewrite != 4 or !try @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", true)))
+             return error.CopyDotRequiresDraftsAndRewriteFour;
+         s.template_draft = try @import("sys").environment.read(bool, "TF_DSV41_C1_TEMPLATE_DRAFT", false);
+@@ -555,6 +557,7 @@
+     asked: ?struct { len: usize, max_draft: i64 } = null,
+     kept_k: usize = 0,
+     records: ?*template.State = null,
++    adaptive: @import("copy_adapt.zig").State = .{},
+
+     pub fn init(planner: *const Planner, gpa: Allocator, prompt: []const u32, eos: []const u32) !Proposer {
+         return .{ .planner = planner, .req = try planner.start(gpa, prompt), .eos = eos, .synced = prompt.len };
+@@ -565,6 +568,10 @@
+     }
+
+     pub fn deinit(x: *Proposer) void {
++        if (!@import("builtin").is_test and x.adaptive.wider != 0) {
++            const a = x.adaptive;
++            std.log.scoped(.dsv41).info("adaptive copy windows={d} extra={d} kept={d} misses={d}", .{ a.wider, a.offered, a.kept, a.misses });
++        }
+         if (x.records) |r| r.close(x.req.index.gpa);
+         x.req.deinit();
+     }
+@@ -574,10 +581,16 @@
+             .ptr = x,
+             .vtable = &vtable,
+             .solo_copy = if (x.planner.set.template_draft) solo else null,
++            .greedy_span = if (x.planner.set.copy_drafter and x.planner.set.copy_adapt) stretch else null,
+             .check_grammar_copy = x.planner.set.grammar_copy != 0,
+             .reuse_chain = x.planner.set.copy_chain,
+             .grammar_solo_copy = if (x.planner.set.grammar_copy == 2) solo else null,
+         };
++    }
++
++    fn stretch(ptr: *anyopaque, context: []const u32, limit: i64, base: []const u32) []const u32 {
++        const x = self(ptr);
++        return x.adaptive.offer(x, context, limit, base);
+     }
+
+     fn solo(ptr: *anyopaque, context: []const u32, limit: i64, base: []const u32) []const u32 {
+@@ -623,6 +636,7 @@
+     fn round(p: *anyopaque, rows: u32, kept: u32) void {
+         const x = self(p);
+         if (x.asked == null) x.req.kind = .serial; // not asked this round: a stream that does not draft
++        if (x.planner.set.copy_adapt) x.adaptive.finish(rows, kept);
+         x.asked = null;
+         if (x.records) |r| if (r.active) {
+             r.observe(rows, kept);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 189, 100, 42, 70 }, counts);
++    try t.expectEqual([4]usize{ 190, 100, 42, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_COPY_ADAPT", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_COPY_ADAPT", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CORPUS_SUFFIX", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_CORPUS_SUFFIX", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CED_PREFIX", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -94,7 +94,13 @@
+     if (tail_timing) wire[0] ^= 1 << 18;
+     const corpus = try env.read(bool, "TF_DSV41_CORPUS_SUFFIX", false);
+     if (corpus) wire[0] ^= 1 << 19;
++    const adapt = try env.read(bool, "TF_DSV41_COPY_ADAPT", false);
++    if (adapt) wire[0] ^= 1 << 20;
+     try agree(plan, fitted.protocol(wire));
++    if (adapt) try agree(plan, settingsWire(&trialRaw, 320, &.{
++        "TF_DSV41_COPY_DRAFTER", "TF_DSV41_LOOKUP",   "TF_DSV41_MAX_ROWS",   "TF_DSV41_HYBRID_MAX_ROWS", "TF_DSV41_COPY_SKIP_DRAFT",
++        "TF_DSV41_ROWS_CAP",     "TF_DSV41_VERIFY40", "TF_DSV41_COPY_CHAIN", "TF_DSV41_COPY_DOT",        "TF_DSV41_GRAMMAR_COPY",
++    }));
+     if (corpus) try agree(plan, settingsWire(&trialRaw, 318, &.{
+         "TF_DSV41_DRAFTS",            "TF_DSV41_DRAFT_DEPTH", "TF_DSV41_HYBRID_SPARK", "TF_DSV41_HYBRID_FULL_HISTORY",
+         "TF_DSV41_DRAFT_FULL_MARKOV", "TF_DSV41_COPY_CHAIN",  "TF_DSV41_COPY_DOT",     "TF_DSV41_GRAMMAR_COPY",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -81,6 +81,7 @@
+     .{ .name = "TF_DSV41_CED_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TAIL_TIMING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CORPUS_SUFFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_COPY_ADAPT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

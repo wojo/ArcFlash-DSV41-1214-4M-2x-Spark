@@ -279,7 +279,7 @@ For `IDX_ROWS` use a complete TP2 EXL3 backbone with `PARALLEL>=2 INDEX_BOUND=1`
 
 See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This series includes no `DRAFT_TREE` control.
 
-### v1.8.0 Speed & Grammar Additions (`0316..0319`, opt-in default `0` except `0319`)
+### v1.8.0 Speed, Cache & Grammar Additions (`0316..0322`, opt-in default `0` except `0319`)
 
 | Patch | Origin | Enable | Scope |
 |---|---|---|---|
@@ -287,6 +287,9 @@ See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This 
 | `0317-dsv41-ced-prefix.patch` | ArcFlash | `CED_PREFIX=1` (requires `CED_DEVICE=1`), `TAIL_TIMING=1` | Exact `P = N - 1` consumed-prefix CED reuse when only the pending token changes (preserving exact `R0` SWA replay geometry and recomputing fresh query logits/taps) plus opt-in synchronized short-tail phase attribution (`TAIL_TIMING=1`, diagnostic only). |
 | `0318-dsv41-corpus-suffix.patch` | @micachi [TensorFold #12631](https://github.com/ashhart/TensorFold/pull/12631) | `CORPUS_SUFFIX=1` (`TF_DSV41_CORPUS_SUFFIX=1`) | Opt-in volatile cross-request corpus suffix drafting (`3 MiB` host ring per owning `Lanes`, `0` bytes when off, sentinel-isolated, lower priority than in-context Hybrid Contains). **Trusted single-tenant use only; keep `0` on benchmarks and shared traffic.** |
 | `0319-server-auto-tools-format.patch` | @lxman [Mia #386](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/386) | Always on | Builds a single joint XGrammar structural tag `or(calls, out_fmt)` when `tools` (`tool_choice: auto`) is combined with `response_format`, `guided_*`, or `structured_outputs`, preserving `0309` unoffered DSML handling. |
+| `0320-dsv41-copy-adapt.patch` | ArcFlash (clean-room) | `COPY_ADAPT=1` (`TF_DSV41_COPY_ADAPT=1`) | Guarded C1 greedy adaptive continuation for verified literal history copies (keep `LOOKUP_MAX_ROWS`/`MAX_ROWS` unset so `HYBRID_MAX_ROWS=64` applies; resets on mismatch; mixed/grammar/`T > 0` paths bypass). |
+| `0321-server-tool-key-order.patch` | ArcFlash (clean-room) | `TOOL_KEY_ORDER=1` (`TF_DSV41_TOOL_KEY_ORDER=1`) | Bounded per-process tool-call JSON key-order preservation cache (whole + streamed DSML IDs); restores original model key serialization order when client history reorders keys with identical values so long coding-agent KV prefixes stay warm. |
+| `0322-dsv41-engram-idle.patch` | ArcFlash (clean-room) | `HOST_MEMORY=1`, `ENGRAM_IDLE_TRIM_S=1..86400` | Opt-in local Linux `host_mem_available_bytes` detailed health field (`HOST_MEMORY=1`) and coordinated idle-turn best-effort Engram cache trim (`ENGRAM_IDLE_TRIM_S`, up to `~264 MiB/rank`, zero hot-path overhead). |
 
 - **Audited and excluded:** [TensorFold #12644](https://github.com/ashhart/TensorFold/pull/12644) short-context indexer bypass and multi-row `hcPart` are already covered on CUDA by `SHORT_IDX_SKIP=1` (`IDX_IOTA`, `0` score passes at `end <= 512`) and `mhc_cuda.cu:336-460`; [Mia #382](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/382) `0.738 ms` peer skew is not caused by expert placement imbalance (TP=2 already splits every routed expert evenly `1152+1152` across all 40 layers).
 

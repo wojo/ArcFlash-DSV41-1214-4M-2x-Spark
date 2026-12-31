@@ -1,0 +1,436 @@
+Subject: [PATCH] ArcFlash 0321 Restore model argument order on identical tool-call replay for TensorFold 1ce28b9630b8
+Opt-in bounded server-local ordering metadata. Preserve incoming values, match call identity and scope, and leave changed arguments untouched.
+
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 190, 100, 42, 70 }, counts);
++    try t.expectEqual([4]usize{ 191, 100, 42, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_TOOL_KEY_ORDER", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_TOOL_KEY_ORDER", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_COPY_ADAPT", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_COPY_ADAPT", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CORPUS_SUFFIX", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -96,7 +96,10 @@
+     if (corpus) wire[0] ^= 1 << 19;
+     const adapt = try env.read(bool, "TF_DSV41_COPY_ADAPT", false);
+     if (adapt) wire[0] ^= 1 << 20;
++    const key_order = try env.read(bool, "TF_DSV41_TOOL_KEY_ORDER", false);
++    if (key_order) wire[0] ^= 1 << 21;
+     try agree(plan, fitted.protocol(wire));
++
+     if (adapt) try agree(plan, settingsWire(&trialRaw, 320, &.{
+         "TF_DSV41_COPY_DRAFTER", "TF_DSV41_LOOKUP",   "TF_DSV41_MAX_ROWS",   "TF_DSV41_HYBRID_MAX_ROWS", "TF_DSV41_COPY_SKIP_DRAFT",
+         "TF_DSV41_ROWS_CAP",     "TF_DSV41_VERIFY40", "TF_DSV41_COPY_CHAIN", "TF_DSV41_COPY_DOT",        "TF_DSV41_GRAMMAR_COPY",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -82,6 +82,7 @@
+     .{ .name = "TF_DSV41_TAIL_TIMING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CORPUS_SUFFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_COPY_ADAPT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_TOOL_KEY_ORDER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -249,10 +249,20 @@
+     else
+         @import("cache_salt.zig").ofRequest(srv, p.input.cache_salt, gone.conn.key_digest);
+     if (p.prompts.len > 0) return prompt_list.run(srv, a, observed, gone, p, p.prompts, raw);
++    var order_scope: ?[32]u8 = null;
++    if (srv.tool_order) |cache| {
++        if (is_chat and p.choices == 1 and p.input.keep_seconds == 0 and p.input.workspace == null and
++            !p.input.prompt_only and !p.input.execution_witness and srv.cortheon == null)
++        {
++            order_scope = @import("tool_key_order.zig").scope(gone.conn.key_digest, p.input.cache_salt);
++            p.input.messages = cache.restore(a, order_scope.?, p.input.messages) catch p.input.messages;
++        }
++    }
+     if (p.choices > 1) return @import("choices.zig").run(srv, a, observed, gone, is_chat, p, raw);
+     if (srv.config.journal != null or srv.config.request_log_replies) p.input.trace = &trace;
+     const turn = cortheon.begin(srv, a, raw, id, is_chat, &p.input);
+     var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw }, .withhold_cut_call = own_route };
++    r.key_order_scope = order_scope;
+     if (p.stream) r.stream(gone, field) else r.whole(gone, field);
+ }
+
+@@ -275,6 +285,7 @@
+     text_offset: usize = 0, // characters a completion stream's logprob rows have covered
+     turn: ?*cortheon.Turn = null, // --cortheon's work on this request
+     call_ids: ids.Calls, // the reply's tool-call ids, from this request (openai_calls.zig)
++    key_order_scope: ?[32]u8 = null,
+     warm: bool = true, // the next turn prefills from this reply (one of n choices: choice 0's alone)
+     withhold_cut_call: bool = false, // the whole reply drops a cut call whose arguments do not parse (openai_calls.zig)
+
+@@ -389,6 +400,10 @@
+
+     /// The next turn's prompt prefilled in the background, from the reply as its client got it (warm.zig).
+     fn warmNext(r: *Run, reply: *const chat.Reply, calls: ?[]Value) void {
++        if (r.key_order_scope) |owner| if (calls) |cs| {
++            if (r.turn == null and r.plan.input.tools.len != 0 and std.mem.eql(u8, reply.finish_reason, "tool_calls"))
++                if (r.srv.tool_order) |cache| cache.remember(owner, cs);
++        };
+         if (!r.is_chat or !r.warm) return;
+         const message = json.newObject(r.a) catch return;
+         message.put(r.a, "role", .{ .string = "assistant" }) catch return;
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -153,6 +153,7 @@
+     witness: ?*@import("witness.zig").State = null, // serve owns GET /v1/execution/witness state; null: off
+     /// --vision-image-cache-mib's prepared images; null when the flag is off.
+     image_cache: ?*@import("image_cache.zig").Cache = null,
++    tool_order: ?*@import("tool_key_order.zig").Cache = null,
+     /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
+     pub fn media(srv: *const Server) @import("messages.zig").Media {
+         return @import("input_types.zig").media(srv);
+@@ -213,6 +214,14 @@
+             };
+         };
+         const a = srv.arena.allocator();
++        if (try @import("sys").environment.read(bool, "TF_DSV41_TOOL_KEY_ORDER", false)) {
++            if (!config.confidential and config.confidential_keep_seconds == 0 and !srv.info.folded_memory) {
++                const order = try a.create(@import("tool_key_order.zig").Cache);
++                order.* = .{ .gpa = gpa, .io = io };
++                srv.tool_order = order;
++                log.line("tool key order enabled, up to 128 call permutations", .{});
++            }
++        }
+         srv.eos = try a.dupe(u32, text.eosIds());
+         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
+         const minimax = text.tokenId(reply_text.mm_markers.close) != null;
+@@ -279,6 +288,7 @@
+         if (srv.tool_grammars) |g| if (g != srv.grammars) g.close();
+         srv.metrics.deinit();
+         srv.voices.deinit();
++        if (srv.tool_order) |cache| log.line("tool key order entries={d} restored={d}", .{ cache.used, cache.restored });
+         srv.arena.deinit();
+         srv.store.deinit();
+         srv.slide.deinit();
+diff --git a/zig/src/server/tool_key_order.zig b/zig/src/server/tool_key_order.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/server/tool_key_order.zig
+@@ -0,0 +1,312 @@
++//! Optional per-server LRU of output permutations. Never cache argument text,
++//! key names, raw identities or values. A miss leaves the request byte-for-byte alone.
++const std = @import("std");
++const json = @import("json");
++const A = std.mem.Allocator;
++const V = json.Value;
++const H = std.crypto.hash.sha2.Sha256;
++const Digest = [32]u8;
++const capacity = 128;
++const fields = 256;
++const max_bytes = 16384;
++const max_calls = 32;
++const blank = " \t\r\n";
++const bad = error.BadShape;
++
++fn field(h: *H, b: []const u8) void {
++    const n: u64 = b.len;
++    h.update(std.mem.asBytes(&n));
++    h.update(b);
++}
++
++pub fn scope(owner: ?Digest, salt: u64) Digest {
++    var h = H.init(.{});
++    h.update(&.{@intFromBool(owner != null)});
++    if (owner) |id| h.update(&id);
++    h.update(std.mem.asBytes(&salt));
++    return h.finalResult();
++}
++
++const Call = struct {
++    key: Digest,
++    args: []const u8,
++
++    fn read(domain: Digest, v: V) ?Call {
++        const id = v.strField("id") orelse return null;
++        const f = v.get("function") orelse return null;
++        const name = f.strField("name") orelse return null;
++        const args = f.strField("arguments") orelse return null;
++        if (id.len == 0 or name.len == 0 or id.len > 256 or name.len > 256 or args.len > max_bytes) return null;
++        if (v.get("type")) |kind| if (kind != .string or !std.mem.eql(u8, kind.string, "function")) return null;
++        var h = H.init(.{});
++        h.update(&domain);
++        field(&h, id);
++        field(&h, name);
++        return .{ .key = h.finalResult(), .args = args };
++    }
++};
++
++const Entry = struct {
++    key: Digest,
++    value: Digest = undefined,
++    permutation: [fields]u8 = undefined,
++    used: usize = 0,
++    age: u64 = 0,
++};
++
++// Locate a comma or colon at the current level of a validated JSON fragment.
++fn split(b: []const u8, stop: u8) usize {
++    var level: usize = 0;
++    var string = false;
++    var escape = false;
++    for (b, 0..) |c, i| {
++        if (string) {
++            if (escape) escape = false else if (c == '\\') {
++                escape = true;
++            } else if (c == '"') {
++                string = false;
++            }
++        } else if (c == '"') {
++            string = true;
++        } else if (c == '{' or c == '[') {
++            level += 1;
++        } else if (c == '}' or c == ']') {
++            level -|= 1;
++        } else if (c == stop and level == 0) return i;
++    }
++    return b.len;
++}
++
++fn less(keys: []const []const u8, i: u8, j: u8) bool {
++    return std.mem.order(u8, keys[i], keys[j]) == .lt;
++}
++
++const Walk = struct {
++    a: A,
++    entry: *Entry,
++    save: bool,
++    out: []u8,
++    written: usize = 0,
++    offset: usize = 0,
++    nodes: usize = 0,
++    h: H = H.init(.{}),
++
++    fn append(w: *Walk, b: []const u8) !void {
++        if (w.save) return;
++        if (b.len > w.out.len - w.written) return bad;
++        @memcpy(w.out[w.written..][0..b.len], b);
++        w.written += b.len;
++    }
++
++    // Keep every separator and every key/value lexeme from the incoming message.
++    // Visit children in the saved order. Arrays never change position.
++    fn visit(w: *Walk, v: V, raw: []const u8, depth: usize) (A.Error || error{BadShape})!void {
++        w.nodes += 1;
++        if (depth > 16 or w.nodes > 512 or raw.len == 0) return bad;
++        const kind: u8 = @backingInt(v);
++        w.h.update(&.{kind});
++        if (v != .object and v != .array) {
++            if (v == .float and !std.math.isFinite(v.float)) return bad;
++            // Match decoded strings. Require an exact number literal, including integer precision.
++            field(&w.h, if (v == .string) v.string else raw);
++            return w.append(raw);
++        }
++        if (raw.len < 2) return bad;
++        const cnt = if (v == .object) v.object.count() else v.array.len;
++        if (cnt > fields or (v == .object and cnt > fields - w.offset)) return bad;
++        const n: u64 = cnt;
++        w.h.update(std.mem.asBytes(&n));
++        const body = raw[1 .. raw.len - 1];
++        if (cnt == 0) {
++            if (std.mem.trim(u8, body, blank).len != 0) return bad;
++            return w.append(raw);
++        }
++        const chunks = try w.a.alloc([]const u8, cnt);
++        const order = try w.a.alloc(u8, cnt);
++        var left = body;
++        for (chunks, order, 0..) |*piece, *rank, i| {
++            const end = split(left, ',');
++            // The server parser collapses duplicate keys. Count raw members too.
++            if ((end == left.len) != (i + 1 == cnt)) return bad;
++            piece.* = std.mem.trim(u8, left[0..end], blank);
++            if (piece.len == 0) return bad;
++            left = if (end == left.len) "" else left[end + 1 ..];
++            rank.* = @intCast(i);
++        }
++        if (v == .object) {
++            const saved = w.entry.permutation[w.offset..][0..cnt];
++            const sorted = try w.a.dupe(u8, order);
++            std.mem.sort(u8, sorted, v.object.keys(), less);
++            if (w.save) {
++                for (sorted, 0..) |j, i| saved[j] = @intCast(i);
++            } else {
++                if (w.offset + cnt > w.entry.used) return bad;
++                for (saved, order) |k, *dst| {
++                    if (k >= cnt) return bad;
++                    dst.* = sorted[k];
++                }
++            }
++            w.offset += cnt;
++        }
++        var cursor: usize = 0;
++        for (chunks, order) |slot, j| {
++            const pos = @intFromPtr(slot.ptr) - @intFromPtr(raw.ptr);
++            try w.append(raw[cursor..pos]);
++            cursor = pos + slot.len;
++            const chunk = chunks[j];
++            if (v == .object) {
++                const colon = split(chunk, ':');
++                if (colon == chunk.len) return bad;
++                const value = std.mem.trimStart(u8, chunk[colon + 1 ..], blank);
++                try w.append(chunk[0 .. chunk.len - value.len]);
++                field(&w.h, v.object.keys()[j]);
++                try w.visit(v.object.values()[j], value, depth + 1);
++            } else try w.visit(v.array[j], chunk, depth + 1);
++        }
++        try w.append(raw[cursor..]);
++    }
++};
++
++fn process(gpa: A, e: *Entry, text: []const u8, dest: ?A) !?[]const u8 {
++    if (text.len == 0 or text.len > max_bytes) return bad;
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const raw = std.mem.trim(u8, text, blank);
++    if (raw.len < 2 or raw[0] != '{' or !try std.json.validate(a, raw)) return bad;
++    // Bound input nesting before the recursive parser, even inside a malicious request.
++    var depth: usize = 0;
++    var quoted = false;
++    var escaped = false;
++    for (raw) |c| {
++        if (quoted) {
++            if (escaped) escaped = false else if (c == '\\') {
++                escaped = true;
++            } else if (c == '"') {
++                quoted = false;
++            }
++        } else if (c == '"') {
++            quoted = true;
++        } else if (c == '{' or c == '[') {
++            depth += 1;
++            if (depth > 17) return bad;
++        } else if (c == '}' or c == ']') depth -|= 1;
++    }
++    const obj = switch (try json.parseText(a, raw)) {
++        .ok => |x| x,
++        .err => return bad,
++    };
++    if (obj != .object) return bad;
++    var w: Walk = .{ .a = a, .entry = e, .save = dest == null, .out = if (dest == null) &.{} else try a.dupe(u8, text) };
++    const start = text.len - std.mem.trimStart(u8, text, blank).len;
++    w.written = start;
++    try w.visit(obj, raw, 0);
++    const digest = w.h.finalResult();
++    if (dest) |d| {
++        if (w.offset != e.used or w.written != start + raw.len or !std.mem.eql(u8, &digest, &e.value)) return bad;
++        if (std.mem.eql(u8, text, w.out)) return null;
++        return try d.dupe(u8, w.out);
++    }
++    if (w.offset < 2) return bad;
++    e.used = w.offset;
++    e.value = digest;
++    return null;
++}
++
++fn replace(a: A, v: V, name: []const u8, value: V) !V {
++    const copy = try json.copyObject(a, v.object);
++    try copy.put(a, name, value);
++    return .{ .object = copy };
++}
++
++pub const Cache = struct {
++    gpa: A,
++    io: std.Io,
++    mutex: std.Io.Mutex = .init,
++    entries: [capacity]Entry = undefined,
++    used: usize = 0,
++    clock: u64 = 0,
++    restored: u64 = 0,
++
++    fn find(c: *Cache, k: Digest) ?usize {
++        for (c.entries[0..c.used], 0..) |*e, i| if (std.mem.eql(u8, &e.key, &k)) return i;
++        return null;
++    }
++    fn get(c: *Cache, k: Digest) ?Entry {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        return c.entries[c.find(k) orelse return null];
++    }
++    fn insert(c: *Cache, e: Entry) void {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        const index = c.find(e.key) orelse blk: {
++            if (c.used < capacity) {
++                c.used += 1;
++                break :blk c.used - 1;
++            }
++            var oldest: usize = 0;
++            for (&c.entries, 0..) |*v, i| if (v.age < c.entries[oldest].age) {
++                oldest = i;
++            };
++            break :blk oldest;
++        };
++        c.clock +%= 1;
++        c.entries[index] = e;
++        c.entries[index].age = c.clock;
++    }
++    fn touch(c: *Cache, e: *const Entry, changed: bool) bool {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        const i = c.find(e.key) orelse return false;
++        const v = &c.entries[i];
++        if (!std.mem.eql(u8, &v.value, &e.value)) return false;
++        c.clock +%= 1;
++        v.age = c.clock;
++        c.restored +%= @intFromBool(changed);
++        return true;
++    }
++
++    pub fn remember(c: *Cache, domain: Digest, calls: []const V) void {
++        for (calls[0..@min(calls.len, max_calls)]) |v| {
++            const call = Call.read(domain, v) orelse continue;
++            var entry: Entry = .{ .key = call.key };
++            _ = process(c.gpa, &entry, call.args, null) catch continue;
++            c.insert(entry);
++        }
++    }
++
++    // Copy on write. Leave the caller's parse tree, request log and ID derivation alone.
++    pub fn restore(c: *Cache, a: A, domain: Digest, messages: V) !V {
++        if (messages != .array) return messages;
++        var altered: ?[]V = null;
++        var budget: usize = max_calls;
++        var k = messages.array.len;
++        const floor = k -| 256;
++        while (k > floor and budget > 0) {
++            k -= 1;
++            const msg = messages.array[k];
++            if (!std.mem.eql(u8, msg.strField("role") orelse continue, "assistant")) continue;
++            const calls = msg.get("tool_calls") orelse continue;
++            if (calls != .array) continue;
++            var updated: ?[]V = null;
++            for (calls.array, 0..) |v, j| {
++                if (budget == 0) break;
++                budget -= 1;
++                const call = Call.read(domain, v) orelse continue;
++                var entry = c.get(call.key) orelse continue;
++                const change = process(c.gpa, &entry, call.args, a) catch continue;
++                if (!c.touch(&entry, change != null)) continue;
++                const text = change orelse continue;
++                const f = try replace(a, v.get("function").?, "arguments", .{ .string = text });
++                if (updated == null) updated = try a.dupe(V, calls.array);
++                updated.?[j] = try replace(a, v, "function", f);
++            }
++            if (updated) |list| {
++                if (altered == null) altered = try a.dupe(V, messages.array);
++                altered.?[k] = try replace(a, msg, "tool_calls", .{ .array = list });
++            }
++        }
++        return if (altered) |list| .{ .array = list } else messages;
++    }
++};
