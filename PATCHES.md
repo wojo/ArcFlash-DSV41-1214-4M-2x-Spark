@@ -1,14 +1,14 @@
 # Patch inventory for `zig/patches-upstream`
 
-ArcFlash `v1.8.0-dev` carries **314 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0292` and `0294..0311` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.7.0`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/ca33e0f645c8b69b3b52044d21a90ecb92faaca6) byte for byte. Apply `0001..0292` and `0294..0315` in filename order. The intentional gap at `0293` keeps shipped test identifiers stable.
+ArcFlash `v1.7.1` carries **314 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0292` and `0294..0311` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.7.0`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/ca33e0f645c8b69b3b52044d21a90ecb92faaca6) byte for byte. Apply `0001..0292` and `0294..0315` in filename order. The intentional gap at `0293` keeps shipped test identifiers stable.
 
-Build input hashes are `9175258e331a` for the default recipe and `7793f142658d` with `CUDA_135=1` (from `v1.7.0` `b12bb769b9ca` / `79c4dff36874`). All four new `0312..0315` switches default to off/unset so stock profiles retain their exact `v1.7.0` behavior until hardware-gated.
+Build input hashes are `9175258e331a` for the default recipe and `7793f142658d` with `CUDA_135=1` (from `v1.7.0` `b12bb769b9ca` / `79c4dff36874`). All four new `0312..0315` switches default to off/unset so stock profiles retain their exact `v1.7.0` behavior (`21/21` bit-exact 64-hex SHAs verified on GB10).
 
 ---
 
-### v1.8.0 Upstream & Community Ports (`0312..0315`)
+### v1.7.1 Upstream & Community Ports (`0312..0315`)
 
-All four patches are opt-in and default to off/unset. See [credits](CREDITS.md#v180-upstream--community-ports).
+All four patches are opt-in and default to off/unset. See [credits](CREDITS.md#v171-upstream--community-ports).
 
 | Patch | Origin | Control | Scope |
 |---|---|---|---|

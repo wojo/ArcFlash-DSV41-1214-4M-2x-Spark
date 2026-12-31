@@ -84,7 +84,7 @@ FABRIC_PEER=10.0.0.2
 # Optional: disable vision sidecar
 # VISION=0
 
-# Optional v1.8.0 runtime trials (all off by default; zero env overhead when unset):
+# Optional v1.7.1 runtime trials (all off by default; zero env overhead when unset):
 # THINKINGLESS_PATH=/path/to/wsp_adapter.safetensors  # 0312 opt-in WSP/PEFT steering (@maybegrim, PR #4)
 # THINKINGLESS_SCALE=1.0
 # PF_SEARCH_SPLIT=all                                 # 0313 TP2 prefill search row split (KV_SPLIT=0; @volfco, Mia #376)

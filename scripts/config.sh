@@ -127,7 +127,7 @@ IDX_BLK8="${IDX_BLK8-${TF_DSV41_IDX_BLK8-0}}"
 IDX_DIRECT="${IDX_DIRECT-${TF_DSV41_IDX_DIRECT-0}}"
 PREFILL_LONG_512="${PREFILL_LONG_512-${TF_DSV41_PREFILL_LONG_512-0}}"
 PREFILL_PACE2="${PREFILL_PACE2-${TF_DSV41_PREFILL_PACE2-0}}"
-# ArcFlash v1.8.0 opt-in runtime trials (0313..0315, default 0/off; zero env emitted when off)
+# ArcFlash v1.7.1 opt-in runtime trials (0313..0315, default 0/off; zero env emitted when off)
 PF_SEARCH_SPLIT="${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}"
 PF_ROUTER_SPLIT="${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}"
 ENGRAM_BULK="${ENGRAM_BULK:-${TF_DSV41_ENGRAM_BULK:-0}}"
@@ -1442,7 +1442,7 @@ check_plus_knobs() {
   done
 }
 
-check_v180_knobs() {
+check_v171_knobs() {
   local extra
   [[ "$PF_SEARCH_SPLIT" =~ ^(0|off|1|stream|all)$ ]] || die "PF_SEARCH_SPLIT must be 0, off, 1, stream or all, not $PF_SEARCH_SPLIT"
   [[ "${TF_DSV41_PF_SEARCH_SPLIT:-$PF_SEARCH_SPLIT}" == "$PF_SEARCH_SPLIT" ]] || die "PF_SEARCH_SPLIT conflicts with TF_DSV41_PF_SEARCH_SPLIT"
@@ -1462,7 +1462,7 @@ check_v180_knobs() {
 }
 
 check_wave_knobs() {
-  check_v180_knobs
+  check_v171_knobs
   check_plus_knobs
   check_v170_knobs
   check_structured_knobs

@@ -1,10 +1,10 @@
-"""Validate ArcFlash v1.8.0 opt-in runtime controls without contacting either node."""
+"""Validate ArcFlash v1.7.1 opt-in runtime controls without contacting either node."""
 import os
 import subprocess
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-V180_KEYS = (
+V171_KEYS = (
     "PF_SEARCH_SPLIT",
     "PF_ROUTER_SPLIT",
     "ENGRAM_BULK",
@@ -19,18 +19,18 @@ V180_KEYS = (
 def run_env(extra_env, target="E"):
     env = os.environ.copy()
     for k in list(env.keys()):
-        if k in V180_KEYS or k == "EXTRA_TF_ENV":
+        if k in V171_KEYS or k == "EXTRA_TF_ENV":
             del env[k]
     env.update(extra_env)
     cmd = [
         "bash",
         "-euc",
-        f'source scripts/config.sh; check_v180_knobs; dsv41_engine_env {target}; printf "%s\\n" "${{{target}[@]}}"',
+        f'source scripts/config.sh; check_v171_knobs; dsv41_engine_env {target}; printf "%s\\n" "${{{target}[@]}}"',
     ]
     return subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
 
 
-class V180KnobTests(unittest.TestCase):
+class V171KnobTests(unittest.TestCase):
     def test_all_off_emits_nothing(self):
         r = run_env({})
         self.assertEqual(r.returncode, 0, r.stderr)
