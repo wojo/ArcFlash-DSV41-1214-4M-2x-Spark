@@ -118,6 +118,18 @@ Plus-Ten (optional EXL3 2.8 bpw checkpoint)
 
 DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)
   https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+
+WARMIND (design inspiration; clean-room implementations, zero code copied)
+  https://github.com/jcartu/WARMIND
+  Created by Joshua Cartu (@jcartu). MIT License.
+  Inspired tools/gb10_health.py, tools/parity_ood_check.py, and ROCE_WFE doorbell parking
+  ported via MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks v1.7.0.
+
+Hyperflare / WARMIND-1214-BVT33-PAIR8K-DUO (design inspiration; clean-room implementation, zero code copied)
+  https://huggingface.co/aliasocracy/WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2
+  https://github.com/NVIDIA/hyperflare-inference (PR #1351 by Ted / Backroads4Me and el8)
+  https://github.com/local-inference-lab/hyperflare-recipes (PR #839 by Aspect05)
+  Inspired ENGRAM_ASYNC parked multi-lane io_uring worker pool ported via MiaAI-Lab v1.7.0.
   Copyright (c) 2023-2026 DeepSeek. MIT License.
   Engram tables (shards 47 and 48) are downloaded by scripts/prepare.sh, not distributed here.
 
