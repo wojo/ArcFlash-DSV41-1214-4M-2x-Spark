@@ -95,7 +95,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
                                                       PARALLEL=str(slots), KV_SPLIT=str(split))
                 expected = {"TF_DSV41_CONTEXT": context, "TF_DSV41_POOL_TOKENS": pool,
                             "TF_DSV41_SLOTS": slots, "TF_DSV41_KV_SPLIT": split}
-                result = self.launch(WORKER="test-peer", **settings, **{k: "99" for k in expected})
+                result = self.launch(WORKER="test-peer", AUTO_HEADROOM_GUARDRAIL="0", **settings, **{k: "99" for k in expected})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
                 self.assertEqual(len(commands), 2)
