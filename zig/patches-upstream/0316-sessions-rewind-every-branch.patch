@@ -1,0 +1,265 @@
+Subject: [PATCH] ArcFlash 0316 Session rewind searches every branch for TensorFold 1ce28b9630b8
+Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #316 by @hackenschere (0138 as of 11ddcd862, 25 December). 0221 carries the lookup from before that commit, which follows the first branch only. Added for the background writes of 0258: a conversation in RAM whose write is not settled and that is too long for the prompt no longer hides another one that can be used. No new switch.
+
+diff --git a/zig/src/sessions/prefix.zig b/zig/src/sessions/prefix.zig
+index 24db215..93b6691 100644
+--- a/zig/src/sessions/prefix.zig
++++ b/zig/src/sessions/prefix.zig
+@@ -401,24 +401,65 @@ pub fn Index(comptime Extra: type) type {
+             return lo;
+         }
+ 
+-        /// The nearest entry at or below the node of `digest`, the shortest one there (tier .ram: in RAM).
+-        pub fn nearest(x: *Self, digest: Digest, tier: Tier) ?u32 {
+-            var n = x.by_digest.get(digest) orelse return null;
+-            while (n != none) {
+-                var best: ?u32 = null;
+-                var e = x.nodes.items[n].first_entry;
+-                while (e != none) : (e = x.entries.items[e].next_at) {
+-                    const en = &x.entries.items[e];
+-                    if (tier == .ram and !en.ram) continue;
+-                    if (best == null or en.pos < x.entries.items[best.?].pos) best = e;
++        /// The shortest entry in the subtree of `digest` (tier .ram: in RAM; `max_pos`: optional upper bound on `pos`;
++        /// `skip`: entries to pass over).
++        pub fn nearest(x: *Self, digest: Digest, tier: Tier, max_pos: ?u64, skip: ?*const fn (*const Extra) bool) ?u32 {
++            const root_n = x.by_digest.get(digest) orelse return null;
++            const sub_count = if (tier == .ram) x.nodes.items[root_n].sub_ram else x.nodes.items[root_n].sub_all;
++            if (sub_count == 0) return null;
++            var best: ?u32 = null;
++            var limit: u64 = max_pos orelse std.math.maxInt(u64);
++            var n = root_n;
++            while (true) {
++                const nd = &x.nodes.items[n];
++                if (@as(u64, nd.depth) * x.page <= limit) {
++                    var e = nd.first_entry;
++                    while (e != none) : (e = x.entries.items[e].next_at) {
++                        const en = &x.entries.items[e];
++                        if (tier == .ram and !en.ram) continue;
++                        if (en.pos > limit) continue;
++                        if (skip) |f| if (f(&en.extra)) continue;
++                        if (best == null or en.pos < x.entries.items[best.?].pos) {
++                            best = e;
++                            limit = en.pos -| 1;
++                        }
++                    }
++                }
++                var next_n: u32 = none;
++                if (@as(u64, nd.depth + 1) * x.page <= limit) {
++                    var c = nd.first_child;
++                    while (c != none) : (c = x.nodes.items[c].next_sib) {
++                        const ch = &x.nodes.items[c];
++                        if ((if (tier == .ram) ch.sub_ram else ch.sub_all) > 0) {
++                            next_n = c;
++                            break;
++                        }
++                    }
+                 }
+-                if (best) |b| return b;
+-                n = x.nodes.items[n].first_child;
+-                while (n != none) : (n = x.nodes.items[n].next_sib) {
+-                    if ((if (tier == .ram) x.nodes.items[n].sub_ram else x.nodes.items[n].sub_all) > 0) break;
++                if (next_n != none) {
++                    n = next_n;
++                    continue;
+                 }
++                while (n != root_n) {
++                    var sib = x.nodes.items[n].next_sib;
++                    const p_depth = x.nodes.items[x.nodes.items[n].parent].depth;
++                    if (@as(u64, p_depth + 1) * x.page <= limit) {
++                        while (sib != none) : (sib = x.nodes.items[sib].next_sib) {
++                            const ch = &x.nodes.items[sib];
++                            if ((if (tier == .ram) ch.sub_ram else ch.sub_all) > 0) {
++                                n = sib;
++                                break;
++                            }
++                        } else {
++                            n = x.nodes.items[n].parent;
++                            continue;
++                        }
++                        break;
++                    }
++                    n = x.nodes.items[n].parent;
++                } else break;
+             }
+-            return null;
++            return best;
+         }
+ 
+         /// A newer entry of id's chain holds every position it does (tier .ram: in RAM), so id need not be written.
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 6281e4b..f766003 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -212,14 +212,21 @@ pub const Store = struct {
+         const depth = s.index.sharedPages(d);
+         const pos = @as(u64, depth) * page;
+         if (depth == 0 or pos < least) return null;
+-        const id = s.index.nearest(d[depth - 1], .ram) orelse s.index.nearest(d[depth - 1], .any) orelse return null;
++        const most = @as(u64, pool_mod.pagesFor(prompt.len, page)) * page;
++        const at = d[depth - 1];
++        // an entry being written to NVMe may have left RAM before it is resumed, and is then read back whole: it must fit
++        // the prompt's own pages. One that stays in RAM may be longer
++        const id = s.index.nearest(at, .ram, most, null) orelse s.index.nearest(at, .ram, null, onItsWay) orelse
++            s.index.nearest(at, .any, most, null) orelse return null;
+         const e = s.index.get(id);
+         if (!e.ram and !e.extra.file) return null;
+-        // one on its way to NVMe may have left RAM by the time it is resumed, and then comes back whole, too
+-        if ((!e.ram or e.extra.job != null) and pool_mod.pagesFor(e.pos, page) > pool_mod.pagesFor(prompt.len, page)) return null;
+         return .{ .id = id, .ram = e.ram, .pos = pos };
+     }
+ 
++    fn onItsWay(x: *const Extra) bool {
++        return x.job != null;
++    }
++
+     /// Recheck a planned hit after settlement. A refused park or disk trim can remove it on every rank.
+     pub fn resumeEntry(s: *Store, hit: Hit) ?*Index.Entry {
+         if (!s.index.has(hit.id)) return null;
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 7fb1c6f..d51da5b 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -997,3 +997,143 @@ test "a changed prompt resumes inside a longer entry, at the page where they par
+     try r.check(s, 1, cold.pos);
+     _ = try s.releaseAll();
+ }
++
++test "findInside searches all sibling branches for the shortest fitting entry" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "siblings");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{});
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const base = try chatIds(gpa, 1, 40 * page);
++    defer gpa.free(base);
++    // Two sibling branches diverging at page 20: short (24 pages) inserted first, long (36 pages) inserted second so long is first_child.
++    const short_ids = try gpa.dupe(i32, base[0 .. 24 * page]);
++    defer gpa.free(short_ids);
++    for (short_ids[20 * page ..]) |*t| t.* += 10_000;
++    const long_ids = try gpa.dupe(i32, base[0 .. 36 * page]);
++    defer gpa.free(long_ids);
++    for (long_ids[20 * page ..]) |*t| t.* += 20_000;
++    const short_id = try state(gpa, &r, s, 1, short_ids, 1);
++    _ = try s.releaseAll();
++    const long_id = try state(gpa, &r, s, 2, long_ids, 1);
++    _ = try s.releaseAll();
++    const q = try gpa.dupe(i32, base[0 .. 26 * page]);
++    defer gpa.free(q);
++    for (q[20 * page ..]) |*t| t.* += 30_000;
++    // RAM: picks the shortest sibling even though long_id is first_child.
++    const ram_hit = (try r.store.findInside(1, q, q.len - 1, 4 * page)).?;
++    try testing.expectEqual(short_id, ram_hit.id);
++    try testing.expect(ram_hit.ram and ram_hit.pos == 20 * page);
++    // NVMe: skips oversized first_child (36 pages > 26 pages) and finds short_id (24 pages <= 26 pages).
++    _ = try r.store.settle((try r.store.beginPark(short_id)).?);
++    _ = try r.store.settle((try r.store.beginPark(long_id)).?);
++    const nvme_hit = (try r.store.findInside(1, q, q.len - 1, 4 * page)).?;
++    try testing.expectEqual(short_id, nvme_hit.id);
++    try testing.expect(!nvme_hit.ram and nvme_hit.pos == 20 * page);
++}
++
++test "findInside prefers a file that fits to a RAM entry on its way to NVMe that does not" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "siblings-job");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const q = try chatIds(gpa, 1, 26 * page);
++    defer gpa.free(q);
++    const short_ids = try gpa.dupe(i32, q[0 .. 24 * page]);
++    defer gpa.free(short_ids);
++    for (short_ids[20 * page ..]) |*t| t.* += 10_000;
++    const long_ids = try chatIds(gpa, 1, 36 * page);
++    defer gpa.free(long_ids);
++    for (long_ids[20 * page ..]) |*t| t.* += 20_000;
++    const short_id = try state(gpa, &r, s, 1, short_ids, 1);
++    _ = try s.releaseAll();
++    _ = try r.store.settle((try r.store.beginPark(short_id)).?);
++    const long_id = try state(gpa, &r, s, 2, long_ids, 1);
++    _ = try s.releaseAll();
++    _ = try r.store.beginPark(long_id);
++    try testing.expect(r.store.entry(long_id).ram and r.store.entry(long_id).extra.job != null);
++    const hit = (try r.store.findInside(1, q, q.len - 1, 4 * page)).?;
++    try testing.expect(hit.id == short_id and !hit.ram and hit.pos == 20 * page);
++    try r.store.settleAll();
++}
++
++test "findInside takes a longer RAM entry when a shorter one is on its way to NVMe and does not fit" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "siblings-stay");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const q = try chatIds(gpa, 1, 26 * page);
++    defer gpa.free(q);
++    const old_ids = try chatIds(gpa, 1, 30 * page);
++    defer gpa.free(old_ids);
++    for (old_ids[20 * page ..]) |*t| t.* += 10_000;
++    const new_ids = try chatIds(gpa, 1, 36 * page);
++    defer gpa.free(new_ids);
++    for (new_ids[20 * page ..]) |*t| t.* += 20_000;
++    const old_id = try state(gpa, &r, s, 1, old_ids, 1);
++    _ = try s.releaseAll();
++    const new_id = try state(gpa, &r, s, 2, new_ids, 1);
++    _ = try s.releaseAll();
++    _ = try r.store.beginPark(old_id); // the least recently used one goes first
++    const hit = (try r.store.findInside(1, q, q.len - 1, 4 * page)).?;
++    try testing.expect(hit.id == new_id and hit.ram and hit.pos == 20 * page);
++    try r.store.settleAll();
++}
++
++fn marked(x: *const u32) bool {
++    return x.* == 1;
++}
++
++test "nearest is the shortest entry below a path under the bound, as a scan of every entry finds it" {
++    const prefix = @import("prefix.zig");
++    const gpa = testing.allocator;
++    var prng = std.Random.DefaultPrng.init(316);
++    const rnd = prng.random();
++    for (0..40) |_| {
++        var x = prefix.Index(u32).init(gpa, 4);
++        defer x.deinit();
++        var kept: [24][48]i32 = undefined;
++        for (&kept, 0..) |*ids, k| {
++            for (ids) |*t| t.* = rnd.intRangeLessThan(i32, 0, 1000);
++            // most branch off an earlier one, at any token
++            if (k > 0 and rnd.uintLessThan(u32, 8) > 0) {
++                const at = rnd.uintLessThan(usize, 40);
++                @memcpy(ids[0..at], kept[rnd.uintLessThan(usize, k)][0..at]);
++            }
++            const n = 1 + rnd.uintLessThan(usize, ids.len);
++            var d: [12]prefix.Digest = undefined;
++            prefix.chain(1, ids[0..n], 4, d[0 .. n / 4]);
++            _ = try x.insert(1, ids[0..n], d[0 .. n / 4], rnd.boolean(), rnd.uintLessThan(u32, 2));
++        }
++        for (&kept) |*ids| {
++            var d: [12]prefix.Digest = undefined;
++            prefix.chain(1, ids, 4, &d);
++            const depth = x.sharedPages(&d);
++            if (depth == 0) continue;
++            for ([_]?u64{ null, 9, 17, 30 }) |most| for ([_]prefix.Tier{ .any, .ram }) |tier| for ([_]bool{ false, true }) |skips| {
++                var want: ?u64 = null;
++                for (x.entries.items, 0..) |e, id| {
++                    if (!e.live or (tier == .ram and !e.ram) or e.pos > most orelse 1000 or (skips and marked(&e.extra))) continue;
++                    const n = x.nodeAt(@intCast(id), depth) orelse continue;
++                    if (std.mem.eql(u8, &x.node(n).digest, &d[depth - 1])) want = @min(want orelse e.pos, e.pos);
++                }
++                const got = x.nearest(d[depth - 1], tier, most, if (skips) marked else null);
++                try testing.expectEqual(want, if (got) |id| x.get(id).pos else null);
++            };
++        }
++    }
++}
