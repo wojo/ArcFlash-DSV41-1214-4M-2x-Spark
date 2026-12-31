@@ -413,12 +413,13 @@ class Profiles(unittest.TestCase):
             "SHARED16_COMBINE": ("SHARED16_COMBINE", "SHARED16_DUAL"),
             "PF_QK": ("PF_QK", "PF_TABLE", "PF_PIPE"),
             "PF_TABLE": ("PF_TABLE", "PF_PIPE"),
-            "CED_DRAFT_VALID": ("CED_DRAFT_VALID", "CED_DEVICE", "CED_FINAL", "CED_DEVICE_WAYS", "CED_CHAT"),
-            "CED_DEVICE": ("CED_DEVICE", "CED_FINAL", "CED_DEVICE_WAYS", "CED_CHAT"),
+            "CED_DRAFT_VALID": ("CED_DRAFT_VALID", "CED_DEVICE", "CED_FINAL", "CED_DEVICE_WAYS", "CED_CHAT", "CED_PREFIX"),
+            "CED_DEVICE": ("CED_DEVICE", "CED_FINAL", "CED_DEVICE_WAYS", "CED_CHAT", "CED_PREFIX"),
             "X3LD_ISSUE": ("X3LD_ISSUE", "X3LD_T8", "X3LD_MIX8"),
             "X3LD_T8": ("X3LD_T8", "X3LD_MIX8"),
         }
         flags = tuple(f"TF_DSV41_{k}=" for k in WAVE_WINNERS)
+        all_off_flags = flags + ("TF_DSV41_CED_PREFIX=",)
         off_val = lambda k: "1" if k == "CED_DEVICE_WAYS" else "0"
         for profile, values in expected.items():
             with self.subTest(profile=profile):
@@ -428,7 +429,7 @@ class Profiles(unittest.TestCase):
                 self.assertCountEqual([a for a in args if a.startswith(flags)], active)
                 for prefix in ("", "TF_DSV41_"):
                     off = self.engine(**base_env, **{prefix + k: off_val(k) for k in WAVE_WINNERS})
-                    self.assertEqual(off, [a for a in args if not a.startswith(flags)])
+                    self.assertEqual(off, [a for a in args if not a.startswith(all_off_flags)])
                     for k in WAVE_WINNERS:
                         disabled = cascades.get(k, (k,))
                         removed = tuple(f"TF_DSV41_{key}=" for key in disabled)
