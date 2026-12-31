@@ -1,8 +1,33 @@
 # Patch inventory for `zig/patches-upstream`
 
-ArcFlash `v1.7.1` carries **314 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0292` and `0294..0311` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.7.0`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/ca33e0f645c8b69b3b52044d21a90ecb92faaca6) byte for byte. Apply `0001..0292` and `0294..0315` in filename order. The intentional gap at `0293` keeps shipped test identifiers stable.
+ArcFlash `v1.8.0` carries **328 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0292` and `0294..0315` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.7.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/08dfe060) byte for byte. Apply `0001..0292` and `0294..0329` in filename order. The intentional gap at `0293` keeps shipped test identifiers stable.
 
-Build input hashes are `9175258e331a` for the default recipe and `7793f142658d` with `CUDA_135=1` (from `v1.7.0` `b12bb769b9ca` / `79c4dff36874`). All four new `0312..0315` switches default to off/unset so stock profiles retain their exact `v1.7.0` behavior (`21/21` bit-exact 64-hex SHAs verified on GB10).
+Build input hashes are `31792230c4ab` for the default recipe and `c4ce06832b04` with `CUDA_135=1` (from `v1.7.1` `9175258e331a` / `7793f142658d`). All-off parity vs `v1.7.1` is verified `21/21` exact 64-hex SHAs (`18/18` greedy + `3/3` sampled) on 2x GB10.
+
+---
+
+### v1.8.0 Speed, Cache & Grammar Ports (`0316..0329`)
+
+Proven GB10 hardware-gated winners resolve automatically per profile in `scripts/config.sh` (`v180_defaults()`); unpromoted trials stay `0`/off by default. See [credits](CREDITS.md#v180-speed-cache--grammar-ports-03160329).
+
+| Patch | Origin | Control & Default | Scope |
+|---|---|---|---|
+| `0316-dsv41-block-verify.patch` | `@micachi` ([TensorFold #12630](https://github.com/ashhart/TensorFold/pull/12630)) | `BLOCK_VERIFY=0\|1` (default `0`, opt-in) | Mathematically exact Block Verification for `T > 0` sampling adapted to `0299`/`0308` TP2 DSpark chains (`+2.05%` C1 `T=0.6` / `+5.2%` `nuc T=0.6` when paired with `0325`; kept opt-in after live ReceiptBench C4 `-4.3%` and sprint C4 `-5.0%` gates showed host whole-row gather contention at C=4). |
+| `0317-dsv41-ced-prefix-and-tail-timing.patch` | ArcFlash | `CED_PREFIX=0\|1` (`1` when `CED_DEVICE=1`), `TAIL_TIMING=0\|1` (`0`) | Exact `P = N - 1` consumed-prefix CED reuse across sampled/changed-final-token requests plus opt-in synchronized short-tail phase attribution (`21/21` exact SHAs; `-14%` to `-15%` 58.8K warm replay paired with `0327`). |
+| `0318-dsv41-corpus-suffix.patch` | `@micachi` ([TensorFold #12631](https://github.com/ashhart/TensorFold/pull/12631)) | `CORPUS_SUFFIX=0\|1` (default `0`, opt-in single-tenant only) | Volatile 3 MiB/owner cross-request corpus suffix drafting behind Hybrid Contains; strictly `0` on benchmarks and shared service. |
+| `0319-dsv41-auto-tools-with-format.patch` | `@lxman` ([Mia #386](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/386)) | Always active (parser/grammar) | Joint XGrammar structural tag allowing `tool_choice: auto` alongside `response_format` JSON schemas over `0309` (live SM121 `libtfgrammar.so` gate PASS). |
+| `0320-dsv41-copy-adapt.patch` | ArcFlash (clean-room) | `COPY_ADAPT=0\|1` (default `0`) | Guarded C1 adaptive verbatim continuation widening; kept opt-in because existing `HYBRID_MAX_ROWS=64` + `COPY_SKIP_DRAFT` already widens cleanly. |
+| `0321-dsv41-tool-key-order.patch` | ArcFlash (clean-room) | `TOOL_KEY_ORDER=0\|1` (default `1` on `turbo`/`quality`/`rb-quality`/`sprint`) | Remembers model-emitted JSON key serialization order for recent tool calls and restores it when clients resend reordered keys with identical values (`21/21` SHAs; `0 -> 24,576 / 24,583` cached, `4.737 s -> 0.207 s`, `22.9x` faster on live GB10). |
+| `0322-dsv41-host-memory-and-engram-trim.patch` | ArcFlash (clean-room) | `HOST_MEMORY=0\|1` (`1` on active presets), `ENGRAM_IDLE_TRIM_S=0..86400` (`0`) | Reports live `host_mem_available_bytes` in `/health` with zero overhead (`21/21` SHAs); optional idle Engram page reclaim stays `0` by default. |
+| `0323-dsv41-roce-wfe.patch` | Mia `v1.7.0` `0183` (`@zurih` / `@jcartu` MIT) | `ROCE_WFE=0\|1` (`0`), `ROCE_WFE_SPIN` (`2048`) | Opt-in `aarch64` `FEAT_WFxT` `WFET` RoCE doorbell parking (`21/21` SHAs; kept `0` by default because our engine already naps at `4.5%` idle CPU and `spin=2048` adds `-0.5%` wakeup overhead on fast `sprint` steps). |
+| `0324-dsv41-fast-bpe.patch` | Mia `v1.7.0` `0178` | `FAST_BPE=0\|1` (`1` on active presets) | Fast parallel DeepSeek BPE tokenizer (`matched=true`, `21/21` exact SHAs on both checkpoints). |
+| `0325-dsv41-draft-temp-floor.patch` | Mia `v1.7.0` `0186` | `DRAFT_TEMP_SCALE_TOPK` (unset), `DRAFT_TEMP_FLOOR` (unset) | Opt-in regime-aware top-k/nucleus draft proposal temperature scaling and floor (e.g. `0.88` / `0.7`, useful when enabling `BLOCK_VERIFY=1` for C1-heavy `T > 0` workloads). |
+| `0326-dsv41-engram-async.patch` | Mia `v1.7.0` `0190` (`@aliasocracy` / Hyperflare) | `ENGRAM_ASYNC=0\|1` (`0`), `ENGRAM_IO_LANES`, `ENGRAM_IO_DEPTH`, `ENGRAM_TRACE` | Persistent multi-lane `io_uring` Engram worker pool (conflicts with `ENGRAM_BULK`); kept `0` by default after regressing `-1.0%` to `-1.4%` vs our warm RAM-cached `io_uring` path (useful for cold NVMe Engram setups). |
+| `0327-dsv41-l39-ced-prune.patch` | Mia `v1.7.0` `0171` | `L39_PRUNE=0\|1` (`1` on active presets) | Reuse-only layer-39 CED decoder replay pruning (`21/21` exact SHAs; `-14%` to `-15%` 58.8K warm replay paired with `0317`). |
+| `0328-dsv41-calib-comm.patch` | Mia `v1.7.0` `0163` | `CALIB_COMM=0\|1` (`1` on active presets) | Keys automatic CUDA draft calibration cache filenames by comm backend (`roce` vs `nccl`). |
+| `0329-dsv41-copy-predict.patch` | Mia `v1.7.0` `0172`/`0188` | `COPY_PREDICT=0\|1` (`0`) | Opt-in widening for confirmed lone greedy OpenAI `prediction` drafts; kept `0` after neutral/`-0.6%` live GB10 gate. |
+
+Note on `0313` (`PF_SEARCH_SPLIT=all`, `PF_ROUTER_SPLIT=1`): promoted to default ON on `PROFILE=sprint` (`KV_SPLIT=0`) in `v1.8.0` after GB10 hardware gating verified `21/21` exact SHAs and `+1.48%` 32K / `+1.60%` 96K / `+1.00%` 131K cold prefill gains (remains `0` on `KV_SPLIT=1` profiles).
 
 ---
 

@@ -131,12 +131,15 @@ PREFILL_PACE2="${PREFILL_PACE2-${TF_DSV41_PREFILL_PACE2-0}}"
 # all unpromoted trials remain 0/off by default (zero env emitted when off).
 ENGRAM_BULK="${ENGRAM_BULK:-${TF_DSV41_ENGRAM_BULK:-0}}"
 PF_IX="${PF_IX:-${TF_DSV41_PF_IX:-0}}"
+BLOCK_VERIFY="${BLOCK_VERIFY:-${TF_DSV41_BLOCK_VERIFY:-0}}"
 TAIL_TIMING="${TAIL_TIMING:-${TF_DSV41_TAIL_TIMING:-0}}"
 CORPUS_SUFFIX="${CORPUS_SUFFIX:-${TF_DSV41_CORPUS_SUFFIX:-0}}"
 COPY_ADAPT="${COPY_ADAPT:-${TF_DSV41_COPY_ADAPT:-0}}"
 ENGRAM_IDLE_TRIM_S="${ENGRAM_IDLE_TRIM_S:-${TF_DSV41_ENGRAM_IDLE_TRIM_S:-0}}"
 ROCE_WFE="${ROCE_WFE:-${TF_TP_ROCE_WFE:-0}}"
 ROCE_WFE_SPIN="${ROCE_WFE_SPIN:-${TF_TP_ROCE_WFE_SPIN:-}}"
+DRAFT_TEMP_SCALE_TOPK="${DRAFT_TEMP_SCALE_TOPK:-${TF_DSV41_DRAFT_TEMP_SCALE_TOPK:-}}"
+DRAFT_TEMP_FLOOR="${DRAFT_TEMP_FLOOR:-${TF_DSV41_DRAFT_TEMP_FLOOR:-}}"
 ENGRAM_ASYNC="${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-0}}"
 ENGRAM_IO_LANES="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
 ENGRAM_IO_DEPTH="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
@@ -956,12 +959,13 @@ v170_defaults() {
 v170_defaults
 
 # Resolve GB10-verified ArcFlash v1.8.0 defaults per profile (explicit overrides including 0 or empty always win).
+# BLOCK_VERIFY (0316) + DRAFT_TEMP_SCALE_TOPK/FLOOR (0325) stay opt-in (0/unset) after live ReceiptBench C4 (-4.3%)
+# and sprint C4 (-5.0%) gates showed host whole-row gather contention at C=4 despite C1 T=0.6 gains.
 v180_defaults() {
   local active=0
   case "$PROFILE" in turbo|quality|rb-quality|sprint) active=1 ;; esac
   local fast_bpe_def=0 l39_def=0 ced_pfx_def=0 tko_def=0 hmem_def=0 ccomm_def=0
   local pf_search_def=0 pf_router_def=0
-  local bv_def=0 dt_scale_def="" dt_floor_def=""
   if (( active )); then
     fast_bpe_def=1
     l39_def=1
@@ -975,13 +979,6 @@ v180_defaults() {
     pf_search_def=all
     pf_router_def=1
   fi
-  # 0316 + 0325: lossless Block Verification + proposal temperature scaling on unpruned 6/6 quality/rb-quality
-  # (+2.05% C1 T=0.6, +1.75% C4 T=0.6, +5.2% nuc T=0.6; kept off on sprint/turbo where device Gumbel race wins C4).
-  if [[ "$PROFILE" == quality || "$PROFILE" == rb-quality ]]; then
-    bv_def=1
-    dt_scale_def=0.88
-    dt_floor_def=0.7
-  fi
   _v170_set_default FAST_BPE "$fast_bpe_def"
   _v170_set_default L39_PRUNE "$l39_def"
   _v170_set_default CED_PREFIX "$ced_pfx_def"
@@ -990,9 +987,6 @@ v180_defaults() {
   _v170_set_default CALIB_COMM "$ccomm_def"
   _v170_set_default PF_SEARCH_SPLIT "$pf_search_def"
   _v170_set_default PF_ROUTER_SPLIT "$pf_router_def"
-  _v170_set_default BLOCK_VERIFY "$bv_def"
-  _v170_set_default DRAFT_TEMP_SCALE_TOPK "$dt_scale_def"
-  _v170_set_default DRAFT_TEMP_FLOOR "$dt_floor_def"
 }
 v180_defaults
 

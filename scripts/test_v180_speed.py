@@ -74,14 +74,15 @@ class V180SpeedKnobTests(unittest.TestCase):
             self.assertFalse([ln for ln in tl if f"TF_DSV41_{key}=" in ln], key)
         self.assertFalse([ln for ln in tl if "TF_TP_ROCE_WFE=" in ln])
 
-        # quality & rb-quality: add lossless BLOCK_VERIFY + proposal temperature scaling
+        # quality & rb-quality: bit-exact winners on; BLOCK_VERIFY stays opt-in (0) to protect C4
         for prof in ("quality", "rb-quality"):
             rq = run_env({"PROFILE": prof})
             self.assertEqual(rq.returncode, 0, rq.stderr)
             ql = rq.stdout.splitlines()
-            self.assertIn("TF_DSV41_BLOCK_VERIFY=1", ql)
-            self.assertIn("TF_DSV41_DRAFT_TEMP_SCALE_TOPK=0.88", ql)
-            self.assertIn("TF_DSV41_DRAFT_TEMP_FLOOR=0.7", ql)
+            for key in ("FAST_BPE", "L39_PRUNE", "CED_PREFIX", "TOOL_KEY_ORDER", "HOST_MEMORY", "CALIB_COMM"):
+                self.assertIn(f"TF_DSV41_{key}=1", ql)
+            for key in ("BLOCK_VERIFY", "DRAFT_TEMP_SCALE_TOPK", "DRAFT_TEMP_FLOOR"):
+                self.assertFalse([ln for ln in ql if f"TF_DSV41_{key}=" in ln], key)
 
         # sprint: KV_SPLIT=0 gets 0313 PF_SEARCH_SPLIT=all + PF_ROUTER_SPLIT=1; BV stays off
         rs = run_env({"PROFILE": "sprint"})
