@@ -2,6 +2,12 @@
 
 **`wojo/ArcFlash-DSV41-1214-4M-2x-Spark`** (`v1.7.1`, Apache-2.0) builds on [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark), [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.2`-`v1.6.1+`), and [`ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2`](https://github.com/ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2) (PLI Labs), layering our `4.0M` pure FP8 `KV_SPLIT=1` stack, BeastLlama `8-bit` `k2=16` `.lanes` + `DS_HEAD2` support, `Plus-Ten 2.8bpw` support, `CQSP-64` row-owned encoder attention, `PF_16K` fallback, and `v1.0.0` through `v1.7.1` (`314` patches: `0001..0292` and `0294..0315`).
 
+## v1.8.0 Speed & Grammar Ports (`0316..0319`)
+
+- **@micachi** contributed [TensorFold #12630](https://github.com/ashhart/TensorFold/pull/12630) (`0316` opt-in lossless Block Verification `TF_DSV41_BLOCK_VERIFY=1` adapted to ArcFlash `0299`/`0308` TP2 DSpark chains) and [TensorFold #12631](https://github.com/ashhart/TensorFold/pull/12631) (`0318` opt-in volatile cross-request corpus suffix drafting `TF_DSV41_CORPUS_SUFFIX=1` for trusted single-tenant use).
+- **@lxman** contributed [Mia #386](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/386) (`0319` joint XGrammar structural tag for `tool_choice: auto` combined with structured outputs, adapted over `0309`).
+- **ArcFlash** authored `0317` (`CED_PREFIX` exact `P = N - 1` consumed-prefix reuse + `TAIL_TIMING` short-tail phase attribution).
+
 ## v1.7.1 Upstream & Community Ports
 
 - **@maybegrim** contributed [ArcFlash #4](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/pull/4): `0312` opt-in zero-training Thinkingless (WSP / low-rank) steering (`THINKINGLESS_PATH` + `THINKINGLESS_SCALE`), activation-capture / solver tooling (`tools/thinkingless/`), and tests (`scripts/test_thinkingless.py`), disabled by default with zero runtime overhead when unset.

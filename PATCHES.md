@@ -279,6 +279,17 @@ For `IDX_ROWS` use a complete TP2 EXL3 backbone with `PARALLEL>=2 INDEX_BOUND=1`
 
 See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This series includes no `DRAFT_TREE` control.
 
+### v1.8.0 Speed & Grammar Additions (`0316..0319`, opt-in default `0` except `0319`)
+
+| Patch | Origin | Enable | Scope |
+|---|---|---|---|
+| `0316-dsv41-block-verify.patch` | @micachi [TensorFold #12630](https://github.com/ashhart/TensorFold/pull/12630) | `BLOCK_VERIFY=1` (`TF_DSV41_BLOCK_VERIFY=1`) | Opt-in lossless ICLR 2025 Block Verification for filtered (`top_p`/`top_k`/`min_p`) and unfiltered `T > 0` speculative decoding, integrated with `DRAFT_TOPK=1`, `CHOOSE=par`, `DRAFT_FULL_MARKOV=1`, and TP=2 collective lockstep. Greedy `T = 0` remains unchanged. |
+| `0317-dsv41-ced-prefix.patch` | ArcFlash | `CED_PREFIX=1` (requires `CED_DEVICE=1`), `TAIL_TIMING=1` | Exact `P = N - 1` consumed-prefix CED reuse when only the pending token changes (preserving exact `R0` SWA replay geometry and recomputing fresh query logits/taps) plus opt-in synchronized short-tail phase attribution (`TAIL_TIMING=1`, diagnostic only). |
+| `0318-dsv41-corpus-suffix.patch` | @micachi [TensorFold #12631](https://github.com/ashhart/TensorFold/pull/12631) | `CORPUS_SUFFIX=1` (`TF_DSV41_CORPUS_SUFFIX=1`) | Opt-in volatile cross-request corpus suffix drafting (`3 MiB` host ring per owning `Lanes`, `0` bytes when off, sentinel-isolated, lower priority than in-context Hybrid Contains). **Trusted single-tenant use only; keep `0` on benchmarks and shared traffic.** |
+| `0319-server-auto-tools-format.patch` | @lxman [Mia #386](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/386) | Always on | Builds a single joint XGrammar structural tag `or(calls, out_fmt)` when `tools` (`tool_choice: auto`) is combined with `response_format`, `guided_*`, or `structured_outputs`, preserving `0309` unoffered DSML handling. |
+
+- **Audited and excluded:** [TensorFold #12644](https://github.com/ashhart/TensorFold/pull/12644) short-context indexer bypass and multi-row `hcPart` are already covered on CUDA by `SHORT_IDX_SKIP=1` (`IDX_IOTA`, `0` score passes at `end <= 512`) and `mhc_cuda.cu:336-460`; [Mia #382](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/382) `0.738 ms` peer skew is not caused by expert placement imbalance (TP=2 already splits every routed expert evenly `1152+1152` across all 40 layers).
+
 ---
 
 ## 5. Recipe, Preset & Ops Additions (`scripts/`, `start.sh`, `tools/vision/`)

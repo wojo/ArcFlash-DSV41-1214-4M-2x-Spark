@@ -1,0 +1,1146 @@
+Subject: [PATCH] ArcFlash 0316 Sampled block verification on held DSpark chains for TensorFold 1ce28b9630b8
+Adapted from ashhart/TensorFold #12630 by @micachi. TP2 follows the same sample phases. Greedy keeps the normal sampler. Disabled by default.
+
+diff --git a/zig/src/families/deepseek_v41/batch_target.zig b/zig/src/families/deepseek_v41/batch_target.zig
+--- a/zig/src/families/deepseek_v41/batch_target.zig
++++ b/zig/src/families/deepseek_v41/batch_target.zig
+@@ -49,7 +49,7 @@
+         if (sampler) |x| if (x.batch) {
+             var a: usize = 0;
+             for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+-                if (samp.sampled(sg.sampling) and x.batchable(sg.sampling.?)) {
++                if (samp.sampled(sg.sampling) and sg.draft_q == null and x.batchable(sg.sampling.?)) {
+                     many[nm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len] };
+                     batched[i] = true;
+                     nm += 1;
+@@ -61,10 +61,9 @@
+         var a: usize = 0;
+         for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+             const rows = ch[0..sg.tokens.len];
+-            if (batched[i]) {} else if (samp.sampled(sg.sampling))
+-                try sampler.?.choose(@intCast(a), @intCast(rows.len), sg.sampling.?, sg.draws, rows)
+-            else
+-                @memcpy(rows, picks[a..][0..rows.len]);
++            if (batched[i]) {} else if (samp.sampled(sg.sampling)) {
++                try sampler.?.chooseVerified(@intCast(a), sg.sampling.?, sg.draws, sg.tokens, sg.draft_q, rows);
++            } else @memcpy(rows, picks[a..][0..rows.len]);
+             if (sg.logprobs) |k| try lp.rows(b.f, a, rows, k, sg.logrows);
+             a += rows.len;
+         }
+diff --git a/zig/src/families/deepseek_v41/draft/block_verify.zig b/zig/src/families/deepseek_v41/draft/block_verify.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/block_verify.zig
+@@ -0,0 +1,481 @@
++//! Sampled block verification after Sun et al. (ICLR 2025), adapted from @micachi, TensorFold #12630.
++
++const std = @import("std");
++
++pub const max_q_cands = 16;
++pub const max_block_rows = 32;
++
++/// Proposal distribution q_i over at most `max_q_cands` live draft candidates (sum of probs == 1).
++pub const DraftRow = struct {
++    n: u8 = 0,
++    ids: [max_q_cands]u32 = undefined,
++    probs: [max_q_cands]f64 = undefined,
++
++    pub fn probOf(self: *const DraftRow, tok: u32) f64 {
++        for (self.ids[0..self.n], self.probs[0..self.n]) |id, pr| {
++            if (id == tok) return pr;
++        }
++        return 0.0;
++    }
++};
++
++/// A slot's proposal distributions for the current draft chain (MTP drafts + optional point-mass copy tail).
++pub const DraftBlock = struct {
++    // Independent of the chain used for lookups, confidence and scheduling.
++    proposed: [max_block_rows]u32 = undefined,
++    anchor: u32 = 0,
++    start: u64 = 0,
++    rows: [max_block_rows]DraftRow = undefined,
++    len: usize = 0,
++};
++
++/// The target head plus total probability of every other token.
++pub const TargetRow = struct {
++    ids: []const u32,
++    probs: []const f64,
++    tail_prob: f64 = 0.0,
++
++    pub fn probOf(self: TargetRow, tok: u32) f64 {
++        for (self.ids, self.probs) |id, pr| {
++            if (id == tok) return pr;
++        }
++        return 0.0;
++    }
++
++    pub fn hasAll(self: TargetRow, q: *const DraftRow) bool {
++        for (q.ids[0..q.n], q.probs[0..q.n]) |id, pr| {
++            if (pr <= 0.0) continue;
++            var found = false;
++            for (self.ids) |pid| {
++                if (pid == id) {
++                    found = true;
++                    break;
++                }
++            }
++            if (!found) return false;
++        }
++        return true;
++    }
++};
++
++/// A non-null tail_row needs one conditional draw from the excluded vocabulary.
++pub const VerifyResult = struct {
++    accepted: usize,
++    tail_row: ?usize = null,
++    tail_u: f64 = 0.0,
++};
++
++/// Deterministic uniform in [0, 1) via SplitMix64 keyed by (seed, pos, tag).
++pub fn roundSeed(seed: u64, start: u64) u64 {
++    // Rejected suffixes can revisit absolute positions in later rounds.
++    var z = seed +% (start *% 0x9E3779B97F4A7C15) +% 0x79F41DE6A720315D;
++    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
++    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
++    return z ^ (z >> 31);
++}
++
++pub fn uniform01(seed: u64, pos: u64, tag: u64) f64 {
++    var z: u64 = seed ^ (pos *% 0x9E3779B97F4A7C15) ^ (tag *% 0xBF58476D1CE4E5B9);
++    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
++    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
++    z = z ^ (z >> 31);
++    return @as(f64, @floatFromInt(z >> 11)) * (1.0 / 9007199254740992.0);
++}
++
++/// Sample a token from a normalized distribution (ids, probs) using uniform u in [0, 1).
++pub fn sampleDist(ids: []const u32, probs: []const f64, u: f64) u32 {
++    std.debug.assert(ids.len > 0 and ids.len == probs.len);
++    var cum: f64 = 0.0;
++    for (ids, probs) |id, pr| {
++        cum += pr;
++        if (u < cum) return id;
++    }
++    return ids[ids.len - 1];
++}
++
++const DrawResult = union(enum) {
++    token: u32,
++    tail: f64,
++};
++
++fn sampleDistWithTail(p: TargetRow, u: f64) DrawResult {
++    std.debug.assert(p.ids.len > 0 and p.ids.len == p.probs.len);
++    var cum: f64 = 0.0;
++    for (p.ids, p.probs) |id, pr| {
++        cum += pr;
++        if (u < cum) return .{ .token = id };
++    }
++    if (p.tail_prob > 0.0) {
++        const rem = @max(0.0, u - cum);
++        return .{ .tail = @min(1.0 - 1e-15, rem / p.tail_prob) };
++    }
++    return .{ .token = p.ids[p.ids.len - 1] };
++}
++
++/// Build a point-mass DraftRow (q(tok) = 1.0) for deterministic copy-tail tokens.
++pub fn buildPointRow(tok: u32) DraftRow {
++    var row: DraftRow = .{ .n = 1 };
++    row.ids[0] = tok;
++    row.probs[0] = 1.0;
++    return row;
++}
++
++/// Build a filtered softmax DraftRow from DSpark candidate logits `z` and sample a draft token from it.
++pub fn buildDraftRow(
++    row_ids: []const i32,
++    z: []const f32,
++    temperature: f64,
++    top_k: u32,
++    top_p: f64,
++    min_p: f64,
++    seed: u64,
++    pos: u64,
++    out_row: *DraftRow,
++) ?u32 {
++    const Entry = struct { id: u32, val: f64 };
++    var entries: [max_q_cands]Entry = undefined;
++    var count: usize = 0;
++    const t = @max(temperature, 1e-6);
++    // DS_HEAD2 returns rank-major groups. Select globally, including the second shard.
++    for (row_ids, z) |id, v| {
++        if (id < 0 or !std.math.isFinite(v)) continue;
++        const e: Entry = .{ .id = @intCast(id), .val = @as(f64, v) / t };
++        var at: usize = 0;
++        while (at < count and (entries[at].val > e.val or
++            (entries[at].val == e.val and entries[at].id < e.id))) : (at += 1)
++        {}
++        if (at >= max_q_cands) continue;
++        var end = count;
++        for (entries[0..count], 0..) |old, i| if (old.id == e.id) {
++            end = i;
++            break;
++        };
++        if (end < at) continue;
++        if (end == count) count = @min(max_q_cands, count + 1);
++        var i = @min(end, max_q_cands - 1);
++        while (i > at) : (i -= 1) entries[i] = entries[i - 1];
++        entries[at] = e;
++    }
++    if (count == 0) {
++        out_row.n = 0;
++        return null;
++    }
++
++    // Restrict the proposal for broad targets. The target itself remains unfiltered.
++    const unfiltered = top_k == 0 and (top_p <= 0.0 or top_p >= 1.0) and min_p <= 0.0;
++    const eff_top_k: u32 = if (unfiltered) 6 else top_k;
++    const eff_min_p: f64 = if (unfiltered) 0.02 else min_p;
++
++    var k = count;
++    if (eff_top_k > 0 and eff_top_k < k) k = eff_top_k;
++
++    const max_v = entries[0].val;
++    var raw: [max_q_cands]f64 = undefined;
++    var sum_all: f64 = 0.0;
++    for (0..k) |i| {
++        raw[i] = @exp(entries[i].val - max_v);
++        sum_all += raw[i];
++    }
++    var keep = k;
++    if (top_p > 0.0 and top_p < 1.0 and sum_all > 0.0) {
++        var cum: f64 = 0.0;
++        var below: usize = 0;
++        for (0..k) |i| {
++            cum += raw[i] / sum_all;
++            if (cum < top_p) below += 1;
++        }
++        keep = @min(k, below + 1);
++    }
++    const floor = if (eff_min_p > 0.0) max_v + @log(eff_min_p) else -std.math.inf(f64);
++    var out_n: usize = 0;
++    var norm: f64 = 0.0;
++    for (0..keep) |i| {
++        if (eff_min_p > 0.0 and entries[i].val < floor) continue;
++        out_row.ids[out_n] = entries[i].id;
++        out_row.probs[out_n] = raw[i];
++        norm += raw[i];
++        out_n += 1;
++    }
++    if (out_n == 0) {
++        out_row.ids[0] = entries[0].id;
++        out_row.probs[0] = 1.0;
++        out_row.n = 1;
++        return entries[0].id;
++    }
++    for (0..out_n) |i| out_row.probs[i] /= norm;
++    out_row.n = @intCast(out_n);
++    return sampleDist(out_row.ids[0..out_n], out_row.probs[0..out_n], uniform01(seed, pos, 0xD5A1));
++}
++
++/// Draw from the positive part of scale*p - q, including the disjoint tail.
++fn sampleResidualWithTail(p: TargetRow, q: *const DraftRow, scale: f64, u: f64) DrawResult {
++    var z_head: f64 = 0.0;
++    for (p.ids, p.probs) |id, pr| {
++        const diff = scale * pr - q.probOf(id);
++        if (diff > 0.0) z_head += diff;
++    }
++    const z_tail = if (p.tail_prob > 0.0 and scale > 0.0) scale * p.tail_prob else 0.0;
++    const z = z_head + z_tail;
++    if (z <= 0.0) return sampleDistWithTail(p, u);
++    const target = u * z;
++    if (target < z_head) {
++        var cum: f64 = 0.0;
++        var last_id = p.ids[0];
++        for (p.ids, p.probs) |id, pr| {
++            const diff = scale * pr - q.probOf(id);
++            if (diff > 0.0) {
++                last_id = id;
++                cum += diff;
++                if (target < cum) return .{ .token = id };
++            }
++        }
++        return .{ .token = last_id };
++    }
++    if (z_tail > 0.0) {
++        const rem = @max(0.0, target - z_head);
++        return .{ .tail = @min(1.0 - 1e-15, rem / z_tail) };
++    }
++    return sampleDistWithTail(p, u);
++}
++
++/// q is conditional on the actual proposed prefix. The target includes one bonus row.
++pub fn verifyWithTail(
++    drafts: []const u32,
++    q_rows: []const DraftRow,
++    p_rows: []const TargetRow,
++    seed: u64,
++    pos0: u64,
++    chosen_out: []u32,
++) VerifyResult {
++    const g = drafts.len;
++    std.debug.assert(g >= 1 and g <= max_block_rows);
++    std.debug.assert(q_rows.len >= g and p_rows.len >= g + 1 and chosen_out.len >= g + 1);
++
++    // 1. Forward prefix caps: c[0] = 1, c[i+1] = min(1, c[i] * p_i(x_i) / q_i(x_i))
++    var c: [max_block_rows + 1]f64 = undefined;
++    c[0] = 1.0;
++    for (0..g) |i| {
++        const qx = q_rows[i].probOf(drafts[i]);
++        const px = p_rows[i].probOf(drafts[i]);
++        if (qx <= 0.0 or px <= 0.0) {
++            c[i + 1] = 0.0;
++        } else {
++            c[i + 1] = @min(1.0, c[i] * (px / qx));
++        }
++    }
++
++    // 2. Backward exact stopping probabilities w[0..g+1] (sum == 1)
++    var w: [max_block_rows + 1]f64 = undefined;
++    w[g] = c[g];
++    var rem: f64 = 1.0 - w[g];
++    var i: usize = g;
++    while (i > 0) {
++        i -= 1;
++        if (i == 0) {
++            w[0] = @max(0.0, rem);
++        } else {
++            var z_i: f64 = if (p_rows[i].tail_prob > 0.0 and c[i] > 0.0) c[i] * p_rows[i].tail_prob else 0.0;
++            for (p_rows[i].ids, p_rows[i].probs) |id, pr| {
++                const diff = c[i] * pr - q_rows[i].probOf(id);
++                if (diff > 0.0) z_i += diff;
++            }
++            // Exact identity: D_i = sum max(0, q_i - c_i * p_i) = 1 - c_i + Z_i >= Z_i
++            const d_i = (1.0 - c[i]) + z_i;
++            const wi = if (d_i > 0.0) rem * @min(1.0, z_i / d_i) else 0.0;
++            w[i] = wi;
++            rem = @max(0.0, rem - wi);
++        }
++    }
++
++    // 3. Draw stopping length tau in 0..g according to w[0..g+1]
++    const u_tau = uniform01(seed, pos0, 0xB10C);
++    var tau: usize = g;
++    var cum: f64 = 0.0;
++    for (0..g + 1) |k| {
++        cum += w[k];
++        if (u_tau < cum) {
++            tau = k;
++            break;
++        }
++    }
++
++    // 4. Populate chosen_out[0..g+1] preserving exact target distribution p
++    for (0..tau) |k| chosen_out[k] = drafts[k];
++    if (tau == g) {
++        switch (sampleDistWithTail(p_rows[g], uniform01(seed, pos0 + g, 0xB045))) {
++            .token => |tok| {
++                chosen_out[g] = tok;
++                return .{ .accepted = g };
++            },
++            .tail => |tu| {
++                chosen_out[g] = p_rows[g].ids[0];
++                return .{ .accepted = g, .tail_row = g, .tail_u = tu };
++            },
++        }
++    }
++
++    // Rejected at tau < g: draw correction token from residual res_tau / Z_tau
++    switch (sampleResidualWithTail(p_rows[tau], &q_rows[tau], c[tau], uniform01(seed, pos0 + tau, 0xC077))) {
++        .token => |corr| chosen_out[tau] = corr,
++        .tail => |tu| {
++            // Tail token is guaranteed not in p_rows[tau].ids, hence != drafts[tau] (which is in p_rows[tau].ids).
++            for (tau..g + 1) |k| chosen_out[k] = p_rows[k].ids[0];
++            return .{ .accepted = tau, .tail_row = tau, .tail_u = tu };
++        },
++    }
++
++    // A matching correction permits ordinary target draws along the remaining matching prefix.
++    var cur = tau;
++    while (cur < g and chosen_out[cur] == drafts[cur]) {
++        cur += 1;
++        switch (sampleDistWithTail(p_rows[cur], uniform01(seed, pos0 + cur, 0xF7E5))) {
++            .token => |tok| chosen_out[cur] = tok,
++            .tail => |tu| {
++                for (cur..g + 1) |k| chosen_out[k] = p_rows[k].ids[0];
++                return .{ .accepted = cur, .tail_row = cur, .tail_u = tu };
++            },
++        }
++    }
++    for (cur + 1..g + 1) |k| chosen_out[k] = p_rows[k].ids[0];
++    return .{ .accepted = cur };
++}
++
++/// Backward-compatible wrapper when `tail_prob == 0.0` on all rows.
++pub fn verify(
++    drafts: []const u32,
++    q_rows: []const DraftRow,
++    p_rows: []const TargetRow,
++    seed: u64,
++    pos0: u64,
++    chosen_out: []u32,
++) usize {
++    return verifyWithTail(drafts, q_rows, p_rows, seed, pos0, chosen_out).accepted;
++}
++
++/// Build q_block and sampled draft tokens for MTP drafts, plus point-mass rows for any copy tail.
++pub fn fillDraftBlock(comptime Markov: type, m: Markov, cd: []const i32, bs: []const f32, c: usize, anchor: u32, temp: f64, top_k: u32, top_p: f64, min_p: f64, seed: u64, pos0: u64, mtp_n: u32, z_buf: []f32, out_block: *DraftBlock, markovZFn: anytype) void {
++    out_block.* = .{ .anchor = anchor, .start = pos0 - 1 };
++    var prev = anchor;
++    var built: usize = 0;
++    for (0..mtp_n) |k| {
++        markovZFn(m, cd[k * c ..][0..c], bs[k * c ..][0..c], prev, z_buf);
++        const tok = buildDraftRow(cd[k * c ..][0..c], z_buf, temp, top_k, top_p, min_p, seed, pos0 + k, &out_block.rows[k]) orelse break;
++        out_block.proposed[k] = tok;
++        prev = tok;
++        built += 1;
++    }
++    if (built == mtp_n) out_block.len = mtp_n;
++}
++
++/// Append point-mass DraftRows for copy-tail tokens beyond mtp_n.
++pub fn extendPointRows(held: []const u32, mtp_n: u32, n: u32, out_block: *DraftBlock) void {
++    if (out_block.len != mtp_n or n <= mtp_n) return;
++    const limit = @min(@as(usize, n), max_block_rows);
++    for (mtp_n..limit) |k| {
++        out_block.rows[k] = buildPointRow(held[k]);
++        out_block.proposed[k] = held[k];
++    }
++    out_block.len = limit;
++}
++
++test "block_verify: exact distribution equality to 1e-14 on gamma=3 non-stationary distributions" {
++    const V = 3;
++    const ids = [_]u32{ 10, 20, 30 };
++    const p0 = [_]f64{ 0.50, 0.30, 0.20 };
++    const q0 = [_]f64{ 0.35, 0.45, 0.20 };
++    const p1 = [_][V]f64{ .{ 0.20, 0.50, 0.30 }, .{ 0.60, 0.25, 0.15 }, .{ 0.10, 0.30, 0.60 } };
++    const q1 = [_][V]f64{ .{ 0.40, 0.30, 0.30 }, .{ 0.30, 0.50, 0.20 }, .{ 0.30, 0.40, 0.30 } };
++    const p2 = [_][V][V]f64{
++        .{ .{ 0.4, 0.4, 0.2 }, .{ 0.7, 0.2, 0.1 }, .{ 0.2, 0.3, 0.5 } },
++        .{ .{ 0.3, 0.3, 0.4 }, .{ 0.1, 0.6, 0.3 }, .{ 0.5, 0.2, 0.3 } },
++        .{ .{ 0.2, 0.5, 0.3 }, .{ 0.4, 0.1, 0.5 }, .{ 0.6, 0.3, 0.1 } },
++    };
++    const q2 = [_][V][V]f64{
++        .{ .{ 0.2, 0.5, 0.3 }, .{ 0.4, 0.4, 0.2 }, .{ 0.3, 0.3, 0.4 } },
++        .{ .{ 0.5, 0.2, 0.3 }, .{ 0.3, 0.4, 0.3 }, .{ 0.2, 0.5, 0.3 } },
++        .{ .{ 0.3, 0.3, 0.4 }, .{ 0.2, 0.4, 0.4 }, .{ 0.4, 0.4, 0.2 } },
++    };
++
++    var got = std.mem.zeroes([V][V][V]f64);
++    for (0..V) |x0| for (0..V) |x1| for (0..V) |x2| {
++        const px = q0[x0] * q1[x0][x1] * q2[x0][x1][x2];
++        var c: [4]f64 = undefined;
++        c[0] = 1.0;
++        c[1] = @min(1.0, c[0] * p0[x0] / q0[x0]);
++        c[2] = @min(1.0, c[1] * p1[x0][x1] / q1[x0][x1]);
++        c[3] = @min(1.0, c[2] * p2[x0][x1][x2] / q2[x0][x1][x2]);
++        const w3 = c[3];
++        var rem = 1.0 - w3;
++        var res2: [V]f64 = undefined;
++        var z2: f64 = 0;
++        for (0..V) |y| {
++            res2[y] = @max(0.0, c[2] * p2[x0][x1][y] - q2[x0][x1][y]);
++            z2 += res2[y];
++        }
++        const d2 = (1.0 - c[2]) + z2;
++        const w2 = if (d2 > 0) rem * @min(1.0, z2 / d2) else 0;
++        rem -= w2;
++        var res1: [V]f64 = undefined;
++        var z1: f64 = 0;
++        for (0..V) |y| {
++            res1[y] = @max(0.0, c[1] * p1[x0][y] - q1[x0][y]);
++            z1 += res1[y];
++        }
++        const d1 = (1.0 - c[1]) + z1;
++        const w1 = if (d1 > 0) rem * @min(1.0, z1 / d1) else 0;
++        const w0 = rem - w1;
++        var res0: [V]f64 = undefined;
++        var z0: f64 = 0;
++        for (0..V) |y| {
++            res0[y] = @max(0.0, p0[y] - q0[y]);
++            z0 += res0[y];
++        }
++        got[x0][x1][x2] += px * w3;
++        if (z2 > 0) for (0..V) |y2| {
++            got[x0][x1][y2] += px * w2 * (res2[y2] / z2);
++        };
++        if (z1 > 0) for (0..V) |y1| for (0..V) |y2| {
++            got[x0][y1][y2] += px * w1 * (res1[y1] / z1) * p2[x0][y1][y2];
++        };
++        if (z0 > 0) for (0..V) |y0| for (0..V) |y1| for (0..V) |y2| {
++            got[y0][y1][y2] += px * w0 * (res0[y0] / z0) * p1[y0][y1] * p2[y0][y1][y2];
++        };
++    };
++
++    var max_err: f64 = 0.0;
++    for (0..V) |y0| for (0..V) |y1| for (0..V) |y2| {
++        const want = p0[y0] * p1[y0][y1] * p2[y0][y1][y2];
++        max_err = @max(max_err, @abs(got[y0][y1][y2] - want));
++    };
++    try std.testing.expect(max_err < 1e-14);
++
++    // Also verify tail_prob handling matches full-support distribution
++    const head_ids = [_]u32{ 10, 20 };
++    const head_p0 = [_]f64{ 0.50, 0.30 };
++    const head_p1 = [_]f64{ 0.20, 0.50 };
++    const head_p2 = [_]f64{ 0.40, 0.40 };
++    var q_rows = [_]DraftRow{
++        .{ .n = 2, .ids = .{ 10, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .probs = .{ 0.60, 0.40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
++        buildPointRow(20),
++    };
++    const p_rows_tail = [_]TargetRow{
++        .{ .ids = &head_ids, .probs = &head_p0, .tail_prob = 0.20 },
++        .{ .ids = &head_ids, .probs = &head_p1, .tail_prob = 0.30 },
++        .{ .ids = &head_ids, .probs = &head_p2, .tail_prob = 0.20 },
++    };
++    const p_rows_full = [_]TargetRow{
++        .{ .ids = &ids, .probs = &p0, .tail_prob = 0.0 },
++        .{ .ids = &ids, .probs = &p1[0], .tail_prob = 0.0 },
++        .{ .ids = &ids, .probs = &p2[0][0], .tail_prob = 0.0 },
++    };
++    for (0..500) |seed| {
++        var out_t: [3]u32 = undefined;
++        var out_f: [3]u32 = undefined;
++        const rt = verifyWithTail(&.{ 10, 20 }, &q_rows, &p_rows_tail, seed, 7, &out_t);
++        const rf = verifyWithTail(&.{ 10, 20 }, &q_rows, &p_rows_full, seed, 7, &out_f);
++        if (rt.tail_row) |tr| out_t[tr] = 30; // token 30 is the entire tail
++        try std.testing.expectEqual(rf.accepted, rt.accepted);
++        try std.testing.expectEqual(out_f[rf.accepted], out_t[rt.accepted]);
++        for (0..rf.accepted) |k| try std.testing.expectEqual(out_f[k], out_t[k]);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -12,6 +12,7 @@
+     parents: ?[]const i32, // each row's parent row (row 0: -1); null: a chain
+     draws: []const u64,
+     sampling: ?lanes.Sampling,
++    draft_q: ?*const @import("block_verify.zig").DraftBlock = null,
+     masks: []const u32 = &.{}, // structured output: each row's allowed bits (rows x words, lanes/grammar.zig); empty: none
+     logprobs: ?u8 = null,
+     logrows: []lanes.logprob.Row = &.{},
+diff --git a/zig/src/families/deepseek_v41/draft/lane_held.zig b/zig/src/families/deepseek_v41/draft/lane_held.zig
+--- a/zig/src/families/deepseek_v41/draft/lane_held.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_held.zig
+@@ -8,6 +8,9 @@
+     const x: *ln.Lanes = @ptrCast(@alignCast(ptr));
+     const st = x.state(s) orelse return error.UnknownStream;
+     if (st.n == 0) return .{ .count = 0 }; // no ask this round (the plain switch): the engine plans a plain window
++    // Keep the pricing proposal private until the engine fixes the actual chain length.
++    // Any planner that needs host tokens can still call Backend.held.
++    if (x.blocks.len != 0 and x.blocks[st.slot].len != 0 and st.n_sib == 0) return .{ .count = st.n };
+     const total = st.nodes();
+     const tokens = try gpa.alloc(u32, total);
+     errdefer gpa.free(tokens);
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -39,7 +39,11 @@
+     const draft_temp_scale = if (opts.draft_temp_scale != 1.0) opts.draft_temp_scale else try @import("dspark.zig").draftTempScale();
+     const draft_temp_adapt = opts.draft_temp_adapt or try @import("dspark.zig").draftTempAdapt();
+     if (draft_temp_scale != 1.0) std.log.info("dsv41 draft_temp_scale: {d:.3} (adapt={s}, 0 = greedy draft, 1 = unchanged)", .{ draft_temp_scale, if (draft_temp_adapt) "ema" else "static" });
+-    x.* = .{ .gpa = gpa, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
++    const use_bv = try @import("sys").environment.read(bool, "TF_DSV41_BLOCK_VERIFY", false);
++    const blocks: []@import("block_verify.zig").DraftBlock = if (use_bv) try gpa.alloc(@import("block_verify.zig").DraftBlock, opts.slots) else &.{};
++    errdefer if (blocks.len != 0) gpa.free(blocks);
++    for (blocks) |*block| block.* = .{};
++    x.* = .{ .gpa = gpa, .blocks = blocks, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
+     x.policy.owner = x;
+     var spec_opts = opts.spec;
+     spec_opts.draft_temp_scale = draft_temp_scale;
+@@ -69,6 +73,7 @@
+     x.scratch.deinit();
+     x.gpa.free(x.drafts);
+     x.gpa.free(x.conf);
++    if (x.blocks.len != 0) x.gpa.free(x.blocks);
+     x.gpa.free(x.cand);
+     x.gpa.free(x.base);
+     if (x.spec) |*sp| sp.deinit();
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -3,6 +3,7 @@
+ const Allocator = std.mem.Allocator;
+ const lanes = @import("lanes");
+ const be = lanes.backend;
++const bv = @import("block_verify.zig");
+ const Stream = lanes.Stream;
+ const iface = @import("iface.zig");
+ const dspark = @import("dspark.zig");
+@@ -105,6 +106,7 @@
+     // a pass's buffers, sized for opts.slots
+     drafts: []u32,
+     conf: []f32,
++    blocks: []bv.DraftBlock = &.{},
+     cand: []i32,
+     base: []f32,
+     draft_temp_scale: f64 = 1.0,
+@@ -125,6 +127,7 @@
+     pub const deinit = @import("lane_owner.zig").deinit;
+
+     pub fn drop(x: *Lanes, st: *St) void {
++        if (x.blocks.len != 0) x.blocks[st.slot].len = 0;
+         st.hybrid.deinit(x.gpa);
+         if (st.learner) |predictor| predictor.close(x.gpa);
+         if (st.fit) |fitted| fitted.close();
+@@ -431,6 +434,24 @@
+         return self(ptr).drawn.items[handle];
+     }
+
++    fn wantBlocks(x: *Lanes, asks: []const iface.Ask) bool {
++        if (x.blocks.len == 0 or x.opts.siblings > 0 or x.fit != null or x.policy.depth.set.learn != 0) return false;
++        for (asks) |ask| if (ask.params.sampled) return true;
++        return false;
++    }
++
++    fn installBlock(x: *Lanes, st: *St, w: be.Window, tokens: []u32) ?*const bv.DraftBlock {
++        if (x.blocks.len == 0 or w.held == 0 or w.tokens.len != 0 or w.parents != null or w.checked_copy != null or
++            w.stream.grammar != null or w.masks.len != 0 or w.stream.force.items.len != 0 or w.stream.logprobs != null or
++            w.stream.sampling == null or w.stream.sampling.?.temperature <= 0 or w.positions.len != tokens.len) return null;
++        const q = &x.blocks[st.slot];
++        if (w.held > q.len or st.start != st.len or q.start != st.len or q.anchor != w.pending) return null;
++        for (w.positions, 0..) |pos, i| if (pos != st.len + 1 + i) return null;
++        @memcpy(tokens[1..], q.proposed[0..w.held]);
++        @memcpy(st.held[0..w.held], tokens[1..]);
++        return q;
++    }
++
+     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const x = self(ptr);
+         try x.settle();
+@@ -449,6 +470,7 @@
+             const parents = w.parents; // each row's parent row (row 0: -1)
+             if (w.masks.len > 0 and !x.target.masks()) return error.StructuresUnsupported;
+             g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks, .logprobs = w.stream.logprobs, .logrows = o.rows };
++            g.draft_q = x.installBlock(st, w, tokens);
+             c.* = o.sampled;
+             @memcpy(o.drafts, tokens[1..]);
+             if (x.policy.depth.set.hybrid.enabled) st.hybrid.recordWindow(tokens.len, parents, st.mtp_n);
+@@ -483,6 +505,9 @@
+
+     /// Before the window: arm the slots `speculate` would launch, so passes start from the device pick (Pass.arm).
+     fn armSpec(x: *Lanes, windows: []const be.Window, segs: []const iface.Segment) void {
++        // A device pick is provisional until the host resolves the BV residual.
++        // The regular post-verify speculative pass still runs with the accepted anchor.
++        for (segs) |g| if (g.draft_q != null) return;
+         const arm = x.pass.vtable.arm orelse return;
+         const sp = &x.spec.?;
+         var tree_round = false;
+@@ -554,7 +579,7 @@
+             const st = x.by_slot[ask.slot] orelse return error.UnknownStream;
+             try x.ingest(st, st.base, rows[0 .. ask.start - st.base]);
+         }
+-        try sp.run(x.pass, x.opts.siblings > 0 or x.policy.depth.set.learn >= 3 or (x.fit != null and x.fit.?.use(asks)));
++        try sp.run(x.pass, x.wantBlocks(asks) or x.opts.siblings > 0 or x.policy.depth.set.learn >= 3 or (x.fit != null and x.fit.?.use(asks)));
+         if (x.gap) |*g| g.warmSpeculated(x.target, asks);
+     }
+
+@@ -654,6 +679,7 @@
+             st.n = 0;
+             st.n_sib = 0;
+             st.start = at;
++            if (x.blocks.len != 0) x.blocks[st.slot].len = 0;
+             if (!asks_now) continue; // no drafts asked, or the plain switch: a round this wide drafts none
+             if (n == x.opts.slots) return error.TooManySlots;
+             asks[n] = x.askOf(st, r, anchor, at);
+@@ -669,7 +695,8 @@
+         const markov = if (x.opts.siblings > 0) x.pass.markov() else null;
+         const scorer = if (x.policy.depth.set.learn >= 3) x.pass.markov() else null;
+         const fitted_batch = if (x.fit) |rt| rt.selectBatch(asks[0..n]) else null;
+-        const gather = markov != null or scorer != null or fitted_batch != null;
++        const bv_heads = if (x.wantBlocks(asks[0..n])) x.pass.markov() else null;
++        const gather = markov != null or scorer != null or fitted_batch != null or bv_heads != null;
+         const props = try a.alloc(iface.Proposal, n);
+         for (props, 0..) |*p, i| p.* = .{
+             .drafts = x.drafts[i * b ..][0..b],
+@@ -692,7 +719,11 @@
+                     const count = @min(d, b);
+                     st.mtp_n = @intCast(predictor.propose(stream, ask.start, ask.anchor, p.drafts[0..count], p.conf[0..count]));
+                     if (scorer) |m| st.mtp_n = @intCast(try predictor.rerank(a, stream, p.drafts[0..count], p.conf[0..count], .{
+-                        .ids = p.cand.?, .base = p.base.?, .m = m, .c = c, .params = ask.params,
++                        .ids = p.cand.?,
++                        .base = p.base.?,
++                        .m = m,
++                        .c = c,
++                        .params = ask.params,
+                     }));
+                 }
+             }
+@@ -720,6 +751,18 @@
+             if (st.fit) |fitted| fitted.adjust(st.conf[0..st.n]);
+             st.conf_ema = dspark.updateConfEma(st.conf_ema, p.conf[0..raw_n]);
+             st.hybrid.extend(x.policy.depth.set.hybrid, stream.context.items, ask.anchor, &st.held, &st.conf, &st.n, d, x.policy.depth.calForConst(if (stream.sampling) |sm| sm.temperature > 0.0 else false));
++            if (bv_heads) |m| {
++                // The price and any Contains extension are fixed by the ordinary proposal.
++                // The independent chain below is used only after the scheduler fixes its width.
++                if (ask.params.sampling()) |params| if (st.mtp_n > 0 and st.mtp_n <= bv.max_block_rows and
++                    stream.grammar == null and stream.logprobs == null and stream.force.items.len == 0)
++                {
++                    const q = &x.blocks[st.slot];
++                    const z = try a.alloc(f32, c);
++                    bv.fillDraftBlock(dspark.Markov, m, p.cand.?, p.base.?, c, ask.anchor, params.temperature, params.top_k, params.top_p, params.min_p, bv.roundSeed(stream.sampling.?.seed, ask.start), ask.params.pos0, st.mtp_n, z, q, dspark.markovZ);
++                    bv.extendPointRows(&st.held, st.mtp_n, st.n, q);
++                };
++            }
+             if (markov) |m| if (!st.hybrid.last_from_ctx) try @import("lanes_siblings.zig").siblings(x.opts, a, st, m, p, ask);
+         }
+     }
+diff --git a/zig/src/families/deepseek_v41/draft/spec.zig b/zig/src/families/deepseek_v41/draft/spec.zig
+--- a/zig/src/families/deepseek_v41/draft/spec.zig
++++ b/zig/src/families/deepseek_v41/draft/spec.zig
+@@ -299,6 +299,9 @@
+         if (!s.live) return false;
+         const why: ?Why = check: {
+             if (asks.len != s.n) break :check .slots;
++            if (!s.trees) for (out) |o| {
++                if (o.cand != null or o.base != null or o.fit_hid != null) break :check .inputs;
++            };
+             for (asks) |a| if (a.slot >= s.wins.len or s.wins[a.slot] == null) break :check .slots;
+             for (asks) |a| {
+                 const w = s.wins[a.slot].?;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 185, 100, 42, 70 }, counts);
++    try t.expectEqual([4]usize{ 186, 100, 42, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_BLOCK_VERIFY", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_BLOCK_VERIFY", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_IX", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_PF_IX", raw, false);
+     for ([_][]const u8{ "0", "1", "64" }) |raw| try check("TF_DSV41_ENGRAM_BULK", raw, true);
+diff --git a/zig/src/families/deepseek_v41/sampling_bv.zig b/zig/src/families/deepseek_v41/sampling_bv.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/sampling_bv.zig
+@@ -0,0 +1,165 @@
++//! Block verification over TP logits. Both ranks use the same gather functions.
++//! Adapted from @micachi, TensorFold #12630.
++const std = @import("std");
++const tp = @import("tp");
++const smp = @import("dsv41_serve").sampling;
++const pipe = @import("sampling_pipe.zig");
++const bv = @import("draft/block_verify.zig");
++const Pipe = pipe.Pipe;
++const Device = pipe.Device;
++const Sampling = pipe.Sampling;
++
++const Plan = struct { count: usize, k: usize, stats: bool, full: bool };
++
++/// Only configuration and row count can divert a window to ordinary sampling.
++/// A nucleus miss inside a window instead refines that particular distribution.
++fn plan(p: *const Pipe, s: Sampling) ?Plan {
++    if (s.temperature <= 0 or p.stride > pipe.max_cols) return null;
++    const full = pipe.isFullRace(s);
++    const count = if (full) p.nucleus else pipe.countOf(s, p.vocab, p.nucleus);
++    const k = @min(count, p.min_cols);
++    if (k == 0 or k > pipe.max_k or (p.stride != p.min_cols and count > k)) return null;
++    const stats = full or (smp.isNucleus(s) and p.nucleus != 0);
++    return .{ .count = @min(count, p.vocab), .k = k, .stats = stats, .full = full };
++}
++
++pub fn supports(p: *const Pipe, s: Sampling, n: usize) bool {
++    return n >= 2 and n <= bv.max_block_rows + 1 and plan(p, s) != null;
++}
++
++const Head = struct { gathered: u64, stat: u64 };
++fn head(p: *Pipe, d: Device, lg: u64, n: usize, s: Sampling, cfg: Plan) !Head {
++    const vt = d.vtable;
++    const stream = vt.stream(d.ptr);
++    const world: usize = p.comm.world();
++    const m = 2 * n * cfg.k;
++    const local = try vt.scratch(d.ptr, 0, 4 * m);
++    const gathered = try vt.scratch(d.ptr, 1, 4 * world * m);
++    try vt.top(d.ptr, lg, n, p.V, cfg.k, p.lo orelse @intCast(p.comm.rank() * p.V), local);
++    try p.comm.allGather(local, gathered, m, .f32, stream);
++    if (!cfg.stats) return .{ .gathered = gathered, .stat = 0 };
++    const st = try vt.scratch(d.ptr, 2, 16 * n);
++    const stat = try vt.scratch(d.ptr, 3, 16 * world * n);
++    try vt.stats(d.ptr, lg, n, p.V, @max(s.temperature, 1e-6), st);
++    try p.comm.allGather(st, stat, 2 * n, .f64, stream);
++    return .{ .gathered = gathered, .stat = stat };
++}
++
++fn whole(p: *Pipe, d: Device, row: u64) !u64 {
++    const vt = d.vtable;
++    const stride: usize = p.stride;
++    const recv = try vt.scratch(d.ptr, 4, 4 * p.comm.world() * stride);
++    var send = row;
++    if (stride != p.min_cols) {
++        send = try vt.scratch(d.ptr, 5, 4 * stride);
++        const pad = vt.pad orelse return error.UnevenDeviceUnsupported;
++        try pad(d.ptr, row, p.V, stride, send);
++    }
++    try p.comm.allGather(send, recv, stride, .f32, vt.stream(d.ptr));
++    return recv;
++}
++
++pub fn follow(p: *Pipe, d: Device, lg: u64, n: usize, s: Sampling, mode: i64) !void {
++    if (mode == 1 and supports(p, s, n)) {
++        _ = try head(p, d, lg, n, s, plan(p, s).?);
++    } else if (mode == 2 and n == 1) {
++        _ = try whole(p, d, lg);
++    } else return error.BadPlan;
++}
++
++pub const Notify = struct { ctx: *anyopaque, send: *const fn (*anyopaque, u32) anyerror!void };
++fn readWhole(p: *Pipe, d: Device, lg: u64, i: usize, on_whole: Notify) ![]const f32 {
++    const world: usize = p.comm.world();
++    const stride: usize = p.stride;
++    const dst = try p.hostBytes(4 * world * stride);
++    try on_whole.send(on_whole.ctx, @intCast(i));
++    const recv = try whole(p, d, lg + 4 * i * p.V);
++    try d.vtable.download(d.ptr, recv, dst);
++    p.whole_rows += 1;
++    const vals: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, dst));
++    if (stride == p.min_cols) return vals[0..p.vocab];
++    for (0..world) |w| {
++        const part = try @import("partition.zig").share(p.vocab, @intCast(w), @intCast(world));
++        @memcpy(p.values[part.lo..][0..part.len], vals[w * stride ..][0..part.len]);
++    }
++    return p.values;
++}
++
++pub fn choose(p: *Pipe, d: Device, lg: u64, s: Sampling, drafts: []const u32, q: *const bv.DraftBlock, out: []u32, on_whole: Notify) !void {
++    const n = drafts.len + 1;
++    if (!supports(p, s, n) or drafts.len > q.len or out.len < n) return error.BadPlan;
++    const cfg = plan(p, s).?;
++    const world: usize = p.comm.world();
++    const cbytes = 8 * world * n * cfg.k;
++    const sbytes = if (cfg.stats) 16 * world * n else 0;
++    const host = try p.hostBytes(cbytes + sbytes);
++    p.whole_rows = 0;
++    const h = try head(p, d, lg, n, s, cfg);
++    try d.vtable.download(d.ptr, h.gathered, host[0..cbytes]);
++    if (cfg.stats) try d.vtable.download(d.ptr, h.stat, host[cbytes..]);
++    const cand: smp.Candidates = .{ .data = @alignCast(std.mem.bytesAsSlice(f32, host[0..cbytes])), .world = @intCast(world), .rows = @intCast(n), .k = @intCast(cfg.k) };
++    const st: []const f64 = @alignCast(std.mem.bytesAsSlice(f64, host[cbytes..]));
++    var arena = std.heap.ArenaAllocator.init(p.gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const rows = try a.alloc(bv.TargetRow, n);
++    const max = try a.alloc(f64, n);
++    const norm = try a.alloc(f64, n);
++    const width = cfg.count + bv.max_q_cands;
++    const ids = try a.alloc(u32, n * width);
++    const probs = try a.alloc(f64, n * width);
++    // Consume ALL gathered candidates before a whole row can reuse or grow hostBytes.
++    for (rows, 0..) |*result, r| {
++        const m = cand.row(@intCast(r), p.values, p.ids);
++        var stats: [tp.host.max_ranks][2]f64 = undefined;
++        if (cfg.stats) for (stats[0..world], 0..) |*pair, w| {
++            pair.* = st[2 * (w * n + r) ..][0..2].*;
++        };
++        const row: smp.Row = .{ .values = p.values[0..m], .ids = p.ids[0..m], .count = cfg.count, .stats = if (cfg.stats) stats[0..world] else &.{} };
++        const ii = ids[r * width ..][0..width];
++        const pp = probs[r * width ..][0..width];
++        result.* = .{ .ids = &.{}, .probs = &.{} };
++        if (cfg.full) {
++            const res = p.picker.rowDistFullTail(row, s, ii, pp) orelse continue;
++            max[r] = res.global_max;
++            norm[r] = res.global_z;
++            result.* = .{ .ids = ii[0..res.n], .probs = pp[0..res.n], .tail_prob = res.tail_prob };
++        } else if (p.picker.rowDist(row, s, ii, pp)) |used| {
++            result.* = .{ .ids = ii[0..used], .probs = pp[0..used] };
++        }
++    }
++    const t = @max(s.temperature, 1e-6);
++    for (rows, 0..) |*row, r| {
++        if (row.ids.len == 0) {
++            const vals = try readWhole(p, d, lg, r, on_whole);
++            for (p.ids, 0..) |*id, i| id.* = @intCast(i);
++            const ii = try a.alloc(u32, p.vocab);
++            const pp = try a.alloc(f64, p.vocab);
++            const nr = p.picker.rowDist(.{ .values = vals, .ids = p.ids }, s, ii, pp) orelse return error.BadTargetDistribution;
++            row.* = .{ .ids = ii[0..nr], .probs = pp[0..nr] };
++        } else if (cfg.full and r < drafts.len and !row.hasAll(&q.rows[r])) {
++            // Include every positive proposal atom explicitly. The remaining tail
++            // is now disjoint from q and has the same conditional law in a residual.
++            const vals = try readWhole(p, d, lg, r, on_whole);
++            const ii = ids[r * width ..][0..width];
++            const pp = probs[r * width ..][0..width];
++            var nr = row.ids.len;
++            for (q.rows[r].ids[0..q.rows[r].n]) |id| {
++                if (id >= vals.len) return error.BadCandidates;
++                if (std.mem.indexOfScalar(u32, ii[0..nr], id) != null) continue;
++                const pr = @exp(@as(f64, vals[id]) / t - max[r] / t) / norm[r];
++                ii[nr] = id;
++                pp[nr] = pr;
++                row.tail_prob = @max(0, row.tail_prob - pr);
++                nr += 1;
++            }
++            row.ids = ii[0..nr];
++            row.probs = pp[0..nr];
++        }
++    }
++    const result = bv.verifyWithTail(drafts, q.rows[0..drafts.len], rows, bv.roundSeed(s.seed, q.start), q.start + 1, out[0..n]);
++    if (result.tail_row) |r| {
++        const vals = try readWhole(p, d, lg, r, on_whole);
++        out[r] = try p.picker.pickTail(vals, s, rows[r].ids, result.tail_u);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -5,6 +5,7 @@
+ const fwd = @import("forward.zig");
+ const kops = @import("dsv41_kernels").ops;
+ const pipe = @import("sampling_pipe.zig");
++const sbv = @import("sampling_bv.zig");
+ const Gpu = @import("sampling_dev.zig").Gpu;
+ const rowtab = @import("rowtab.zig");
+
+@@ -39,6 +40,10 @@
+     seg_pos0: []const ?u64 = &.{},
+     /// keyed paths already logged (`note`)
+     seen: u8 = 0,
++    bv_seen: u8 = 0,
++    bv_calls: u64 = 0,
++    bv_rows: u64 = 0,
++    bv_whole: u64 = 0,
+
+     const Cur = struct { row0: u32, s: Sampling, pos0: ?u64 };
+
+@@ -188,6 +193,7 @@
+     }
+
+     pub fn deinit(x: *GpuSampler) void {
++        if (x.bv_calls > 0) std.log.scoped(.dsv41).info("block verification windows={d} rows={d} whole_gathers={d}", .{ x.bv_calls, x.bv_rows, x.bv_whole });
+         x.f.sampler = null;
+         if (x.pinned) |*b| b.free();
+         if (x.done) |*e| e.deinit();
+@@ -239,10 +245,55 @@
+         return o ++ [2]i64{ @bitCast(s.seed), @intCast(pos0) };
+     }
+
++    /// Leader only. A missing draft distribution always takes the release path.
++    pub fn chooseVerified(x: *GpuSampler, row0: u32, s: Sampling, draws: []const u64, tokens: []const u32, proposal: ?*const @import("draft/block_verify.zig").DraftBlock, out: []u32) !void {
++        const n: u32 = @intCast(tokens.len);
++        if (proposal == null or !sbv.supports(&x.p, s, n)) return x.choose(row0, n, s, draws, out);
++        const q = proposal.?;
++        if (q.len < n - 1 or !std.mem.eql(u32, tokens[1..], q.proposed[0 .. n - 1])) return error.BadBlock;
++        const lg = (x.f.runner.addressOf("w.logits") orelse return error.Unbound) + 4 * @as(u64, x.p.V) * row0;
++        const NotifyCtx = struct {
++            x: *GpuSampler,
++            row0: u32,
++            s: Sampling,
++            fn send(raw: *anyopaque, r: u32) !void {
++                const c: *@This() = @ptrCast(@alignCast(raw));
++                try c.x.f.sendSample(&opBv(c.row0 + r, 1, c.s, 2));
++            }
++        };
++        var ctx: NotifyCtx = .{ .x = x, .row0 = row0, .s = s };
++        try x.f.sendSample(&opBv(row0, n, s, 1));
++        if (x.f.grammar) |g| try g.apply(g.ptr, row0, n);
++        try sbv.choose(&x.p, x.gpu.device(), lg, s, tokens[1..], q, out, .{ .ctx = &ctx, .send = NotifyCtx.send });
++        const bit: u8 = if (pipe.isFullRace(s)) 1 else if (s.top_k == 0) 2 else 4;
++        if (x.bv_seen & bit == 0) std.log.scoped(.dsv41).info("block verification active ({s})", .{if (bit == 1) "unfiltered" else if (bit == 2) "nucleus" else "top-k"});
++        x.bv_seen |= bit;
++        x.bv_calls += 1;
++        x.bv_rows += n;
++        x.bv_whole += x.p.whole_rows;
++    }
++
++    /// Eight words distinguish a BV head (1) or explicit whole row (2) from ordinary 7/9 word calls.
++    pub fn opBv(row0: u32, n: u32, s: Sampling, mode: i64) [8]i64 {
++        const o = opOf(row0, n, s);
++        return o ++ [1]i64{mode};
++    }
++
+     /// A follower: the leader's call from its message (tokens dropped; with 9 words its device choice too).
+     fn follow(ptr: *anyopaque, msg: []const i64) anyerror!void {
+         const x: *GpuSampler = @ptrCast(@alignCast(ptr));
+         if (msg[0] == fwd.Forward.op_sample_many) return x.followSegments(msg);
++        if (msg.len == 8) {
++            const row0: u32 = @intCast(msg[1]);
++            const n: u32 = @intCast(msg[2]);
++            const s: Sampling = .{ .seed = 0, .temperature = @bitCast(msg[3]), .top_k = @intCast(msg[4]), .top_p = @bitCast(msg[5]), .min_p = @bitCast(msg[6]) };
++            const V: u64 = x.p.V;
++            const lg = (x.f.runner.addressOf("w.logits") orelse return error.Unbound) + 4 * V * row0;
++            if (msg[7] == 1) {
++                if (x.f.grammar) |g| try g.apply(g.ptr, row0, n);
++            }
++            return sbv.follow(&x.p, x.gpu.device(), lg, n, s, msg[7]);
++        }
+         if (msg.len != 7 and msg.len != 9) return error.BadPlan;
+         const n: u32 = @intCast(msg[2]);
+         const dev = msg.len == 9;
+diff --git a/zig/src/families/deepseek_v41/sampling_pipe.zig b/zig/src/families/deepseek_v41/sampling_pipe.zig
+--- a/zig/src/families/deepseek_v41/sampling_pipe.zig
++++ b/zig/src/families/deepseek_v41/sampling_pipe.zig
+@@ -203,7 +203,7 @@
+         p.picks.deinit(p.gpa);
+     }
+
+-    fn hostBytes(p: *Pipe, bytes: usize) ![]align(16) u8 {
++    pub fn hostBytes(p: *Pipe, bytes: usize) ![]align(16) u8 {
+         try p.host.resize(p.gpa, bytes);
+         return p.host.items;
+     }
+diff --git a/zig/src/families/deepseek_v41/serve/sampling.zig b/zig/src/families/deepseek_v41/serve/sampling.zig
+--- a/zig/src/families/deepseek_v41/serve/sampling.zig
++++ b/zig/src/families/deepseek_v41/serve/sampling.zig
+@@ -219,6 +219,111 @@
+         return idOf(keys[best]);
+     }
+
++    /// Exact filtered, normalized target probability distribution for a single row (for Block Verification).
++    pub fn rowDist(p: *Picker, r: Row, s: Sampling, ids_out: []u32, probs_out: []f64) ?usize {
++        std.debug.assert(r.values.len == r.ids.len and r.values.len > 0 and r.values.len <= p.keys.len);
++        const keys_all = p.merge(r);
++        const t = @max(s.temperature, 1e-6);
++        var keep: usize = 0;
++        var keys: []const u64 = keys_all;
++        if (r.stats.len > 0 and isNucleus(s)) {
++            keep = p.keepCount(keys_all, s, r.stats) orelse return null;
++            keys = keys_all[0..keep];
++        } else {
++            const width = keys_all.len;
++            const k = @max(1, @min(if (s.top_k != 0) @as(usize, s.top_k) else width, width));
++            const scaled = p.scaled[0..k];
++            for (scaled, keys_all[0..k]) |*x, kk| x.* = @as(f64, valueOf(kk)) / t;
++            keep = k;
++            if (s.top_p > 0 and s.top_p < 1) {
++                const probs = p.work[0..k];
++                for (probs, scaled) |*q, x| q.* = exp(x - scaled[0]);
++                const total = pairwiseSum(probs);
++                var cum: f64 = 0;
++                var below: usize = 0;
++                for (probs) |q| {
++                    cum += q / total;
++                    if (cum < s.top_p) below += 1;
++                }
++                keep = @min(k, below + 1);
++            }
++            keys = keys_all[0..keep];
++        }
++        const max_s = @as(f64, valueOf(keys[0])) / t;
++        const floor = max_s + s.minLog();
++        var n_out: usize = 0;
++        var norm: f64 = 0.0;
++        for (keys) |kk| {
++            const sv = @as(f64, valueOf(kk)) / t;
++            if (s.min_p > 0 and sv < floor) continue;
++            if (n_out >= ids_out.len or n_out >= probs_out.len) return null;
++            const w = exp(sv - max_s);
++            ids_out[n_out] = idOf(kk);
++            probs_out[n_out] = w;
++            norm += w;
++            n_out += 1;
++        }
++        if (!std.math.isFinite(norm) or norm <= 0) return null;
++        for (0..n_out) |i| probs_out[i] /= norm;
++        return n_out;
++    }
++
++    /// Exact full-vocab head distribution + tail_prob for unfiltered rows (null if stats invalid).
++    pub fn rowDistFullTail(p: *Picker, r: Row, s: Sampling, ids_out: []u32, probs_out: []f64) ?struct { n: usize, tail_prob: f64, global_max: f64, global_z: f64 } {
++        std.debug.assert(r.values.len == r.ids.len and r.values.len > 0 and r.values.len <= p.keys.len);
++        if (r.stats.len == 0) return null;
++        const keys_all = p.merge(r);
++        const t = @max(s.temperature, 1e-6);
++        var m: f64 = -std.math.inf(f64);
++        for (r.stats) |st| m = @max(m, st[0]);
++        var z: f64 = 0.0;
++        for (r.stats) |st| if (st[0] != -std.math.inf(f64)) {
++            z += st[1] * exp(st[0] / t - m / t);
++        };
++        const top: f64 = valueOf(keys_all[0]);
++        if (!std.math.isFinite(top) or !std.math.isFinite(z) or z <= 0.0 or top != m) return null;
++        const m_scaled = m / t;
++        const lim = @min(keys_all.len, @min(ids_out.len, probs_out.len));
++        var sum: f64 = 0.0;
++        for (0..lim) |i| {
++            const kk = keys_all[i];
++            const pr = exp(@as(f64, valueOf(kk)) / t - m_scaled) / z;
++            ids_out[i] = idOf(kk);
++            probs_out[i] = pr;
++            sum += pr;
++        }
++        return .{ .n = lim, .tail_prob = @max(0.0, 1.0 - sum), .global_max = m, .global_z = z };
++    }
++
++    /// Sample from the excluded tail. Reuse Picker storage in linear time.
++    pub fn pickTail(p: *Picker, vals: []const f32, s: Sampling, excluded_ids: []const u32, tail_u: f64) !u32 {
++        const seen = p.keys[0..vals.len];
++        @memset(seen, 0);
++        for (excluded_ids) |id| seen[id] = 1;
++        const t = @max(s.temperature, 1e-6);
++        var m: f64 = -std.math.inf(f64);
++        for (vals, seen) |v, flag| {
++            if (flag == 0) m = @max(m, v);
++        }
++        if (!std.math.isFinite(m)) return error.EmptyTail;
++        var total: f64 = 0;
++        const weights = p.work[0..vals.len];
++        for (vals, seen, weights) |v, flag, *w| {
++            w.* = if (flag == 0) exp(@as(f64, v) / t - m / t) else 0;
++            total += w.*;
++        }
++        if (!std.math.isFinite(total) or total <= 0) return error.EmptyTail;
++        var target = total * tail_u;
++        var last: ?u32 = null;
++        for (weights, 0..) |w, id| {
++            if (w <= 0) continue;
++            last = @intCast(id);
++            if (target < w) return @intCast(id);
++            target -= w;
++        }
++        return last orelse error.EmptyTail;
++    }
++
+     /// Every row of a window: ``positions[i]`` is row i's absolute position; ``out[i]`` its pick.
+     pub fn pickRows(p: *Picker, rows: []const Row, positions: []const u64, s: ?Sampling, out: []Pick) void {
+         for (rows, positions, out) |r, pos, *o| o.* = p.pick(r, pos, s);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -85,7 +85,17 @@
+     wire = withSetting(wire, 62, @intFromBool(row_split.any()));
+     const ix = try env.read(bool, "TF_DSV41_PF_IX", false);
+     wire = withSetting(wire, 63, @intFromBool(ix));
++    const bv = try env.read(bool, "TF_DSV41_BLOCK_VERIFY", false);
++    // Word one of the payload is occupied. Tag the fixed identity before any extra handshake.
++    if (bv) wire[0] ^= 1 << 16;
+     try agree(plan, fitted.protocol(wire));
++    if (bv) try agree(plan, settingsWire(&trialRaw, 316, &.{
++        "TF_DSV41_SAMPLING",          "TF_DSV41_NUCLEUS",          "TF_DSV41_SAMP_BATCH",       "TF_DSV41_SPEC_DRAFT",
++        "TF_DSV41_SPEC_NUCLEUS",      "TF_DSV41_DS_HEAD2",         "TF_DSV41_DRAFT_TOPK",       "TF_DSV41_CHOOSE",
++        "TF_DSV41_DRAFT_FULL_MARKOV", "TF_DSV41_DRAFT_TEMP_SCALE", "TF_DSV41_DRAFT_TEMP_ADAPT", "TF_DSV41_COPY_CHAIN",
++        "TF_DSV41_COPY_DOT",          "TF_DSV41_GRAMMAR_COPY",     "TF_DSV41_DRAFT_CHAIN",      "TF_DSV41_DRAFT_GRAPHS",
++        "TF_DSV41_DS_HEAD2_MAX_ROWS",
++    }));
+     if (ix) try agree(plan, settingsWire(&trialRaw, 315, &.{
+         "TF_DSV41_STREAM_RB",      "TF_DSV41_STREAM_LAYOUT", "TF_DSV41_ATTN_PF_CUDA", "TF_DSV41_KV_SPLIT",
+         "TF_DSV41_INDEX_TP_SHARD", "TF_DSV41_IDX_SPLIT",     "TF_DSV41_POOL_TOKENS",  "TF_DSV41_INDEX_BUDGET_MIB",
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -718,7 +718,7 @@
+         try t.stage(try gg.segmentRows(&masked, &.{s}));
+         try t.f.window(s.tokens);
+         if (s.logprobs != null) try lp.capture(t.f, 0, s.tokens.len);
+-        if (keyed) |smp| try t.sampler.?.choose(0, @intCast(s.tokens.len), smp, s.draws, choices[0][0..s.tokens.len]) else try t.f.greedy(choices[0][0..s.tokens.len]);
++        if (keyed) |smp| try t.sampler.?.chooseVerified(0, smp, s.draws, s.tokens, s.draft_q, choices[0][0..s.tokens.len]) else try t.f.greedy(choices[0][0..s.tokens.len]);
+         if (s.logprobs) |k| try lp.rows(t.f, 0, choices[0][0..s.tokens.len], k, s.logrows);
+     }
+
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -77,6 +77,7 @@
+     .{ .name = "TF_DSV41_BUS_LEAD_US", .scope = .dsv41, .kind = .u32, .min = 0, .max = 63, .forms = "0..63 (default 0)" },
+     .{ .name = "TF_DSV41_ENGRAM_BULK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 64, .forms = "0..64 (default 0)" },
+     .{ .name = "TF_DSV41_PF_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_BLOCK_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

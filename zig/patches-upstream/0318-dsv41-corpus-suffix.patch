@@ -1,0 +1,436 @@
+Subject: [PATCH] ArcFlash 0318 Bounded shared suffix proposals for trusted single-user text traffic for TensorFold 1ce28b9630b8
+Adapted from ashhart/TensorFold #12631 by @micachi. Only eligible requests train or consult the volatile host index. Disabled by default.
+
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -88,6 +88,7 @@
+     unread: ?*const std.atomic.Value(u32) = null,
+     /// ``cache_key`` is salted (cache_salt): the lane host neither drafts from nor adds to Recall's shared record.
+     salted: bool = false,
++    corpus_allowed: bool = false, // eligible text only, subject to the backend's opt-in
+     /// A streamed prompt can report progress before its first token.
+     return_progress: bool = false,
+     /// The full salt id that produced `cache_key`, compared separately from its non-injective masked words.
+@@ -100,6 +101,19 @@
+     memory_query: []const u32 = &.{},
+     /// Leading prompt tokens to strip when memory fires (e.g. an empty template system header).
+     memory_strip: u32 = 0,
++
++    /// The volatile cross-request proposer has no per-user namespace.
++    /// Only the server can attest an ordinary public text origin. Check
++    /// again here after salts, prompt transforms and grammars are final.
++    pub fn shareableCorpus(r: *const Request) bool {
++        return r.corpus_allowed and r.drafts and r.max_tokens > 0 and !r.background and
++            (r.chat_replay == .raw or r.chat_replay == .plain) and
++            !r.salted and r.cache_salt == 0 and r.cache_key.len == 0 and r.scope == 0 and r.keep_s == 0 and
++            !r.untaught and r.handoff == null and r.memory_query.len == 0 and r.memory_strip == 0 and
++            r.images.len == 0 and r.audios.len == 0 and !r.promptOnly() and
++            r.structure == null and r.call == null and r.tools_json.len == 0 and
++            r.draft_token_ids.len == 0 and r.prediction.len == 0 and r.logprobs == null and r.prompt_logprobs == null;
++    }
+
+     /// The cache-tenant identity: null for an unsalted request, the exact numeric salt otherwise.
+     pub fn cacheSalt(r: *const Request) ?u64 {
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -142,6 +142,8 @@
+         if (reply_grammar) |g| g.deinit(h.gpa);
+         return !h.drop(job, "out of memory");
+     };
++    job.stream.corpus_allowed = r.shareableCorpus() and !handoff and !memory_active and
++        (h.cache == null or !h.cache.?.confidential_keep);
+     job.started = true;
+     @import("lane_host_load.zig").began(h, job); // the fill shows here
+     job.began = std.Io.Clock.awake.now(h.io).toNanoseconds();
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -130,6 +130,7 @@
+     memory_active: bool = false, // Folded Memory Weights v3 state injected as virtual prefix
+ };
+ pub const Stream = struct {
++    corpus_allowed: bool = false,
+     embedding: ?@import("embedding.zig").Batch = null,
+     readout: ?*const @import("readout.zig").Spec = null, // the request's; the backend writes its logits
+     memory_active: bool = false,
+diff --git a/zig/src/families/deepseek_v41/draft/corpus_suffix.zig b/zig/src/families/deepseek_v41/draft/corpus_suffix.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/corpus_suffix.zig
+@@ -0,0 +1,237 @@
++//! Cross-request suffix proposals from @micachi, TensorFold #12631.
++//! Bounded four-token hash chains, full suffix comparison and request separators.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const sentinel: u32 = 0xFFFF_FFFF;
++pub const max_tokens: usize = 262_144; // 1 MiB token ring
++pub const hash_cap: usize = 262_144; // power of 2
++pub const hash_mask: usize = hash_cap - 1;
++pub const max_chain_steps: usize = 48;
++pub const min_match_len: usize = 4; // require >= 4 matching tokens for cross-request precision
++pub const max_match_len: usize = 16;
++
++inline fn mix64(x_in: u64) u32 {
++    var x = x_in;
++    x ^= x >> 33;
++    x *%= 0xFF51AFD7ED558CCD;
++    x ^= x >> 33;
++    x *%= 0xC4CEB9FE1A85EC53;
++    x ^= x >> 33;
++    return @truncate(x);
++}
++
++inline fn hash4(a: u32, b: u32, c: u32, d: u32) u32 {
++    return mix64((@as(u64, a) *% 0x9E3779B185EBCA87) ^
++        (@as(u64, b) *% 0xC2B2AE3D27D4EB4F) ^
++        (@as(u64, c) *% 0x165667B19E3779F9) ^
++        (@as(u64, d) *% 0x85EBCA77C2B2AE63));
++}
++
++pub const CorpusSuffix = struct {
++    enabled: bool = false,
++    tokens: []u32 = &.{},
++    head4: []u32 = &.{},
++    prev4: []u32 = &.{},
++    len: usize = 0,
++    hits: u64 = 0,
++    tokens_proposed: u64 = 0,
++
++    pub fn init(gpa: Allocator) !CorpusSuffix {
++        const tokens = try gpa.alloc(u32, max_tokens);
++        errdefer gpa.free(tokens);
++        const head4 = try gpa.alloc(u32, hash_cap);
++        errdefer gpa.free(head4);
++        const prev4 = try gpa.alloc(u32, max_tokens);
++        errdefer gpa.free(prev4);
++        @memset(head4, 0);
++        @memset(prev4, 0);
++        if (!@import("builtin").is_test) std.log.scoped(.dsv41).info("corpus suffix enabled, {d} tokens, {d} host bytes", .{ max_tokens, 4 * (2 * max_tokens + hash_cap) });
++        return .{ .enabled = true, .tokens = tokens, .head4 = head4, .prev4 = prev4, .len = 0 };
++    }
++
++    pub fn deinit(self: *CorpusSuffix, gpa: Allocator) void {
++        if (!self.enabled) return;
++        if (!@import("builtin").is_test) std.log.scoped(.dsv41).info("corpus suffix eligible extensions={d} offered tokens={d}", .{ self.hits, self.tokens_proposed });
++        gpa.free(self.tokens);
++        gpa.free(self.head4);
++        gpa.free(self.prev4);
++        self.* = .{};
++    }
++
++    fn compact(self: *CorpusSuffix) void {
++        // Keep the most recent half of the corpus and rebuild the 4-gram hash chains
++        const keep = self.len / 2;
++        const drop = self.len - keep;
++        std.mem.copyForwards(u32, self.tokens[0..keep], self.tokens[drop..self.len]);
++        self.len = keep;
++        @memset(self.head4, 0);
++        @memset(self.prev4[0..keep], 0);
++        if (keep < 4) return;
++        for (3..keep) |pos| {
++            const a = self.tokens[pos - 3];
++            const b = self.tokens[pos - 2];
++            const c = self.tokens[pos - 1];
++            const d = self.tokens[pos];
++            if (a == sentinel or b == sentinel or c == sentinel or d == sentinel) continue;
++            const h = @as(usize, hash4(a, b, c, d)) & hash_mask;
++            self.prev4[pos] = self.head4[h];
++            self.head4[h] = @intCast(pos + 1); // 1-based
++        }
++    }
++
++    /// Record a completed sequence (prompt or reply) into the cross-request corpus.
++    pub fn record(self: *CorpusSuffix, seq: []const u32) void {
++        if (!self.enabled or seq.len < min_match_len + 1) return;
++        const max_add = @min(seq.len, max_tokens / 4);
++        const slice = seq[seq.len - max_add ..];
++        if (self.len + slice.len + 1 >= max_tokens) self.compact();
++        if (self.len > 0 and self.tokens[self.len - 1] != sentinel) {
++            self.tokens[self.len] = sentinel;
++            self.prev4[self.len] = 0;
++            self.len += 1;
++        }
++        for (slice) |tok| {
++            // Preserve embedded separators too. Dropping one would bridge two sequences.
++            const pos = self.len;
++            self.tokens[pos] = tok;
++            self.prev4[pos] = 0;
++            self.len += 1;
++            if (pos >= 3) {
++                const a = self.tokens[pos - 3];
++                const b = self.tokens[pos - 2];
++                const c = self.tokens[pos - 1];
++                if (tok != sentinel and a != sentinel and b != sentinel and c != sentinel) {
++                    const h = @as(usize, hash4(a, b, c, tok)) & hash_mask;
++                    self.prev4[pos] = self.head4[h];
++                    self.head4[h] = @intCast(pos + 1);
++                }
++            }
++        }
++    }
++
++    /// Use the committed prefix before the pending token. Context may already
++    /// include the anchor. Its position disambiguates identical adjacent ids.
++    pub fn extendCtx(self: *CorpusSuffix, ctx: []const u32, at: u64, anchor: u32, held: []u32, conf: []f64, n_held: *u32, depth_cap: u32) usize {
++        if (at > ctx.len or (at < ctx.len and ctx[at] != anchor)) return 0;
++        const tail = ctx[at -| max_match_len..at];
++        return self.extend(tail, anchor, held, conf, n_held, depth_cap);
++    }
++
++    pub fn extend(
++        self: *CorpusSuffix,
++        ctx_tail: []const u32,
++        anchor: u32,
++        held: []u32,
++        conf: []f64,
++        n_held: *u32,
++        depth_cap: u32,
++    ) usize {
++        if (!self.enabled or self.len < min_match_len + 1) return 0;
++        const base_n: usize = n_held.*;
++        const cap: usize = @min(@as(usize, depth_cap), held.len, conf.len);
++        if (base_n == 0 or base_n >= cap) return 0;
++
++        // Build suffix query ending at the last held token (up to max_match_len tokens)
++        var query: [max_match_len]u32 = undefined;
++        var qlen: usize = 0;
++        // Take from ctx_tail, then anchor, then held[0..base_n]
++        const total_avail = ctx_tail.len + 1 + base_n;
++        var skip = if (total_avail > max_match_len) total_avail - max_match_len else 0;
++        for (ctx_tail) |t| {
++            if (skip > 0) {
++                skip -= 1;
++                continue;
++            }
++            query[qlen] = t;
++            qlen += 1;
++        }
++        if (skip > 0) {
++            skip -= 1;
++        } else {
++            query[qlen] = anchor;
++            qlen += 1;
++        }
++        for (held[0..base_n]) |t| {
++            if (skip > 0) {
++                skip -= 1;
++                continue;
++            }
++            query[qlen] = t;
++            qlen += 1;
++        }
++        if (qlen < min_match_len) return 0;
++
++        const a = query[qlen - 4];
++        const b = query[qlen - 3];
++        const c = query[qlen - 2];
++        const d = query[qlen - 1];
++        if (a == sentinel or b == sentinel or c == sentinel or d == sentinel) return 0;
++
++        const h = @as(usize, hash4(a, b, c, d)) & hash_mask;
++        var cur = self.head4[h];
++        var best_mlen: usize = 0;
++        var best_next_idx: usize = 0;
++        var steps: usize = 0;
++        while (cur != 0 and steps < max_chain_steps) : (steps += 1) {
++            const pos: usize = cur - 1;
++            cur = self.prev4[pos];
++            if (pos + 1 >= self.len or self.tokens[pos + 1] == sentinel) continue;
++            if (pos < 3) continue;
++            if (self.tokens[pos] != d or self.tokens[pos - 1] != c or self.tokens[pos - 2] != b or self.tokens[pos - 3] != a) continue;
++            var mlen: usize = 4;
++            while (mlen < qlen and pos >= mlen and self.tokens[pos - mlen] == query[qlen - 1 - mlen] and self.tokens[pos - mlen] != sentinel) {
++                mlen += 1;
++            }
++            if (mlen > best_mlen) {
++                best_mlen = mlen;
++                best_next_idx = pos + 1;
++                if (best_mlen == qlen) break;
++            }
++        }
++        if (best_mlen < min_match_len) return 0;
++
++        // Extend proportionally to match length (longer match = higher confidence & longer tail)
++        const max_ext: usize = @min(cap - base_n, if (best_mlen >= 8) @as(usize, 12) else if (best_mlen >= 6) @as(usize, 8) else @as(usize, 4));
++        var added: usize = 0;
++        var p_cur: f64 = if (best_mlen >= 8) 0.85 else if (best_mlen >= 6) 0.75 else 0.65;
++        while (added < max_ext and best_next_idx + added < self.len) {
++            const nxt = self.tokens[best_next_idx + added];
++            if (nxt == sentinel) break;
++            held[base_n + added] = nxt;
++            conf[base_n + added] = p_cur;
++            p_cur *= 0.90;
++            added += 1;
++        }
++        if (added > 0) {
++            n_held.* = @intCast(base_n + added);
++            self.hits += 1;
++            self.tokens_proposed += added;
++        }
++        return added;
++    }
++};
++
++test "corpus_suffix: cross-request 4-gram and 8-gram match with sentinel isolation" {
++    var cs = try CorpusSuffix.init(std.testing.allocator);
++    defer cs.deinit(std.testing.allocator);
++    cs.record(&.{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 });
++    cs.record(&.{ 1, 2, 3, 4, 5, 6 });
++
++    var held: [32]u32 = @splat(0);
++    var conf: [32]f64 = @splat(0.0);
++    held[0] = 30;
++    held[1] = 40;
++    var n: u32 = 2;
++    const added = cs.extend(&.{10}, 20, &held, &conf, &n, 16);
++    try std.testing.expectEqual(@as(usize, 4), added);
++    try std.testing.expectEqual(@as(u32, 6), n);
++    try std.testing.expectEqualSlices(u32, &.{ 30, 40, 50, 60, 70, 80 }, held[0..6]);
++
++    // Must not cross sentinel boundary into second request
++    held[0] = 90;
++    held[1] = 100;
++    n = 2;
++    const added2 = cs.extend(&.{70}, 80, &held, &conf, &n, 16);
++    try std.testing.expectEqual(@as(usize, 0), added2);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -39,11 +39,15 @@
+     const draft_temp_scale = if (opts.draft_temp_scale != 1.0) opts.draft_temp_scale else try @import("dspark.zig").draftTempScale();
+     const draft_temp_adapt = opts.draft_temp_adapt or try @import("dspark.zig").draftTempAdapt();
+     if (draft_temp_scale != 1.0) std.log.info("dsv41 draft_temp_scale: {d:.3} (adapt={s}, 0 = greedy draft, 1 = unchanged)", .{ draft_temp_scale, if (draft_temp_adapt) "ema" else "static" });
++    const corpus_on = try @import("sys").environment.read(bool, "TF_DSV41_CORPUS_SUFFIX", false);
++    const Corpus = @import("corpus_suffix.zig").CorpusSuffix;
++    var corpus: Corpus = if (corpus_on) try Corpus.init(gpa) else .{};
++    errdefer corpus.deinit(gpa);
+     const use_bv = try @import("sys").environment.read(bool, "TF_DSV41_BLOCK_VERIFY", false);
+     const blocks: []@import("block_verify.zig").DraftBlock = if (use_bv) try gpa.alloc(@import("block_verify.zig").DraftBlock, opts.slots) else &.{};
+     errdefer if (blocks.len != 0) gpa.free(blocks);
+     for (blocks) |*block| block.* = .{};
+-    x.* = .{ .gpa = gpa, .blocks = blocks, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
++    x.* = .{ .gpa = gpa, .corpus = corpus, .blocks = blocks, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
+     x.policy.owner = x;
+     var spec_opts = opts.spec;
+     spec_opts.draft_temp_scale = draft_temp_scale;
+@@ -63,6 +67,7 @@
+ }
+ pub fn deinit(x: *ln.Lanes) void {
+     x.chain_stats.report();
++    x.corpus.deinit(x.gpa);
+     if (x.copy_skips > 0) std.log.scoped(.dsv41).info("copy skip: {d} slot windows carried by their verbatim copy without a DSpark ask", .{x.copy_skips});
+     for (x.by_slot) |st| if (st) |owner| x.drop(owner);
+     if (x.fit) |r| r.destroy();
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -107,6 +107,7 @@
+     drafts: []u32,
+     conf: []f32,
+     blocks: []bv.DraftBlock = &.{},
++    corpus: @import("corpus_suffix.zig").CorpusSuffix = .{},
+     cand: []i32,
+     base: []f32,
+     draft_temp_scale: f64 = 1.0,
+@@ -200,7 +201,7 @@
+         if (wide) x.policy.depth.set.max_rows = @max(x.policy.depth.set.max_rows, batch_rows);
+         const alloc = x.opts.lane_alloc;
+         const short = try envOn("TF_DSV41_SHORT_JOIN"); // the target picks the pieces that are read together (target.zig `pieces`)
+-        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = @intCast(max_r), .mtp = true, .speculate = true, .speculate_early = false, .drafts = if (x.policy.depth.set.hybrid.enabled) @intCast(max_r - 1) else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = if (x.opts.depth.plain_conf_max < 1.0) 0 else @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try envOn("TF_DSV41_TAIL_JOIN"), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS") or short, .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") or short };
++        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = @intCast(max_r), .mtp = true, .speculate = true, .speculate_early = false, .drafts = if (x.policy.depth.set.hybrid.enabled) @intCast(max_r - 1) else if (x.corpus.enabled) @intCast(@min(max_r - 1, @max(x.opts.shape.block, x.policy.depth.set.cap))) else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = if (x.opts.depth.plain_conf_max < 1.0) 0 else @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try envOn("TF_DSV41_TAIL_JOIN"), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS") or short, .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") or short };
+     }
+
+     /// TF_DSV41_PIECE_RUNS=1: a round's prompt pieces of several slots in one forward (default off).
+@@ -751,6 +752,12 @@
+             if (st.fit) |fitted| fitted.adjust(st.conf[0..st.n]);
+             st.conf_ema = dspark.updateConfEma(st.conf_ema, p.conf[0..raw_n]);
+             st.hybrid.extend(x.policy.depth.set.hybrid, stream.context.items, ask.anchor, &st.held, &st.conf, &st.n, d, x.policy.depth.calForConst(if (stream.sampling) |sm| sm.temperature > 0.0 else false));
++            // Hybrid Contains has first refusal. Corpus tokens are linear point
++            // proposals only, subject to the same row prices, depth and verification.
++            if (x.canShare(stream) and stream.force.items.len == 0 and st.n == st.mtp_n and st.n != 0) {
++                const extra = x.corpus.extendCtx(stream.context.items, ask.start, ask.anchor, &st.held, &st.conf, &st.n, d);
++                if (extra > 0) st.hybrid.last_from_ctx = true;
++            }
+             if (bv_heads) |m| {
+                 // The price and any Contains extension are fixed by the ordinary proposal.
+                 // The independent chain below is used only after the scheduler fixes its width.
+@@ -788,10 +795,18 @@
+         return st.n > 0;
+     }
+
++    fn canShare(x: *const Lanes, s: *const Stream) bool {
++        return x.corpus.enabled and s.corpus_allowed and s.cache_salt == null and s.key.len == 0 and !s.memory_active and
++            s.grammar == null and s.images.len == 0 and s.audios.len == 0 and s.drafts and
++            x.opts.siblings == 0 and x.fit == null and x.policy.depth.set.learn == 0 and !x.opts.lane_alloc;
++    }
++
+     pub fn release(ptr: *anyopaque, s: *Stream) void {
+         const x = self(ptr);
+         const kv = x.streams.fetchRemove(s) orelse return;
+         const st = kv.value;
++        if (x.canShare(s) and (s.reason == .stop or s.reason == .length) and s.emitted().len > 0)
++            x.corpus.record(s.context.items);
+         x.retired[st.slot] = true;
+         _ = @import("lane_retire.zig").retire(x, st);
+     }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 188, 100, 42, 70 }, counts);
++    try t.expectEqual([4]usize{ 189, 100, 42, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CORPUS_SUFFIX", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_CORPUS_SUFFIX", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CED_PREFIX", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_CED_PREFIX", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_TAIL_TIMING", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -92,7 +92,13 @@
+     const tail_timing = try env.read(bool, "TF_DSV41_TAIL_TIMING", false);
+     if (prefix) wire[0] ^= 1 << 17;
+     if (tail_timing) wire[0] ^= 1 << 18;
++    const corpus = try env.read(bool, "TF_DSV41_CORPUS_SUFFIX", false);
++    if (corpus) wire[0] ^= 1 << 19;
+     try agree(plan, fitted.protocol(wire));
++    if (corpus) try agree(plan, settingsWire(&trialRaw, 318, &.{
++        "TF_DSV41_DRAFTS",            "TF_DSV41_DRAFT_DEPTH", "TF_DSV41_HYBRID_SPARK", "TF_DSV41_HYBRID_FULL_HISTORY",
++        "TF_DSV41_DRAFT_FULL_MARKOV", "TF_DSV41_COPY_CHAIN",  "TF_DSV41_COPY_DOT",     "TF_DSV41_GRAMMAR_COPY",
++    }));
+     if (prefix or tail_timing) try agree(plan, settingsWire(&trialRaw, 317, &.{
+         "TF_DSV41_CED_DEVICE", "TF_DSV41_CED_DRAFT_VALID",  "TF_DSV41_CED_CHAT",       "TF_DSV41_CED_DEVICE_WAYS",
+         "TF_DSV41_CED_FINAL",  "TF_DSV41_CED_REPLAY_IMAGE", "TF_DSV41_PREFILL_PIECES", "TF_DSV41_PREFILL",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -80,6 +80,7 @@
+     .{ .name = "TF_DSV41_BLOCK_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CED_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TAIL_TIMING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_CORPUS_SUFFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -453,6 +453,11 @@
+     const draft_ids = try @import("replay_tokens.zig").parse(cx, f, @intCast(srv.text.vocabSize()));
+     var request: api.Request = .{
+         .prompt = rendered.ids,
++        .corpus_allowed = !srv.config.confidential and srv.config.confidential_keep_seconds == 0 and
++            !srv.config.cache_salt_per_key and !srv.info.folded_memory and
++            !input.echo and !input.prompt_only and input.choice == 0 and input.prediction.len == 0 and
++            !background and !input.own and input.workspace == null and !input.learns and !input.prefill and
++            !input.execution_witness and input.choices == 1 and input.tools.len == 0 and input.prompt_tools == null,
+         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
+         .sampling = sampling,
+         .penalties = try srv.resolvePenalties(cx, f, instruct),

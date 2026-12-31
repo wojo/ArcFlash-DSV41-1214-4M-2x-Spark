@@ -132,6 +132,11 @@ PF_SEARCH_SPLIT="${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}"
 PF_ROUTER_SPLIT="${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}"
 ENGRAM_BULK="${ENGRAM_BULK:-${TF_DSV41_ENGRAM_BULK:-0}}"
 PF_IX="${PF_IX:-${TF_DSV41_PF_IX:-0}}"
+# ArcFlash v1.8.0 opt-in runtime trials (0316..0318, default 0/off; zero env emitted when off)
+BLOCK_VERIFY="${BLOCK_VERIFY:-${TF_DSV41_BLOCK_VERIFY:-0}}"
+CED_PREFIX="${CED_PREFIX:-${TF_DSV41_CED_PREFIX:-0}}"
+TAIL_TIMING="${TAIL_TIMING:-${TF_DSV41_TAIL_TIMING:-0}}"
+CORPUS_SUFFIX="${CORPUS_SUFFIX:-${TF_DSV41_CORPUS_SUFFIX:-0}}"
 LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
 # Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
 _explicit_front_split="${FRONT_SPLIT-${TF_DSV41_FRONT_SPLIT-}}"
@@ -1461,7 +1466,24 @@ check_v171_knobs() {
   done
 }
 
+check_v180_knobs() {
+  local extra key
+  for key in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX; do
+    local val="${!key}" tf="TF_DSV41_$key"
+    [[ "$val" =~ ^[01]$ ]] || die "$key must be 0 or 1, not $val"
+    [[ "${!tf:-$val}" == "$val" ]] || die "$key conflicts with $tf"
+  done
+  [[ "$CED_PREFIX" == 0 || "$CED_DEVICE" == 1 ]] || die "CED_PREFIX=1 requires CED_DEVICE=1"
+  for extra in ${EXTRA_TF_ENV:-}; do
+    case "${extra%%=*}" in
+      TF_DSV41_BLOCK_VERIFY|TF_DSV41_CED_PREFIX|TF_DSV41_TAIL_TIMING|TF_DSV41_CORPUS_SUFFIX)
+        die "Set ${extra%%=*} directly so both ranks validate it" ;;
+    esac
+  done
+}
+
 check_wave_knobs() {
+  check_v180_knobs
   check_v171_knobs
   check_plus_knobs
   check_v170_knobs
@@ -1860,6 +1882,9 @@ dsv41_engine_env() {
     [[ "$PF_ROUTER_SPLIT" == 0 ]] || _out+=("TF_DSV41_PF_ROUTER_SPLIT=$PF_ROUTER_SPLIT")
     [[ "$ENGRAM_BULK" == 0 ]] || _out+=("TF_DSV41_ENGRAM_BULK=$ENGRAM_BULK")
     [[ "$PF_IX" == 0 ]] || _out+=("TF_DSV41_PF_IX=$PF_IX")
+    for knob in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX; do
+      [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=1")
+    done
   fi
   [[ "$CHOOSE" != par ]] || _out+=("TF_DSV41_CHOOSE=par")
   for knob in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES; do
