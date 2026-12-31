@@ -127,31 +127,20 @@ IDX_BLK8="${IDX_BLK8-${TF_DSV41_IDX_BLK8-0}}"
 IDX_DIRECT="${IDX_DIRECT-${TF_DSV41_IDX_DIRECT-0}}"
 PREFILL_LONG_512="${PREFILL_LONG_512-${TF_DSV41_PREFILL_LONG_512-0}}"
 PREFILL_PACE2="${PREFILL_PACE2-${TF_DSV41_PREFILL_PACE2-0}}"
-# ArcFlash v1.7.1 opt-in runtime trials (0313..0315, default 0/off; zero env emitted when off)
-PF_SEARCH_SPLIT="${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}"
-PF_ROUTER_SPLIT="${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}"
+# ArcFlash v1.7.1 / v1.8.0 opt-in runtime trials (0313..0329). Proven GB10 winners resolve per profile in v180_defaults();
+# all unpromoted trials remain 0/off by default (zero env emitted when off).
 ENGRAM_BULK="${ENGRAM_BULK:-${TF_DSV41_ENGRAM_BULK:-0}}"
 PF_IX="${PF_IX:-${TF_DSV41_PF_IX:-0}}"
-# ArcFlash v1.8.0 opt-in runtime trials (0316..0329, default 0/off; zero env emitted when off)
-BLOCK_VERIFY="${BLOCK_VERIFY:-${TF_DSV41_BLOCK_VERIFY:-0}}"
-CED_PREFIX="${CED_PREFIX:-${TF_DSV41_CED_PREFIX:-0}}"
 TAIL_TIMING="${TAIL_TIMING:-${TF_DSV41_TAIL_TIMING:-0}}"
 CORPUS_SUFFIX="${CORPUS_SUFFIX:-${TF_DSV41_CORPUS_SUFFIX:-0}}"
 COPY_ADAPT="${COPY_ADAPT:-${TF_DSV41_COPY_ADAPT:-0}}"
-TOOL_KEY_ORDER="${TOOL_KEY_ORDER:-${TF_DSV41_TOOL_KEY_ORDER:-0}}"
-HOST_MEMORY="${HOST_MEMORY:-${TF_DSV41_HOST_MEMORY:-0}}"
 ENGRAM_IDLE_TRIM_S="${ENGRAM_IDLE_TRIM_S:-${TF_DSV41_ENGRAM_IDLE_TRIM_S:-0}}"
 ROCE_WFE="${ROCE_WFE:-${TF_TP_ROCE_WFE:-0}}"
 ROCE_WFE_SPIN="${ROCE_WFE_SPIN:-${TF_TP_ROCE_WFE_SPIN:-}}"
-FAST_BPE="${FAST_BPE:-${TF_DSV41_FAST_BPE:-0}}"
-DRAFT_TEMP_SCALE_TOPK="${DRAFT_TEMP_SCALE_TOPK:-${TF_DSV41_DRAFT_TEMP_SCALE_TOPK:-}}"
-DRAFT_TEMP_FLOOR="${DRAFT_TEMP_FLOOR:-${TF_DSV41_DRAFT_TEMP_FLOOR:-}}"
 ENGRAM_ASYNC="${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-0}}"
 ENGRAM_IO_LANES="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
 ENGRAM_IO_DEPTH="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
 ENGRAM_TRACE="${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-0}}"
-L39_PRUNE="${L39_PRUNE:-${TF_DSV41_L39_PRUNE:-0}}"
-CALIB_COMM="${CALIB_COMM:-${TF_DSV41_CALIB_COMM:-0}}"
 COPY_PREDICT="${COPY_PREDICT:-${TF_DSV41_COPY_PREDICT:-0}}"
 LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
 # Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
@@ -965,6 +954,47 @@ v170_defaults() {
   _v170_set_default COPY_DOT "$cdot_def"
 }
 v170_defaults
+
+# Resolve GB10-verified ArcFlash v1.8.0 defaults per profile (explicit overrides including 0 or empty always win).
+v180_defaults() {
+  local active=0
+  case "$PROFILE" in turbo|quality|rb-quality|sprint) active=1 ;; esac
+  local fast_bpe_def=0 l39_def=0 ced_pfx_def=0 tko_def=0 hmem_def=0 ccomm_def=0
+  local pf_search_def=0 pf_router_def=0
+  local bv_def=0 dt_scale_def="" dt_floor_def=""
+  if (( active )); then
+    fast_bpe_def=1
+    l39_def=1
+    tko_def=1
+    hmem_def=1
+    ccomm_def=1
+    [[ "${CED_DEVICE:-0}" == 1 ]] && ced_pfx_def=1
+  fi
+  # 0313: dual-rank prefill search & router split (+1.5% 32K, +1.6% 96K, +1.0% 131K, 21/21 SHAs on sprint KV_SPLIT=0)
+  if [[ "$PROFILE" == sprint && "${KV_SPLIT:-0}" == 0 ]]; then
+    pf_search_def=all
+    pf_router_def=1
+  fi
+  # 0316 + 0325: lossless Block Verification + proposal temperature scaling on unpruned 6/6 quality/rb-quality
+  # (+2.05% C1 T=0.6, +1.75% C4 T=0.6, +5.2% nuc T=0.6; kept off on sprint/turbo where device Gumbel race wins C4).
+  if [[ "$PROFILE" == quality || "$PROFILE" == rb-quality ]]; then
+    bv_def=1
+    dt_scale_def=0.88
+    dt_floor_def=0.7
+  fi
+  _v170_set_default FAST_BPE "$fast_bpe_def"
+  _v170_set_default L39_PRUNE "$l39_def"
+  _v170_set_default CED_PREFIX "$ced_pfx_def"
+  _v170_set_default TOOL_KEY_ORDER "$tko_def"
+  _v170_set_default HOST_MEMORY "$hmem_def"
+  _v170_set_default CALIB_COMM "$ccomm_def"
+  _v170_set_default PF_SEARCH_SPLIT "$pf_search_def"
+  _v170_set_default PF_ROUTER_SPLIT "$pf_router_def"
+  _v170_set_default BLOCK_VERIFY "$bv_def"
+  _v170_set_default DRAFT_TEMP_SCALE_TOPK "$dt_scale_def"
+  _v170_set_default DRAFT_TEMP_FLOOR "$dt_floor_def"
+}
+v180_defaults
 
 # ---------------------------------------------------------------- memory guards
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
