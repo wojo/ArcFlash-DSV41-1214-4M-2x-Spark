@@ -2,11 +2,12 @@
 
 **`wojo/ArcFlash-DSV41-1214-4M-2x-Spark`** (`v1.7.1`, Apache-2.0) builds on [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark), [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.2`-`v1.6.1+`), and [`ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2`](https://github.com/ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2) (PLI Labs), layering our `4.0M` pure FP8 `KV_SPLIT=1` stack, BeastLlama `8-bit` `k2=16` `.lanes` + `DS_HEAD2` support, `Plus-Ten 2.8bpw` support, `CQSP-64` row-owned encoder attention, `PF_16K` fallback, and `v1.0.0` through `v1.7.1` (`314` patches: `0001..0292` and `0294..0315`).
 
-## v1.8.0 Speed, Cache & Grammar Ports (`0316..0322`)
+## v1.8.0 Speed, Cache & Grammar Ports (`0316..0329`)
 
 - **@micachi** contributed [TensorFold #12630](https://github.com/ashhart/TensorFold/pull/12630) (`0316` opt-in lossless Block Verification `TF_DSV41_BLOCK_VERIFY=1` adapted to ArcFlash `0299`/`0308` TP2 DSpark chains) and [TensorFold #12631](https://github.com/ashhart/TensorFold/pull/12631) (`0318` opt-in volatile cross-request corpus suffix drafting `TF_DSV41_CORPUS_SUFFIX=1` for trusted single-tenant use).
 - **@lxman** contributed [Mia #386](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/386) (`0319` joint XGrammar structural tag for `tool_choice: auto` combined with structured outputs, adapted over `0309`).
-- **ArcFlash** authored `0317` (`CED_PREFIX` exact `P = N - 1` consumed-prefix reuse + `TAIL_TIMING` short-tail phase attribution) and clean-room `0320..0322` (`COPY_ADAPT`, `TOOL_KEY_ORDER`, `HOST_MEMORY` / `ENGRAM_IDLE_TRIM_S`, inspired by concepts in `ds41-fast v0.22.0`, original Apache-2.0 implementations with zero external code).
+- **MiaAI-Lab `v1.7.0` (`a80ec72`)** contributed `0323..0329` (`0183` `ROCE_WFE` by `@zurih` inspired by Joshua Cartu / `@jcartu` WARMIND MIT; `0178` fast parallel BPE; `0186` regime-aware proposal temperature; `0190` `ENGRAM_ASYNC` persistent multi-lane `io_uring` worker pool inspired by `@aliasocracy` / Hyperflare; `0171` reuse-only L39 CED replay pruning; `0163` comm-backend-keyed CUDA calib; `0172`/`0188` `COPY_PREDICT` OpenAI prediction widening), plus `tools/gb10_health.py` and `tools/parity_ood_check.py`.
+- **ArcFlash** authored `0317` (`CED_PREFIX` exact `P = N - 1` consumed-prefix reuse + `TAIL_TIMING` short-tail phase attribution), clean-room `0320..0322` (`COPY_ADAPT`, `TOOL_KEY_ORDER`, `HOST_MEMORY` / `ENGRAM_IDLE_TRIM_S`, inspired by concepts in `ds41-fast v0.22.0`, original Apache-2.0 implementations with zero external code), and the auto-headroom guardrail for non-attic/GUI Sparks.
 
 ## v1.7.1 Upstream & Community Ports
 

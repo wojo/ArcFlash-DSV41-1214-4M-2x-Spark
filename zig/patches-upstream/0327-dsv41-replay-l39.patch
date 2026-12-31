@@ -1,0 +1,105 @@
+Subject: [PATCH] ArcFlash 0327 End a headless CED reuse replay after the final SWA store for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.0 a80ec72, patch 0171 by neon. Use the existing paired projections and normalization, with explicit observation, staging, shape and scheduling exclusions.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -508,6 +508,15 @@
+             } else try s.site(L, "hc_attn", .boundary);
+             // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
+             if ((s.part == .encoder or s.part == .rewind) and i + 1 == layers.len) return s.encoderEnd(L);
++            // Final headless CED replay has no consumer for L39's post-attention
++            // streams. Keep the entering tap and every durable slot write.
++            if (L == 39 and i > 0 and i + 1 == layers.len and head_mode == .none and
++                s.part == .decoder and block_prefill_attn.pruneEligible(s, L) and
++                try @import("sys").environment.read(bool, "TF_DSV41_L39_PRUNE", false))
++            {
++                try block_prefill_attn.replayEnd(s, L);
++                return;
++            }
+             try s.attention(L);
+             if (s.short) try e.prefetchF(L);
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -254,6 +254,40 @@
+         });
+         try e.glue("ix_w", &.{ w64, ix_w });
+     }
++}
++
++/// The 40-layer reuse tail only. Marked, staged and observing programs keep the full suffix.
++pub fn pruneEligible(s: *const Seg, L: u32) bool {
++    const e = s.e;
++    if (e.cfg.layers != 40 or e.cfg.mode(L) != .reuse or e.cfg.isEngram(L) or e.cfg.isCandidateSource(L) or
++        e.marks != null or e.o.trace or e.o.wsp_capture or e.o.thinkingless != null or e.o.front_stage or
++        e.o.pf_tbo or s.short or s.cqsp != .off or s.mhc_cut != null or s.pend != 0 or
++        s.sent_attn or s.sent_moe or e.df_pending or e.df_side or e.df_join or e.br_side or s.like != 0) return false;
++    if (s.multi) |segs| {
++        for (segs) |sp| if (sp.n > @as(i64, e.cfg.window) + 1) return false;
++        return true;
++    }
++    return !s.staged;
++}
++
++fn storeReplay(s: *Seg, L: u32, kv: Arg) !void {
++    const e = s.e;
++    const rows = try s.swa(L);
++    try s.kvStore(try rowsOf(e, kv, .bf16, e.row0, e.n, e.cfg.head_dim), rows, 0);
++}
++
++/// Use the exact same projection pair, normalization, position views and FP8
++/// store as attention/coreInto. No extra shape or alternative reduction.
++pub fn replayEnd(s: *Seg, L: u32) !void {
++    const total = s.e.n;
++    const f = try front(s, L, false);
++    if (s.multi) |segs| {
++        for (segs, 0..) |sp, j| {
++            try s.enter(sp, j);
++            try storeReplay(s, L, f.kv);
++        }
++        try s.leave(total);
++    } else try storeReplay(s, L, f.kv);
+ }
+
+ pub fn attention(s: *Seg, L: u32) !void {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 195, 103, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 196, 103, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_L39_PRUNE", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_L39_PRUNE", raw, false);
+     try check("TF_DSV41_ENGRAM_IO_LANES", "0", false);
+     try check("TF_DSV41_ENGRAM_IO_LANES", "8", true);
+     try check("TF_DSV41_ENGRAM_IO_LANES", "9", false);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -111,7 +111,9 @@
+     const trace_engram = try env.read(bool, "TF_DSV41_ENGRAM_TRACE", false);
+     if (async_engram) wire[0] ^= 1 << 26;
+     if (trace_engram) wire[0] ^= 1 << 27;
++    if (try env.read(bool, "TF_DSV41_L39_PRUNE", false)) wire[0] ^= 1 << 28;
+     try agree(plan, fitted.protocol(wire));
++
+     if (async_engram) {
+         try agree(plan, settingsWire(&trialRaw, 326, &.{
+             "TF_DSV41_ENGRAM_IO_LANES", "TF_DSV41_ENGRAM_IO_DEPTH", "TF_DSV41_ENGRAM_BULK",        "TF_DSV41_ENGRAM_URING",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -92,6 +92,7 @@
+     .{ .name = "TF_DSV41_ENGRAM_IO_DEPTH", .scope = .dsv41, .kind = .u32, .min = 128, .max = 4096, .forms = "128..4096 entries rounded up to a power of two (default 1024)" },
+     .{ .name = "TF_DSV41_ENGRAM_ASYNC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_TRACE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L39_PRUNE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

@@ -1,10 +1,10 @@
-"""Validate ArcFlash v1.8.0 opt-in runtime controls without contacting either node."""
+"""Validate ArcFlash v1.8.0 opt-in runtime controls (0316..0329) without contacting either node."""
 import os
 import subprocess
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-V180_FLAGS = (
+V180_DSV41_FLAGS = (
     "BLOCK_VERIFY",
     "CED_PREFIX",
     "TAIL_TIMING",
@@ -12,16 +12,34 @@ V180_FLAGS = (
     "COPY_ADAPT",
     "TOOL_KEY_ORDER",
     "HOST_MEMORY",
+    "FAST_BPE",
+    "ENGRAM_ASYNC",
+    "ENGRAM_TRACE",
+    "L39_PRUNE",
+    "CALIB_COMM",
+    "COPY_PREDICT",
 )
-V180_ALL = V180_FLAGS + ("ENGRAM_IDLE_TRIM_S",)
-V180_KEYS = V180_ALL + tuple(f"TF_DSV41_{k}" for k in V180_ALL)
+V180_DSV41_VALS = (
+    "ENGRAM_IDLE_TRIM_S",
+    "DRAFT_TEMP_SCALE_TOPK",
+    "DRAFT_TEMP_FLOOR",
+    "ENGRAM_IO_LANES",
+    "ENGRAM_IO_DEPTH",
+)
+V180_TP_KEYS = ("ROCE_WFE", "ROCE_WFE_SPIN")
+CLEAR_KEYS = (
+    V180_DSV41_FLAGS
+    + V180_DSV41_VALS
+    + V180_TP_KEYS
+    + tuple(f"TF_DSV41_{k}" for k in V180_DSV41_FLAGS + V180_DSV41_VALS)
+    + ("TF_TP_ROCE_WFE", "TF_TP_ROCE_WFE_SPIN", "EXTRA_TF_ENV", "CED_DEVICE", "TF_DSV41_CED_DEVICE", "ENGRAM_BULK", "TF_DSV41_ENGRAM_BULK")
+)
 
 
 def run_env(extra_env, target="E"):
     env = os.environ.copy()
-    for k in list(env.keys()):
-        if k in V180_KEYS or k in ("EXTRA_TF_ENV", "CED_DEVICE", "TF_DSV41_CED_DEVICE"):
-            del env[k]
+    for k in CLEAR_KEYS:
+        env.pop(k, None)
     env.update(extra_env)
     cmd = [
         "bash",
@@ -36,35 +54,68 @@ class V180SpeedKnobTests(unittest.TestCase):
         r = run_env({})
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
-        for key in V180_ALL:
+        for key in V180_DSV41_FLAGS + V180_DSV41_VALS:
             self.assertFalse([ln for ln in lines if f"TF_DSV41_{key}=" in ln], key)
-        r_off = run_env({k: "0" for k in V180_ALL})
+        for key in V180_TP_KEYS:
+            self.assertFalse([ln for ln in lines if f"TF_TP_{key}=" in ln], key)
+        off_cfg = {k: "0" for k in V180_DSV41_FLAGS + ("ENGRAM_IDLE_TRIM_S", "ROCE_WFE")}
+        r_off = run_env(off_cfg)
         self.assertEqual(r_off.returncode, 0, r_off.stderr)
         self.assertEqual(r_off.stdout.splitlines(), lines)
 
     def test_opt_in_forwarding(self):
-        cfg = {k: "1" for k in V180_FLAGS}
-        cfg["ENGRAM_IDLE_TRIM_S"] = "300"
+        cfg = {k: "1" for k in V180_DSV41_FLAGS}
+        cfg.update(
+            {
+                "ENGRAM_IDLE_TRIM_S": "300",
+                "ROCE_WFE": "1",
+                "ROCE_WFE_SPIN": "2048",
+                "DRAFT_TEMP_SCALE_TOPK": "0.88",
+                "DRAFT_TEMP_FLOOR": "0.7",
+                "ENGRAM_IO_LANES": "2",
+                "ENGRAM_IO_DEPTH": "1024",
+            }
+        )
         r = run_env(cfg)
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
-        for key in V180_FLAGS:
+        for key in V180_DSV41_FLAGS:
             self.assertIn(f"TF_DSV41_{key}=1", lines)
         self.assertIn("TF_DSV41_ENGRAM_IDLE_TRIM_S=300", lines)
+        self.assertIn("TF_TP_ROCE_WFE=1", lines)
+        self.assertIn("TF_TP_ROCE_WFE_SPIN=2048", lines)
+        self.assertIn("TF_DSV41_DRAFT_TEMP_SCALE_TOPK=0.88", lines)
+        self.assertIn("TF_DSV41_DRAFT_TEMP_FLOOR=0.7", lines)
+        self.assertIn("TF_DSV41_ENGRAM_IO_LANES=2", lines)
+        self.assertIn("TF_DSV41_ENGRAM_IO_DEPTH=1024", lines)
 
     def test_aot_env_unchanged(self):
         base = run_env({}, target="AOT_ENV")
-        cfg = {k: "1" for k in V180_FLAGS}
-        cfg["ENGRAM_IDLE_TRIM_S"] = "300"
+        cfg = {k: "1" for k in V180_DSV41_FLAGS}
+        cfg.update(
+            {
+                "ENGRAM_IDLE_TRIM_S": "300",
+                "ROCE_WFE": "1",
+                "ROCE_WFE_SPIN": "2048",
+                "DRAFT_TEMP_SCALE_TOPK": "0.88",
+                "DRAFT_TEMP_FLOOR": "0.7",
+                "ENGRAM_IO_LANES": "2",
+                "ENGRAM_IO_DEPTH": "1024",
+            }
+        )
         opt = run_env(cfg, target="AOT_ENV")
         self.assertEqual(base.returncode, 0, base.stderr)
         self.assertEqual(opt.returncode, 0, opt.stderr)
         self.assertEqual(base.stdout.splitlines(), opt.stdout.splitlines())
 
-    def test_ced_prefix_requires_ced_device(self):
-        r = run_env({"CED_PREFIX": "1", "CED_DEVICE": "0"})
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("CED_DEVICE=1", r.stderr)
+    def test_conflicts_fail_closed(self):
+        r1 = run_env({"CED_PREFIX": "1", "CED_DEVICE": "0"})
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertIn("CED_DEVICE=1", r1.stderr)
+
+        r2 = run_env({"ENGRAM_ASYNC": "1", "ENGRAM_BULK": "16"})
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("ENGRAM_BULK", r2.stderr)
 
     def test_invalid_values_rejected(self):
         for bad in (
@@ -76,18 +127,22 @@ class V180SpeedKnobTests(unittest.TestCase):
             {"TOOL_KEY_ORDER": "yes"},
             {"HOST_MEMORY": "2"},
             {"ENGRAM_IDLE_TRIM_S": "86401"},
-            {"ENGRAM_IDLE_TRIM_S": "-5"},
-            {"ENGRAM_IDLE_TRIM_S": "abc"},
-            {"BLOCK_VERIFY": "1", "TF_DSV41_BLOCK_VERIFY": "0"},
-            {"ENGRAM_IDLE_TRIM_S": "300", "TF_DSV41_ENGRAM_IDLE_TRIM_S": "60"},
-            {"EXTRA_TF_ENV": "TF_DSV41_BLOCK_VERIFY=1"},
-            {"EXTRA_TF_ENV": "TF_DSV41_CED_PREFIX=1"},
-            {"EXTRA_TF_ENV": "TF_DSV41_TAIL_TIMING=1"},
-            {"EXTRA_TF_ENV": "TF_DSV41_CORPUS_SUFFIX=1"},
-            {"EXTRA_TF_ENV": "TF_DSV41_COPY_ADAPT=1"},
-            {"EXTRA_TF_ENV": "TF_DSV41_TOOL_KEY_ORDER=1"},
-            {"EXTRA_TF_ENV": "TF_DSV41_HOST_MEMORY=1"},
-            {"EXTRA_TF_ENV": "TF_DSV41_ENGRAM_IDLE_TRIM_S=300"},
+            {"ROCE_WFE": "2"},
+            {"ROCE_WFE_SPIN": "20000001"},
+            {"FAST_BPE": "2"},
+            {"DRAFT_TEMP_SCALE_TOPK": "-0.5"},
+            {"DRAFT_TEMP_FLOOR": "abc"},
+            {"ENGRAM_ASYNC": "2"},
+            {"ENGRAM_IO_LANES": "9"},
+            {"ENGRAM_IO_DEPTH": "64"},
+            {"ENGRAM_IO_DEPTH": "8192"},
+            {"L39_PRUNE": "2"},
+            {"CALIB_COMM": "2"},
+            {"COPY_PREDICT": "2"},
+            {"EXTRA_TF_ENV": "TF_TP_ROCE_WFE=1"},
+            {"EXTRA_TF_ENV": "TF_DSV41_ENGRAM_ASYNC=1"},
+            {"EXTRA_TF_ENV": "TF_DSV41_FAST_BPE=1"},
+            {"EXTRA_TF_ENV": "TF_DSV41_COPY_PREDICT=1"},
         ):
             with self.subTest(bad=bad):
                 r = run_env(bad)

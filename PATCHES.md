@@ -279,7 +279,7 @@ For `IDX_ROWS` use a complete TP2 EXL3 backbone with `PARALLEL>=2 INDEX_BOUND=1`
 
 See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This series includes no `DRAFT_TREE` control.
 
-### v1.8.0 Speed, Cache & Grammar Additions (`0316..0322`, opt-in default `0` except `0319`)
+### v1.8.0 Speed, Cache & Grammar Additions (`0316..0329`, opt-in default `0` except `0319`)
 
 | Patch | Origin | Enable | Scope |
 |---|---|---|---|
@@ -290,8 +290,15 @@ See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This 
 | `0320-dsv41-copy-adapt.patch` | ArcFlash (clean-room) | `COPY_ADAPT=1` (`TF_DSV41_COPY_ADAPT=1`) | Guarded C1 greedy adaptive continuation for verified literal history copies (keep `LOOKUP_MAX_ROWS`/`MAX_ROWS` unset so `HYBRID_MAX_ROWS=64` applies; resets on mismatch; mixed/grammar/`T > 0` paths bypass). |
 | `0321-server-tool-key-order.patch` | ArcFlash (clean-room) | `TOOL_KEY_ORDER=1` (`TF_DSV41_TOOL_KEY_ORDER=1`) | Bounded per-process tool-call JSON key-order preservation cache (whole + streamed DSML IDs); restores original model key serialization order when client history reorders keys with identical values so long coding-agent KV prefixes stay warm. |
 | `0322-dsv41-engram-idle.patch` | ArcFlash (clean-room) | `HOST_MEMORY=1`, `ENGRAM_IDLE_TRIM_S=1..86400` | Opt-in local Linux `host_mem_available_bytes` detailed health field (`HOST_MEMORY=1`) and coordinated idle-turn best-effort Engram cache trim (`ENGRAM_IDLE_TRIM_S`, up to `~264 MiB/rank`, zero hot-path overhead). |
+| `0323-tp-roce-wfet.patch` | Mia `0183` (@zurih, inspired by @jcartu WARMIND MIT) | `ROCE_WFE=1`, `ROCE_WFE_SPIN=2048` | Opt-in Linux AArch64 `FEAT_WFxT` `WFET` doorbell parking on direct TP2/multi RoCE proxies (reduces idle CPU toward `~2%` while preserving CQ progress and link-idle checks). |
+| `0324-dsv41-fast-bpe.patch` | Mia `0178` | `FAST_BPE=1` (`TF_DSV41_FAST_BPE=1`) | Opt-in fast parallel DeepSeek-V4.1 BPE tokenizer scanner (falls back safely if tokenizer profile does not match). |
+| `0325-dsv41-proposal-temp.patch` | Mia `0186` | `DRAFT_TEMP_SCALE_TOPK`, `DRAFT_TEMP_FLOOR` | Opt-in regime-aware proposal-side temperature floor/scaling for `T > 0` DSpark drafts (target verification keeps output distribution exact). |
+| `0326-dsv41-engram-async.patch` | Mia `0190` (inspired by @aliasocracy / Hyperflare) | `ENGRAM_ASYNC=1`, `ENGRAM_IO_LANES=1..8`, `ENGRAM_IO_DEPTH=128..4096`, `ENGRAM_TRACE=0\|1` | Opt-in persistent parked multi-lane `io_uring` Engram worker pool with strict urgent-over-prefetch priority (conflicts fail-closed with `ENGRAM_BULK>0`; requires `io_uring`). |
+| `0327-dsv41-replay-l39.patch` | Mia `0171` | `L39_PRUNE=1` (`TF_DSV41_L39_PRUNE=1`) | Opt-in reuse-only Layer-39 CED decoder replay pruning (retains identical SWA ring stores and DSpark taps; full replay preserved when tracing). |
+| `0328-dsv41-calib-comm.patch` | Mia `0163` | `CALIB_COMM=1` (`TF_DSV41_CALIB_COMM=1`) | Opt-in comm-backend-keyed automatic CUDA calibration cache (`meta.comm` + `meta.shape.id`; explicit `CALIB_FILE` untouched). |
+| `0329-dsv41-copy-predict.patch` | Mia `0172`/`0188` | `COPY_PREDICT=1` (`TF_DSV41_COPY_PREDICT=1`) | Opt-in adaptive lone greedy OpenAI `prediction` copy widening within existing hybrid row caps (independent of `0320` `COPY_ADAPT`). |
 
-- **Audited and excluded:** [TensorFold #12644](https://github.com/ashhart/TensorFold/pull/12644) short-context indexer bypass and multi-row `hcPart` are already covered on CUDA by `SHORT_IDX_SKIP=1` (`IDX_IOTA`, `0` score passes at `end <= 512`) and `mhc_cuda.cu:336-460`; [Mia #382](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/382) `0.738 ms` peer skew is not caused by expert placement imbalance (TP=2 already splits every routed expert evenly `1152+1152` across all 40 layers).
+- **Audited and excluded:** [TensorFold #12644](https://github.com/ashhart/TensorFold/pull/12644) (`SHORT_IDX_SKIP=1` + `mhc_cuda.cu` already cover CUDA); [Mia #382](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/382) MoE repartitioning (TP=2 already splits every expert `1152+1152`); Mia `0184` (`KV_FP4`, lossy 4-bit KV); Mia `0177`/`0179` (`CED_FOLD`, new GEMM row shape + `SHORT_JOIN` excludes `REPLAY_RUNS`); Mia `0185` (`Q_DECAY`, missing compact-width scheduler); Mia `0168`/`0169`/`0173` (already covered by `0209`/`0285`/`0299`/`0313`); and Mia `0180`/`0187`/`0189` (external checkpoint-specific sidecars/trained stop model not shipped in repo).
 
 ---
 

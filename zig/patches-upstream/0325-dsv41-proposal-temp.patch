@@ -1,0 +1,187 @@
+Subject: [PATCH] ArcFlash 0325 Configure proposal-only top-k scale and temperature floor for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.0 a80ec72, patch 0186 by Neon. Sampled proposal parameters follow ArcFlash lane ownership and existing verifier accounting.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/src/families/deepseek_v41/draft/dspark.zig b/zig/src/families/deepseek_v41/draft/dspark.zig
+--- a/zig/src/families/deepseek_v41/draft/dspark.zig
++++ b/zig/src/families/deepseek_v41/draft/dspark.zig
+@@ -51,6 +51,36 @@
+ };
+
+ /// The chain kernel's per-slot parameters: (seed, POS0, top_k, sampled) and (T, top_p, min_p).
++pub const ProposalTemp = struct {
++    floor: f64 = 0,
++    topk: f64 = 0,
++
++    pub fn read() !ProposalTemp {
++        const env = @import("sys").environment;
++        return .{
++            .floor = try env.read(f64, "TF_DSV41_DRAFT_TEMP_FLOOR", 0),
++            .topk = try env.read(f64, "TF_DSV41_DRAFT_TEMP_SCALE_TOPK", 0),
++        };
++    }
++
++    /// Only the draft Ask changes. Both speculative and synchronous callers use this copy.
++    pub fn proposal(cfg: ProposalTemp, smp: ?Sampling, pos: u64, scale: f64) Params {
++        var params = Params.ofScaled(smp, pos, scale);
++        if (!params.sampled or (cfg.floor == 0 and cfg.topk == 0)) return params;
++        const t = draftTemperatureWith(smp.?.temperature, params.top_k, scale, cfg.topk, cfg.floor);
++        // The device may flush subnormals. Extreme overrides retain the original proposal.
++        if (t >= std.math.floatMin(f32) and t <= std.math.floatMax(f32)) params.temperature = t;
++        return params;
++    }
++};
++
++pub fn draftTemperatureWith(temp: f64, top_k: u32, base_scale: f64, topk_scale: f64, floor: f64) f64 {
++    const sc = if (top_k > 0 and top_k <= 64 and topk_scale > 0.0) topk_scale else base_scale;
++    const scaled = temp * sc;
++    if (floor > 0.0 and scaled < temp) return @min(temp, @max(floor, scaled));
++    return scaled;
++}
++
+ pub const Params = struct {
+     seed: u64 = 0,
+     pos0: u64,
+@@ -464,3 +494,32 @@
+     // Binary64 products 0.5 * 0.70 and 0.75 * 0.30, then their binary64 sum.
+     try std.testing.expectEqual(@as(u64, 0x3fe2666666666666), @as(u64, @bitCast(next)));
+ }
++
++test "mia-temp: preserve target and RNG, respect top-k, adaptation, floor and greedy" {
++    const t = std.testing;
++    const off: ProposalTemp = .{};
++    const on: ProposalTemp = .{ .floor = 0.7, .topk = 0.88 };
++    for ([_]f64{ 1.0e-200, 1.0e200 }) |v| {
++        const extreme: ProposalTemp = .{ .topk = v };
++        const sampled: Sampling = .{ .temperature = 0.75, .top_k = 32, .seed = 91, .top_p = 0.91, .min_p = 0.01 };
++        try t.expectEqualDeep(Params.ofScaled(sampled, 31, 0.8), extreme.proposal(sampled, 31, 0.8));
++    }
++    for ([_]u32{ 0, 1, 20, 64, 65, 1000 }) |k| {
++        for ([_]f64{ 0, 0.3, 0.7, 1, 1.5 }) |temp| {
++            const q: Sampling = .{ .temperature = temp, .top_k = k, .seed = 42, .top_p = 0.85, .min_p = 0.04 };
++            const target = Params.of(q, 33);
++            for ([_]f64{ 0, 0.7, 1, 1.2 }) |scale| {
++                const base = Params.ofScaled(q, 33, scale);
++                try t.expectEqualDeep(base, off.proposal(q, 33, scale));
++                var expected = base;
++                if (base.sampled) {
++                    const m = if (k >= 1 and k <= 64) temp * 0.88 else temp * scale;
++                    expected.temperature = @max(m, @min(temp, 0.7));
++                }
++                try t.expectEqualDeep(expected, on.proposal(q, 33, scale));
++                try t.expectEqualDeep(target, Params.of(q, 33));
++            }
++        }
++    }
++    try t.expectEqualDeep(Params.of(null, 1), on.proposal(null, 1, 1));
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -38,6 +38,7 @@
+     @memset(by_slot, null);
+     const draft_temp_scale = if (opts.draft_temp_scale != 1.0) opts.draft_temp_scale else try @import("dspark.zig").draftTempScale();
+     const draft_temp_adapt = opts.draft_temp_adapt or try @import("dspark.zig").draftTempAdapt();
++    const proposal_temp = try @import("dspark.zig").ProposalTemp.read();
+     if (draft_temp_scale != 1.0) std.log.info("dsv41 draft_temp_scale: {d:.3} (adapt={s}, 0 = greedy draft, 1 = unchanged)", .{ draft_temp_scale, if (draft_temp_adapt) "ema" else "static" });
+     const corpus_on = try @import("sys").environment.read(bool, "TF_DSV41_CORPUS_SUFFIX", false);
+     const Corpus = @import("corpus_suffix.zig").CorpusSuffix;
+@@ -47,10 +48,11 @@
+     const blocks: []@import("block_verify.zig").DraftBlock = if (use_bv) try gpa.alloc(@import("block_verify.zig").DraftBlock, opts.slots) else &.{};
+     errdefer if (blocks.len != 0) gpa.free(blocks);
+     for (blocks) |*block| block.* = .{};
+-    x.* = .{ .gpa = gpa, .corpus = corpus, .blocks = blocks, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
++    x.* = .{ .gpa = gpa, .corpus = corpus, .blocks = blocks, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt, .proposal_temp = proposal_temp };
+     x.policy.owner = x;
+     var spec_opts = opts.spec;
+     spec_opts.draft_temp_scale = draft_temp_scale;
++    spec_opts.proposal_temp = proposal_temp;
+     if (spec_opts.on) x.spec = try Spec.init(gpa, spec_opts, opts.slots, b, c);
+     if (opts.gap.bits() != 0) x.gap = .{ .set = opts.gap };
+     errdefer if (x.spec) |*sp| sp.deinit();
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -112,6 +112,7 @@
+     base: []f32,
+     draft_temp_scale: f64 = 1.0,
+     draft_temp_adapt: bool = false,
++    proposal_temp: dspark.ProposalTemp = .{},
+     /// the speculative pass (null: off)
+     spec: ?spec_mod.Spec = null,
+     /// TF_DSV41_GAP's counters (null: off, no clock read)
+@@ -631,7 +632,7 @@
+
+     /// The pass a request asks for: its pending token `anchor` at `at`, the keyed draft parameters there.
+     pub fn askOf(x: *const Lanes, st: *const St, r: be.DraftRequest, anchor: u32, at: u64) iface.Ask {
+-        return .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.ofScaled(r.stream.sampling, at, dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema)) };
++        return .{ .slot = st.slot, .anchor = anchor, .start = at, .params = x.proposal_temp.proposal(r.stream.sampling, at, dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema)) };
+     }
+
+     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+diff --git a/zig/src/families/deepseek_v41/draft/spec.zig b/zig/src/families/deepseek_v41/draft/spec.zig
+--- a/zig/src/families/deepseek_v41/draft/spec.zig
++++ b/zig/src/families/deepseek_v41/draft/spec.zig
+@@ -13,6 +13,7 @@
+     on: bool = false, // TF_DSV41_SPEC_DRAFT
+     nucleus: bool = false, // TF_DSV41_SPEC_NUCLEUS: rounds with top-p-without-top-k rows speculate too
+     draft_temp_scale: f64 = 1.0, // TF_DSV41_DRAFT_TEMP_SCALE: scale for draft proposal temperature
++    proposal_temp: dspark.ProposalTemp = .{},
+
+     pub fn fromEnv() !Settings {
+         return parse(env("TF_DSV41_SPEC_DRAFT"), env("TF_DSV41_SPEC_NUCLEUS"));
+@@ -199,7 +200,7 @@
+             if (!s.wanted(c.slot)) continue;
+             if (s.wins[c.slot] != null) continue; // one window a slot
+             const next = c.start + c.accepted + 1;
+-            const ask: iface.Ask = .{ .slot = c.slot, .anchor = c.bonus, .start = next, .params = dspark.Params.ofScaled(c.sampling, next, c.temp_scale orelse s.settings.draft_temp_scale) };
++            const ask: iface.Ask = .{ .slot = c.slot, .anchor = c.bonus, .start = next, .params = s.settings.proposal_temp.proposal(c.sampling, next, c.temp_scale orelse s.settings.draft_temp_scale) };
+             s.asks[s.n] = ask;
+             s.wins[c.slot] = .{ .start = c.start, .accepted = c.accepted, .ask = ask, .gen = s.gen[c.slot] };
+             s.n += 1;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,11 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 193, 101, 42, 70 }, counts);
++    try t.expectEqual([4]usize{ 193, 101, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "0.5", "1.25" }) |v| try check("TF_DSV41_DRAFT_TEMP_FLOOR", v, true);
++    for ([_][]const u8{ "-1", "inf", "nan" }) |v| try check("TF_DSV41_DRAFT_TEMP_FLOOR", v, false);
++    for ([_][]const u8{ "0", "0.5", "1.25" }) |v| try check("TF_DSV41_DRAFT_TEMP_SCALE_TOPK", v, true);
++    for ([_][]const u8{ "-1", "inf", "nan" }) |v| try check("TF_DSV41_DRAFT_TEMP_SCALE_TOPK", v, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_FAST_BPE", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_FAST_BPE", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_HOST_MEMORY", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -102,7 +102,14 @@
+     if (trim != 0) wire[0] ^= 1 << 22;
+     if (try env.read(bool, "TF_DSV41_HOST_MEMORY", false)) wire[0] ^= 1 << 23;
+     if (try env.read(bool, "TF_DSV41_FAST_BPE", false)) wire[0] ^= 1 << 24;
++    const temp_policy = try @import("draft/dspark.zig").ProposalTemp.read();
++    const proposal_temp = temp_policy.floor != 0 or temp_policy.topk != 0;
++    if (proposal_temp) wire[0] ^= 1 << 25;
+     try agree(plan, fitted.protocol(wire));
++    if (proposal_temp) try agree(plan, settingsWire(&trialRaw, 325, &.{
++        "TF_DSV41_DRAFT_TEMP_FLOOR",  "TF_DSV41_DRAFT_TEMP_SCALE_TOPK", "TF_DSV41_DRAFT_TEMP_SCALE", "TF_DSV41_DRAFT_TEMP_ADAPT",
++        "TF_DSV41_DRAFT_FULL_MARKOV", "TF_DSV41_BLOCK_VERIFY",          "TF_DSV41_DRAFT_TOPK",       "TF_DSV41_SPEC_DRAFT",
++    }));
+
+     if (trim != 0) try agree(plan, settingsWire(&trialRaw, 322, &.{ "TF_DSV41_ENGRAM_IDLE_TRIM_S", "TF_DSV41_ENGRAM_GATE", "TF_DSV41_ENGRAM_CACHE" }));
+
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -86,6 +86,8 @@
+     .{ .name = "TF_DSV41_HOST_MEMORY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_IDLE_TRIM_S", .scope = .dsv41, .kind = .u32, .min = 0, .max = 86400, .forms = "0..86400 (default 0)" },
+     .{ .name = "TF_DSV41_FAST_BPE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DRAFT_TEMP_FLOOR", .scope = .dsv41, .kind = .real, .forms = "a finite nonnegative proposal parameter (0 disables)" },
++    .{ .name = "TF_DSV41_DRAFT_TEMP_SCALE_TOPK", .scope = .dsv41, .kind = .real, .forms = "a finite nonnegative proposal parameter (0 disables)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

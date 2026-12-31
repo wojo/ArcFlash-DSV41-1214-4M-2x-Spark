@@ -132,7 +132,7 @@ PF_SEARCH_SPLIT="${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}"
 PF_ROUTER_SPLIT="${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}"
 ENGRAM_BULK="${ENGRAM_BULK:-${TF_DSV41_ENGRAM_BULK:-0}}"
 PF_IX="${PF_IX:-${TF_DSV41_PF_IX:-0}}"
-# ArcFlash v1.8.0 opt-in runtime trials (0316..0322, default 0/off; zero env emitted when off)
+# ArcFlash v1.8.0 opt-in runtime trials (0316..0329, default 0/off; zero env emitted when off)
 BLOCK_VERIFY="${BLOCK_VERIFY:-${TF_DSV41_BLOCK_VERIFY:-0}}"
 CED_PREFIX="${CED_PREFIX:-${TF_DSV41_CED_PREFIX:-0}}"
 TAIL_TIMING="${TAIL_TIMING:-${TF_DSV41_TAIL_TIMING:-0}}"
@@ -141,6 +141,18 @@ COPY_ADAPT="${COPY_ADAPT:-${TF_DSV41_COPY_ADAPT:-0}}"
 TOOL_KEY_ORDER="${TOOL_KEY_ORDER:-${TF_DSV41_TOOL_KEY_ORDER:-0}}"
 HOST_MEMORY="${HOST_MEMORY:-${TF_DSV41_HOST_MEMORY:-0}}"
 ENGRAM_IDLE_TRIM_S="${ENGRAM_IDLE_TRIM_S:-${TF_DSV41_ENGRAM_IDLE_TRIM_S:-0}}"
+ROCE_WFE="${ROCE_WFE:-${TF_TP_ROCE_WFE:-0}}"
+ROCE_WFE_SPIN="${ROCE_WFE_SPIN:-${TF_TP_ROCE_WFE_SPIN:-}}"
+FAST_BPE="${FAST_BPE:-${TF_DSV41_FAST_BPE:-0}}"
+DRAFT_TEMP_SCALE_TOPK="${DRAFT_TEMP_SCALE_TOPK:-${TF_DSV41_DRAFT_TEMP_SCALE_TOPK:-}}"
+DRAFT_TEMP_FLOOR="${DRAFT_TEMP_FLOOR:-${TF_DSV41_DRAFT_TEMP_FLOOR:-}}"
+ENGRAM_ASYNC="${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-0}}"
+ENGRAM_IO_LANES="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
+ENGRAM_IO_DEPTH="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
+ENGRAM_TRACE="${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-0}}"
+L39_PRUNE="${L39_PRUNE:-${TF_DSV41_L39_PRUNE:-0}}"
+CALIB_COMM="${CALIB_COMM:-${TF_DSV41_CALIB_COMM:-0}}"
+COPY_PREDICT="${COPY_PREDICT:-${TF_DSV41_COPY_PREDICT:-0}}"
 LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
 # Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
 _explicit_front_split="${FRONT_SPLIT-${TF_DSV41_FRONT_SPLIT-}}"
@@ -1545,11 +1557,36 @@ check_v171_knobs() {
 
 check_v180_knobs() {
   local extra key
-  for key in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX COPY_ADAPT TOOL_KEY_ORDER HOST_MEMORY; do
+  for key in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX COPY_ADAPT TOOL_KEY_ORDER HOST_MEMORY \
+             FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT; do
     local val="${!key}" tf="TF_DSV41_$key"
     [[ "$val" =~ ^[01]$ ]] || die "$key must be 0 or 1, not $val"
     [[ "${!tf:-$val}" == "$val" ]] || die "$key conflicts with $tf"
   done
+  [[ "$ROCE_WFE" =~ ^[01]$ ]] || die "ROCE_WFE must be 0 or 1, not $ROCE_WFE"
+  [[ "${TF_TP_ROCE_WFE:-$ROCE_WFE}" == "$ROCE_WFE" ]] || die "ROCE_WFE conflicts with TF_TP_ROCE_WFE"
+  if [[ -n "$ROCE_WFE_SPIN" ]]; then
+    [[ "$ROCE_WFE_SPIN" =~ ^[0-9]+$ ]] && (( ROCE_WFE_SPIN >= 0 && ROCE_WFE_SPIN <= 20000000 )) ||
+      die "ROCE_WFE_SPIN must be 0..20000000, not $ROCE_WFE_SPIN"
+    [[ "${TF_TP_ROCE_WFE_SPIN:-$ROCE_WFE_SPIN}" == "$ROCE_WFE_SPIN" ]] || die "ROCE_WFE_SPIN conflicts with TF_TP_ROCE_WFE_SPIN"
+  fi
+  for key in DRAFT_TEMP_SCALE_TOPK DRAFT_TEMP_FLOOR; do
+    local val="${!key}" tf="TF_DSV41_$key"
+    if [[ -n "$val" ]]; then
+      [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "$key must be a finite nonnegative number, not $val"
+      [[ "${!tf:-$val}" == "$val" ]] || die "$key conflicts with $tf"
+    fi
+  done
+  if [[ -n "$ENGRAM_IO_LANES" ]]; then
+    [[ "$ENGRAM_IO_LANES" =~ ^[1-8]$ ]] || die "ENGRAM_IO_LANES must be 1..8, not $ENGRAM_IO_LANES"
+    [[ "${TF_DSV41_ENGRAM_IO_LANES:-$ENGRAM_IO_LANES}" == "$ENGRAM_IO_LANES" ]] || die "ENGRAM_IO_LANES conflicts with TF_DSV41_ENGRAM_IO_LANES"
+  fi
+  if [[ -n "$ENGRAM_IO_DEPTH" ]]; then
+    [[ "$ENGRAM_IO_DEPTH" =~ ^[0-9]+$ ]] && (( ENGRAM_IO_DEPTH >= 128 && ENGRAM_IO_DEPTH <= 4096 )) ||
+      die "ENGRAM_IO_DEPTH must be 128..4096, not $ENGRAM_IO_DEPTH"
+    [[ "${TF_DSV41_ENGRAM_IO_DEPTH:-$ENGRAM_IO_DEPTH}" == "$ENGRAM_IO_DEPTH" ]] || die "ENGRAM_IO_DEPTH conflicts with TF_DSV41_ENGRAM_IO_DEPTH"
+  fi
+  [[ "$ENGRAM_ASYNC" == 0 || "${ENGRAM_BULK:-0}" == 0 ]] || die "ENGRAM_ASYNC=1 conflicts with ENGRAM_BULK=${ENGRAM_BULK}; set ENGRAM_BULK=0"
   [[ "$ENGRAM_IDLE_TRIM_S" =~ ^[0-9]+$ ]] && (( ENGRAM_IDLE_TRIM_S >= 0 && ENGRAM_IDLE_TRIM_S <= 86400 )) ||
     die "ENGRAM_IDLE_TRIM_S must be 0..86400, not $ENGRAM_IDLE_TRIM_S"
   [[ "${TF_DSV41_ENGRAM_IDLE_TRIM_S:-$ENGRAM_IDLE_TRIM_S}" == "$ENGRAM_IDLE_TRIM_S" ]] ||
@@ -1558,7 +1595,10 @@ check_v180_knobs() {
   for extra in ${EXTRA_TF_ENV:-}; do
     case "${extra%%=*}" in
       TF_DSV41_BLOCK_VERIFY|TF_DSV41_CED_PREFIX|TF_DSV41_TAIL_TIMING|TF_DSV41_CORPUS_SUFFIX|\
-      TF_DSV41_COPY_ADAPT|TF_DSV41_TOOL_KEY_ORDER|TF_DSV41_HOST_MEMORY|TF_DSV41_ENGRAM_IDLE_TRIM_S)
+      TF_DSV41_COPY_ADAPT|TF_DSV41_TOOL_KEY_ORDER|TF_DSV41_HOST_MEMORY|TF_DSV41_ENGRAM_IDLE_TRIM_S|\
+      TF_TP_ROCE_WFE|TF_TP_ROCE_WFE_SPIN|TF_DSV41_FAST_BPE|TF_DSV41_DRAFT_TEMP_SCALE_TOPK|\
+      TF_DSV41_DRAFT_TEMP_FLOOR|TF_DSV41_ENGRAM_ASYNC|TF_DSV41_ENGRAM_IO_LANES|TF_DSV41_ENGRAM_IO_DEPTH|\
+      TF_DSV41_ENGRAM_TRACE|TF_DSV41_L39_PRUNE|TF_DSV41_CALIB_COMM|TF_DSV41_COPY_PREDICT)
         die "Set ${extra%%=*} directly so both ranks validate it" ;;
     esac
   done
@@ -1964,10 +2004,17 @@ dsv41_engine_env() {
     [[ "$PF_ROUTER_SPLIT" == 0 ]] || _out+=("TF_DSV41_PF_ROUTER_SPLIT=$PF_ROUTER_SPLIT")
     [[ "$ENGRAM_BULK" == 0 ]] || _out+=("TF_DSV41_ENGRAM_BULK=$ENGRAM_BULK")
     [[ "$PF_IX" == 0 ]] || _out+=("TF_DSV41_PF_IX=$PF_IX")
-    for knob in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX COPY_ADAPT TOOL_KEY_ORDER HOST_MEMORY; do
+    for knob in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX COPY_ADAPT TOOL_KEY_ORDER HOST_MEMORY \
+                FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT; do
       [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=1")
     done
     [[ "$ENGRAM_IDLE_TRIM_S" == 0 ]] || _out+=("TF_DSV41_ENGRAM_IDLE_TRIM_S=$ENGRAM_IDLE_TRIM_S")
+    [[ "$ROCE_WFE" == 0 ]] || _out+=("TF_TP_ROCE_WFE=1")
+    [[ -z "$ROCE_WFE_SPIN" ]] || _out+=("TF_TP_ROCE_WFE_SPIN=$ROCE_WFE_SPIN")
+    [[ -z "$DRAFT_TEMP_SCALE_TOPK" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE_TOPK=$DRAFT_TEMP_SCALE_TOPK")
+    [[ -z "$DRAFT_TEMP_FLOOR" ]] || _out+=("TF_DSV41_DRAFT_TEMP_FLOOR=$DRAFT_TEMP_FLOOR")
+    [[ -z "$ENGRAM_IO_LANES" ]] || _out+=("TF_DSV41_ENGRAM_IO_LANES=$ENGRAM_IO_LANES")
+    [[ -z "$ENGRAM_IO_DEPTH" ]] || _out+=("TF_DSV41_ENGRAM_IO_DEPTH=$ENGRAM_IO_DEPTH")
   fi
   [[ "$CHOOSE" != par ]] || _out+=("TF_DSV41_CHOOSE=par")
   for knob in PACK12_L2PF_F C1_TEMPLATE_DRAFT VISION_CUT_IN DRAFT_TOPK PF_MHC_STORES; do

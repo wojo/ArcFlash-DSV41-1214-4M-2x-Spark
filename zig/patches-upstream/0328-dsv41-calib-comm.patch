@@ -1,0 +1,161 @@
+Subject: [PATCH] ArcFlash 0328 Scope automatic CUDA calibration tables by transport for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.0 a80ec72, patch 0163. Use the existing Shape.id and retain legacy filenames and metadata unless enabled.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -178,7 +178,7 @@
+     var path: ?[]u8 = null;
+     var db: [std.fs.max_path_bytes]u8 = undefined;
+     if (calib_env.dirOf(k, &db)) |d| {
+-        path = calib_env.store(gpa, io, d, want, got.costs, .{ .method = how, .seconds = secs, .kept = got.kept[0..got.rows], .tokens = ids.len }, std.Io.Clock.real.now(io).toSeconds()) catch |e| blk: {
++        path = calib_env.store(gpa, io, d, want, got.costs, .{ .method = how, .seconds = secs, .kept = got.kept[0..got.rows], .tokens = ids.len, .comm = if (want.id == 0) "" else @tagName(m.f.comm.kind()) }, std.Io.Clock.real.now(io).toSeconds()) catch |e| blk: {
+             if (!quiet) log.warn("calibration: the table was not stored in {s} ({t})", .{ d, e });
+             break :blk null;
+         };
+@@ -204,6 +204,7 @@
+ pub fn pricing(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, context: ?i64) !struct { costs: costs_mod.Costs, measured: bool } {
+     const knobs = calib_env.Knobs.fromEnv();
+     const want: calib_env.Shape = .{
++        .id = calib_env.commId(try @import("sys").environment.read(bool, "TF_DSV41_CALIB_COMM", false), dir, @tagName(m.f.comm.kind()), @import("sys").environment.rawText("TF_COMM_BACKEND")),
+         .slots = m.slots,
+         .world = m.f.comm.world(),
+         .dspark = m.pass != null,
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -32,6 +32,19 @@
+
+ /// `measure`: the engine must measure (defaults until it has); `measured`: this boot's own measurement.
+ pub const Source = enum { default, cached, measure, measured };
++
++/// Backend-aware identity for automatic CUDA calibration only. The parent already
++/// compares Shape.id during discovery and includes nonzero ids in zigName.
++pub fn commId(enabled: bool, dir: []const u8, actual: []const u8, requested: ?[]const u8) u64 {
++    if (!enabled) return 0;
++    var h = std.hash.Wyhash.init(0x41524330333238);
++    for ([_][]const u8{ "dsv41-arc-calib-comm-v1", dir, actual, requested orelse "" }) |field| {
++        h.update(field);
++        h.update("\x00");
++    }
++    const id = h.final();
++    return if (id != 0) id else 1;
++}
+
+ /// Whose measurement an entry is: the reference engine's (no "engine" key) or Zig's (`"engine": "zig"`).
+ pub const Engine = enum { python, zig };
+@@ -213,6 +226,7 @@
+
+ /// What a Zig measurement stores beside its table (meta: method, seconds; rank 0's kept rows).
+ pub const Record = struct {
++    comm: []const u8 = "",
+     method: measure_mod.Method,
+     seconds: f64,
+     /// rank 0's rows 1..16 as kept (the lower of sweep and recheck), ms
+@@ -251,7 +265,26 @@
+             .engine = "zig",
+         },
+     };
+-    const bytes = try std.json.Stringify.valueAlloc(gpa, doc, .{ .whitespace = .indent_1 });
++    // Preserve the legacy JSON and filenames when the owner opted out.
++    const bytes = if (rec.comm.len == 0)
++        try std.json.Stringify.valueAlloc(gpa, doc, .{ .whitespace = .indent_1 })
++    else
++        try std.json.Stringify.valueAlloc(gpa, .{
++            .verify = doc.verify,
++            .draft = doc.draft,
++            .slot = doc.slot,
++            .engine = doc.engine,
++            .meta = .{
++                .shape = want,
++                .time = time,
++                .method = doc.meta.method,
++                .seconds = rec.seconds,
++                .kept_rank0 = rec.kept,
++                .prompt_tokens = rec.tokens,
++                .engine = doc.engine,
++                .comm = rec.comm,
++            },
++        }, .{ .whitespace = .indent_1 });
+     defer gpa.free(bytes);
+     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = bytes });
+     errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+@@ -316,3 +349,41 @@
+     const t = std.mem.trim(u8, v orelse return null, " \t\r\n");
+     return if (t.len == 0) null else t;
+ }
++
++test "mia-calib: stored automatic tables isolate the backend and the pack, off keeps old files" {
++    const t = std.testing;
++    const a = t.allocator;
++    const io = t.io;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    var buf: [256]u8 = undefined;
++    const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++    var s: Shape = .{ .slots = 4, .world = 2, .dspark = true, .context = 1048576 };
++    var nb: [64]u8 = undefined;
++    const id = commId(true, "/model", "roce", "auto");
++    try t.expect(id != 0 and id != commId(true, "/model", "nccl", "auto"));
++    try t.expect(id != commId(true, "/other", "roce", "auto"));
++    try t.expect(id != commId(true, "/model", "roce", "roce"));
++    s.id = commId(false, "/model", "roce", "auto");
++    try t.expectEqualStrings("calib-zig-b9a7e0da099d4413.json", try zigName(&nb, s));
++    var c = try costs_mod.defaults(a, 16);
++    defer c.deinit(a);
++    const old = try store(a, io, root, s, c, .{ .method = .{}, .seconds = 1 }, 1);
++    defer a.free(old);
++    s.id = id;
++    try t.expect(try pickOf(a, io, root, s, .zig) == null);
++    const named = try store(a, io, root, s, c, .{ .method = .{}, .seconds = 2, .comm = "roce" }, 2);
++    defer a.free(named);
++    const hit = (try pickOf(a, io, root, s, .zig)).?;
++    defer a.free(hit);
++    try t.expectEqualStrings(named, hit);
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, named, a, .limited(1 << 20));
++    defer a.free(text);
++    try t.expect(std.mem.indexOf(u8, text, "\"comm\": \"roce\"") != null);
++    s.id = commId(true, "/model", "nccl", "auto");
++    try t.expect(try pickOf(a, io, root, s, .zig) == null);
++    s.id = 0;
++    const orig = (try pickOf(a, io, root, s, .zig)).?;
++    defer a.free(orig);
++    try t.expectEqualStrings(old, orig);
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 196, 103, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 197, 103, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CALIB_COMM", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_CALIB_COMM", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_L39_PRUNE", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_L39_PRUNE", raw, false);
+     try check("TF_DSV41_ENGRAM_IO_LANES", "0", false);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -112,6 +112,7 @@
+     if (async_engram) wire[0] ^= 1 << 26;
+     if (trace_engram) wire[0] ^= 1 << 27;
+     if (try env.read(bool, "TF_DSV41_L39_PRUNE", false)) wire[0] ^= 1 << 28;
++    if (try env.read(bool, "TF_DSV41_CALIB_COMM", false)) wire[0] ^= 1 << 29;
+     try agree(plan, fitted.protocol(wire));
+
+     if (async_engram) {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -93,6 +93,7 @@
+     .{ .name = "TF_DSV41_ENGRAM_ASYNC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_TRACE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L39_PRUNE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_CALIB_COMM", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

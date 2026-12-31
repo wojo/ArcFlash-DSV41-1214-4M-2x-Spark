@@ -1,0 +1,1004 @@
+Subject: [PATCH] ArcFlash 0326 Park priority io_uring readers between Engram batches for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.0 a80ec72, patch 0190 by zurih. Hyperflare design via aliasocracy, NVIDIA PR 1351 (Ted / Backroads4Me and el8) and recipes PR 839 (Aspect05). Rework ownership, recovery and demand promotion for ArcFlash.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/src/families/deepseek_v41/engram_async.zig b/zig/src/families/deepseek_v41/engram_async.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_async.zig
+@@ -0,0 +1,674 @@
++//! Adapted from Mia 0190, persistent priority lanes for packed Engram records.
++//! Only queue descriptors cross to the workers. The gate owns the pending map,
++//! ready records and buffers. A ring fault retains every possibly live owner.
++//! Hyperflare design credit and source provenance are in the patch header.
++const std = @import("std");
++const linux = std.os.linux;
++const quiet = @import("builtin").is_test;
++const engram_io = @import("engram_io.zig");
++const Rows = @import("engram_rows_linux.zig").Rows;
++const Batch = engram_io.Batch;
++const Table = engram_io.Table;
++
++pub const default_lanes: u32 = 1;
++pub const max_lanes: u32 = 8;
++pub const default_depth: u32 = 1024;
++pub const min_depth: u32 = 128;
++pub const max_depth: u32 = 4096;
++
++/// TF_DSV41_ENGRAM_ASYNC: 0 (default) | 1 (persistent parked io_uring worker lane(s)).
++pub fn asyncEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_ASYNC", false);
++}
++
++/// TF_DSV41_ENGRAM_TRACE: 0 (default) | 1 (log compact Engram async issue/wait telemetry).
++pub fn traceEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_TRACE", false);
++}
++
++/// TF_DSV41_ENGRAM_IO_LANES: worker lane count 1..8 (default 1).
++pub fn lanesEnv() !u32 {
++    const n = try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_IO_LANES", default_lanes);
++    return std.math.clamp(n, 1, max_lanes);
++}
++
++/// TF_DSV41_ENGRAM_IO_DEPTH: per-lane io_uring SQ depth, clamped to power-of-two in [128, 4096] (default 1024).
++pub fn depthEnv() !u32 {
++    const raw = try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_IO_DEPTH", default_depth);
++    const clamped = std.math.clamp(raw, min_depth, max_depth);
++    var p: u32 = min_depth;
++    while (p < clamped and p < max_depth) p *= 2;
++    return p;
++}
++
++/// Immutable per-read descriptor: contains zero pointers into movable containers (`Rows.batches` / `Table`).
++pub const WorkItem = struct {
++    bi: u32,
++    fd: linux.fd_t,
++    size: u64,
++    direct: bool,
++    buf_ptr: [*]u8,
++    buf_len: usize,
++    off: u64,
++
++    pub inline fn expected(w: WorkItem) u64 {
++        return @min(w.buf_len, w.size - w.off);
++    }
++};
++
++const Queue = struct {
++    items: std.ArrayList(WorkItem) = .empty,
++    head: usize = 0,
++
++    fn len(q: *const Queue) usize {
++        return q.items.items.len - q.head;
++    }
++
++    fn isEmpty(q: *const Queue) bool {
++        return q.head >= q.items.items.len;
++    }
++
++    fn pop(q: *Queue) ?WorkItem {
++        if (q.head >= q.items.items.len) return null;
++        const it = q.items.items[q.head];
++        q.head += 1;
++        if (q.head == q.items.items.len) {
++            q.items.clearRetainingCapacity();
++            q.head = 0;
++        }
++        return it;
++    }
++
++    // Reclaim a consumed prefix even if a steady stream keeps this queue nonempty.
++    fn compact(q: *Queue) void {
++        if (q.head == 0) return;
++        const live = q.items.items[q.head..];
++        std.mem.copyForwards(WorkItem, q.items.items[0..live.len], live);
++        q.items.items.len = live.len;
++        q.head = 0;
++    }
++    fn deinit(q: *Queue, gpa: std.mem.Allocator) void {
++        q.items.deinit(gpa);
++    }
++};
++
++pub const TraceStats = struct {
++    batches: u64 = 0,
++    urgent_batches: u64 = 0,
++    pref_batches: u64 = 0,
++    reads: u64 = 0,
++    issue_ns_sum: u64 = 0,
++    issue_ns_max: u64 = 0,
++    wait_ns_sum: u64 = 0,
++    wait_ns_max: u64 = 0,
++    max_in_flight: u32 = 0,
++};
++
++const Slot = struct {
++    active: bool = false,
++    gen: u48 = 0,
++    item: WorkItem = undefined,
++};
++
++const LaneCtx = struct {
++    rows: *Rows,
++    au: *AsyncUring,
++    lane_id: u32,
++    reader_mask: ?linux.cpu_set_t = null,
++    ring: linux.IoUring,
++    depth: u32,
++    slots: []Slot,
++    free_stack: []u16,
++    free_top: usize,
++};
++
++pub const AsyncUring = struct {
++    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++    work: std.c.pthread_cond_t = .{},
++    done: std.c.pthread_cond_t = .{},
++    urgent_q: Queue = .{},
++    pref_q: Queue = .{},
++    stop: bool = false,
++    joined: bool = false,
++    fatal: bool = false,
++    trace: bool = false,
++    lanes: []LaneCtx = &.{},
++    threads: []std.Thread = &.{},
++    stats: TraceStats = .{},
++
++    // Called while holding mu. A prefetch burst never uses reserved demand slots.
++    fn dispatch(au: *AsyncUring, out: []WorkItem, limit: u32, used: u32) usize {
++        if (au.fatal or used >= limit) return 0;
++        const reserve = @min(@as(u32, 64), limit / 4);
++        const urgent = !au.urgent_q.isEmpty();
++        const q = if (urgent) &au.urgent_q else &au.pref_q;
++        const cap = if (urgent) limit - used else @min(64, (limit - reserve) -| used);
++        const n = @min(cap, q.len(), out.len);
++        for (out[0..n]) |*it| it.* = q.pop().?;
++        return n;
++    }
++
++    pub fn lock(au: *AsyncUring) void {
++        _ = std.c.pthread_mutex_lock(&au.mu);
++    }
++
++    pub fn unlock(au: *AsyncUring) void {
++        _ = std.c.pthread_mutex_unlock(&au.mu);
++    }
++
++    /// Promote queued prefetches that have become demand, without changing
++    /// the ownership of already dispatched slots. Caller holds the queue lock.
++    fn promote(au: *AsyncUring, a: std.mem.Allocator, demand: []const u32) !void {
++        const pref = &au.pref_q;
++        const high = &au.urgent_q;
++        if (demand.len == 0 or pref.isEmpty()) return;
++        var count: usize = 0;
++        for (pref.items.items[pref.head..]) |item| count += @intFromBool(std.mem.indexOfScalar(u32, demand, item.bi) != null);
++        if (count == 0) return;
++        high.compact();
++        try high.items.ensureUnusedCapacity(a, count);
++        var keep = pref.head;
++        for (pref.items.items[pref.head..]) |item| {
++            if (std.mem.indexOfScalar(u32, demand, item.bi) != null) {
++                high.items.appendAssumeCapacity(item);
++            } else {
++                pref.items.items[keep] = item;
++                keep += 1;
++            }
++        }
++        pref.items.items.len = keep;
++        _ = std.c.pthread_cond_broadcast(&au.work);
++    }
++
++    pub fn markFatal(au: *AsyncUring) void {
++        au.lock();
++        au.fatal = true;
++        au.unlock();
++        _ = std.c.pthread_cond_broadcast(&au.work);
++        _ = std.c.pthread_cond_broadcast(&au.done);
++    }
++
++    pub fn start(r: *Rows, n_lanes: u32, req_depth: u32, trace: bool) !*AsyncUring {
++        const mask = try @import("engram_cpu.zig").readerMask();
++        const lanes_n = std.math.clamp(n_lanes, 1, max_lanes);
++        const depth_req = std.math.clamp(req_depth, min_depth, max_depth);
++        const gpa = r.gpa;
++
++        const au = try gpa.create(AsyncUring);
++        errdefer gpa.destroy(au);
++        au.* = .{ .trace = trace };
++
++        const lanes = try gpa.alloc(LaneCtx, lanes_n);
++        errdefer gpa.free(lanes);
++        const threads = try gpa.alloc(std.Thread, lanes_n);
++        errdefer gpa.free(threads);
++
++        var rings_made: usize = 0;
++        errdefer {
++            for (lanes[0..rings_made]) |*lc| {
++                lc.ring.deinit();
++                gpa.free(lc.slots);
++                gpa.free(lc.free_stack);
++            }
++        }
++
++        for (lanes, 0..) |*lc, i| {
++            var depth: u32 = depth_req;
++            var ring: linux.IoUring = undefined;
++            var ok = false;
++            while (depth >= min_depth) {
++                if (linux.IoUring.init(@intCast(depth), 0)) |g| {
++                    ring = g;
++                    ok = true;
++                    break;
++                } else |_| {
++                    if (depth == min_depth) break;
++                    depth /= 2;
++                }
++            }
++            if (!ok) return error.PermissionDenied;
++            errdefer ring.deinit();
++
++            const slots = try gpa.alloc(Slot, depth);
++            errdefer gpa.free(slots);
++            @memset(slots, .{});
++            const free_stack = try gpa.alloc(u16, depth);
++            errdefer gpa.free(free_stack);
++            for (free_stack, 0..) |*s, idx| s.* = @intCast(depth - 1 - idx);
++
++            lc.* = .{
++                .rows = r,
++                .au = au,
++                .lane_id = @intCast(i),
++                .reader_mask = mask,
++                .ring = ring,
++                .depth = depth,
++                .slots = slots,
++                .free_stack = free_stack,
++                .free_top = depth,
++            };
++            rings_made += 1;
++        }
++
++        au.lanes = lanes;
++        au.threads = threads;
++
++        var threads_made: usize = 0;
++        errdefer {
++            au.lock();
++            au.stop = true;
++            au.unlock();
++            _ = std.c.pthread_cond_broadcast(&au.work);
++            for (threads[0..threads_made]) |t| t.join();
++        }
++        for (threads, 0..) |*th, i| {
++            th.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, laneMain, .{&lanes[i]});
++            threads_made += 1;
++        }
++        return au;
++    }
++
++    pub fn stopAndDeinit(au: *AsyncUring, gpa: std.mem.Allocator) !void {
++        au.lock();
++        au.stop = true;
++        const st = au.stats;
++        const do_log = au.trace and st.batches > 0 and !quiet;
++        au.unlock();
++        _ = std.c.pthread_cond_broadcast(&au.work);
++        _ = std.c.pthread_cond_broadcast(&au.done);
++        if (!au.joined) for (au.threads) |thread| thread.join();
++        au.joined = true;
++        if (au.fatal) return error.EngramReadFailed;
++        if (do_log) {
++            std.log.scoped(.dsv41).info(
++                "engram async summary: lanes={d} batches={d} (urgent={d} pref={d}) reads={d} issue_avg={d}us issue_max={d}us wait_avg={d}us wait_max={d}us max_inflight={d}",
++                .{
++                    au.lanes.len,
++                    st.batches,
++                    st.urgent_batches,
++                    st.pref_batches,
++                    st.reads,
++                    st.issue_ns_sum / @max(@as(u64, 1), st.batches) / 1000,
++                    st.issue_ns_max / 1000,
++                    st.wait_ns_sum / @max(@as(u64, 1), st.batches) / 1000,
++                    st.wait_ns_max / 1000,
++                    st.max_in_flight,
++                },
++            );
++        }
++        for (au.lanes) |*lc| {
++            lc.ring.deinit();
++            gpa.free(lc.slots);
++            gpa.free(lc.free_stack);
++        }
++        gpa.free(au.lanes);
++        gpa.free(au.threads);
++        au.urgent_q.deinit(gpa);
++        au.pref_q.deinit(gpa);
++        gpa.destroy(au);
++    }
++
++    /// Enqueues all extents of `b` under `au.mu` and returns immediately (engine thread never calls io_uring_enter).
++    pub fn enqueue(au: *AsyncUring, r: *Rows, t: *const Table, b: Batch, urgent: bool) !u32 {
++        const t0 = engram_io.nowNs();
++        const n = b.ext.len;
++        if (n > std.math.maxInt(u32)) return error.EngramReadFailed;
++        au.lock();
++        errdefer au.unlock();
++
++        if (au.fatal or au.stop) return error.EngramReadFailed;
++        const q = if (urgent) &au.urgent_q else &au.pref_q;
++        q.compact();
++        try q.items.ensureUnusedCapacity(r.gpa, n);
++        const bi = try r.slotFor(b);
++        const bp = &r.batches.items[bi];
++        bp.left = @intCast(n);
++        r.stats.reads += n;
++
++        for (bp.ext) |e| {
++            r.stats.bytes += e.len;
++            q.items.appendAssumeCapacity(.{
++                .bi = bi,
++                .fd = t.fd,
++                .size = t.size,
++                .direct = t.direct,
++                .buf_ptr = bp.buf.ptr + e.at,
++                .buf_len = @intCast(e.len),
++                .off = e.off,
++            });
++        }
++        const dt = engram_io.nowNs() -| t0;
++        au.stats.batches += 1;
++        if (urgent) au.stats.urgent_batches += 1 else au.stats.pref_batches += 1;
++        au.stats.reads += n;
++        au.stats.issue_ns_sum += dt;
++        if (dt > au.stats.issue_ns_max) au.stats.issue_ns_max = dt;
++        const should_log = au.trace and !quiet and (au.stats.batches % 64 == 0);
++        const st_snap = au.stats;
++        au.unlock();
++
++        if (n > 0) _ = std.c.pthread_cond_broadcast(&au.work);
++        if (should_log) {
++            std.log.scoped(.dsv41).info(
++                "engram async: batches={d} reads={d} issue_avg={d}us issue_max={d}us wait_avg={d}us wait_max={d}us max_inflight={d}",
++                .{
++                    st_snap.batches,
++                    st_snap.reads,
++                    st_snap.issue_ns_sum / @max(@as(u64, 1), st_snap.batches) / 1000,
++                    st_snap.issue_ns_max / 1000,
++                    st_snap.wait_ns_sum / @max(@as(u64, 1), st_snap.batches) / 1000,
++                    st_snap.wait_ns_max / 1000,
++                    st_snap.max_in_flight,
++                },
++            );
++        }
++        return bi;
++    }
++
++    /// Waits for batch `bi` to complete, bounded by `r.reap_ns`.
++    pub fn waitBatch(au: *AsyncUring, r: *Rows, bi: u32, check_failed: bool, demand: []const u32) !void {
++        const t0 = engram_io.nowNs();
++        const timeout_ns = r.reap_ns;
++        const deadline_mono = t0 +| timeout_ns;
++
++        au.lock();
++        defer au.unlock();
++        if (au.fatal) return error.EngramReadFailed;
++        try au.promote(r.gpa, demand);
++        while (r.batches.items[bi].left > 0) {
++            if (au.fatal) {
++                r.batches.items[bi].failed = true;
++                return error.EngramReadFailed;
++            }
++            const now = engram_io.nowNs();
++            if (now >= deadline_mono) {
++                au.fatal = true;
++                r.batches.items[bi].failed = true;
++                au.unlock();
++                _ = std.c.pthread_cond_broadcast(&au.work);
++                _ = std.c.pthread_cond_broadcast(&au.done);
++                au.lock();
++                if (!quiet) std.log.scoped(.dsv41).err(
++                    "engram async: batch {d} timed out after {d} s with {d} reads pending",
++                    .{ bi, timeout_ns / std.time.ns_per_s, r.batches.items[bi].left },
++                );
++                return error.EngramReadFailed;
++            }
++            const rem = @min(deadline_mono - now, 250 * std.time.ns_per_ms);
++            var rt: std.c.timespec = undefined;
++            if (std.c.clock_gettime(.REALTIME, &rt) != 0) return error.EngramReadFailed;
++            const total_nsec: i64 = @as(i64, @intCast(rt.nsec)) + @as(i64, @intCast(rem));
++            rt.sec += @divTrunc(total_nsec, std.time.ns_per_s);
++            rt.nsec = @mod(total_nsec, std.time.ns_per_s);
++            _ = std.c.pthread_cond_timedwait(&au.done, &au.mu, &rt);
++        }
++        const dt = engram_io.nowNs() -| t0;
++        au.stats.wait_ns_sum += dt;
++        if (dt > au.stats.wait_ns_max) au.stats.wait_ns_max = dt;
++        if (au.fatal or (check_failed and r.batches.items[bi].failed)) return error.EngramReadFailed;
++    }
++};
++
++const DoneNote = struct { bi: u32, failed: bool };
++
++fn laneMain(lc: *LaneCtx) void {
++    if (lc.reader_mask) |mask| linux.sched_setaffinity(0, &mask) catch {};
++    const au = lc.au;
++    const r = lc.rows;
++    const g = &lc.ring;
++    const depth = lc.depth;
++    // Cap per-lane in-flight ops to ring depth (at most 1024), reserving 25% (up to 64) for urgent demand reads.
++    const max_in_flight: u32 = @min(depth, 1024);
++    const urgent_reserve: u32 = @min(@as(u32, 64), max_in_flight / 4);
++
++    var in_flight: u32 = 0;
++    var gen_seq: u48 = 1;
++    var last_progress_ns: u64 = engram_io.nowNs();
++    var cqes: [64]linux.io_uring_cqe = undefined;
++    var done_buf: [64]DoneNote = undefined;
++    var popped: [128]WorkItem = undefined;
++
++    while (true) {
++
++        // 1. Pop ready work under lock (or park cleanly if idle).
++        var pop_n: usize = 0;
++        var has_more_work = false;
++        const was_idle = (in_flight == 0);
++        au.lock();
++        while (in_flight == 0 and au.urgent_q.isEmpty() and au.pref_q.isEmpty() and !au.stop and !au.fatal) {
++            _ = std.c.pthread_cond_wait(&au.work, &au.mu);
++        }
++        if ((au.fatal and in_flight == 0) or (in_flight == 0 and au.urgent_q.isEmpty() and au.pref_q.isEmpty() and au.stop)) {
++            au.unlock();
++            return;
++        }
++        if (was_idle) last_progress_ns = engram_io.nowNs();
++        if (in_flight > au.stats.max_in_flight) au.stats.max_in_flight = in_flight;
++
++        pop_n = au.dispatch(&popped, max_in_flight, in_flight);
++        const next_in_flight: usize = @as(usize, in_flight) + pop_n;
++        const fatal_now = au.fatal;
++        has_more_work = !fatal_now and ((!au.urgent_q.isEmpty() and next_in_flight < max_in_flight) or
++            (!au.pref_q.isEmpty() and next_in_flight < max_in_flight - urgent_reserve));
++        au.unlock();
++
++        if (fatal_now and in_flight > 0) {
++            // Drain any already-submitted reads briefly without spinning; exit on stall deadline.
++            _ = reapNonBlocking(g, lc, r, au, &in_flight, &cqes, &done_buf, &last_progress_ns);
++            if (in_flight > 0) {
++                engram_io.waitRing(g, 1, 5 * std.time.ns_per_ms) catch {};
++                _ = reapNonBlocking(g, lc, r, au, &in_flight, &cqes, &done_buf, &last_progress_ns);
++                if (engram_io.nowNs() -| last_progress_ns >= r.reap_ns) return;
++            }
++            continue;
++        }
++
++        // 2. Prepare SQEs for popped items into lane-owned fixed slots and submit.
++        var queued_now: u32 = 0;
++        var submit_failed = false;
++        for (popped[0..pop_n]) |it| {
++            if (submit_failed) {
++                applyDone(r, au, &.{.{ .bi = it.bi, .failed = true }});
++                continue;
++            }
++            std.debug.assert(lc.free_top > 0);
++            lc.free_top -= 1;
++            const slot_idx = lc.free_stack[lc.free_top];
++            const gen = gen_seq;
++            gen_seq +%= 1;
++            if (gen_seq == 0) gen_seq = 1;
++            lc.slots[slot_idx] = .{ .active = true, .gen = gen, .item = it };
++            const tag: u64 = (@as(u64, gen) << 16) | @as(u64, slot_idx);
++            const buf_slice = it.buf_ptr[0..it.buf_len];
++            _ = g.read(tag, it.fd, .{ .buffer = buf_slice }, it.off) catch blk: {
++                // SQ temporarily full: submit and reap before retrying.
++                if (!submitAll(g, lc, r, au, &in_flight, &cqes, &done_buf, &last_progress_ns)) {
++                    submit_failed = true;
++                    lc.slots[slot_idx].active = false;
++                    lc.free_stack[lc.free_top] = slot_idx;
++                    lc.free_top += 1;
++                    applyDone(r, au, &.{.{ .bi = it.bi, .failed = true }});
++                    continue;
++                }
++                break :blk g.read(tag, it.fd, .{ .buffer = buf_slice }, it.off) catch {
++                    submit_failed = true;
++                    au.markFatal();
++                    lc.slots[slot_idx].active = false;
++                    lc.free_stack[lc.free_top] = slot_idx;
++                    lc.free_top += 1;
++                    applyDone(r, au, &.{.{ .bi = it.bi, .failed = true }});
++                    continue;
++                };
++            };
++            in_flight += 1;
++            queued_now += 1;
++        }
++
++        if (queued_now > 0 and !submit_failed) {
++            // The progress clock follows completions, never a refill of a stalled ring.
++            _ = submitAll(g, lc, r, au, &in_flight, &cqes, &done_buf, &last_progress_ns);
++        }
++
++        // 3. Reap any ready CQEs; if no submission capacity/work remains and reads are in flight, wait briefly for >=1 CQE.
++        const reaped = reapNonBlocking(g, lc, r, au, &in_flight, &cqes, &done_buf, &last_progress_ns);
++        if (reaped == 0 and in_flight > 0 and !has_more_work) {
++            // Short 5 ms slice so urgent demand reads or shutdown are noticed quickly without busy-spinning.
++            engram_io.waitRing(g, 1, 5 * std.time.ns_per_ms) catch {};
++            _ = reapNonBlocking(g, lc, r, au, &in_flight, &cqes, &done_buf, &last_progress_ns);
++        }
++        // Independent monotonic stall check (catches saturated stalled lanes regardless of waitRing/has_more_work).
++        if (in_flight > 0 and engram_io.nowNs() -| last_progress_ns >= r.reap_ns) {
++            au.markFatal();
++            if (!quiet) std.log.scoped(.dsv41).err(
++                "engram async lane {d}: io_uring stalled past timeout with {d} reads in flight",
++                .{ lc.lane_id, in_flight },
++            );
++            return;
++        }
++    }
++}
++
++fn submitAll(
++    g: *linux.IoUring,
++    lc: *LaneCtx,
++    r: *Rows,
++    au: *AsyncUring,
++    in_flight: *u32,
++    cqes: *[64]linux.io_uring_cqe,
++    done_buf: *[64]DoneNote,
++    last_progress_ns: *u64,
++) bool {
++    const t0 = engram_io.nowNs();
++    const timeout_ns = r.reap_ns;
++    var backoff_ns: u64 = 50 * std.time.ns_per_us;
++    while (g.sq_ready() > 0) {
++        const sub = g.submit() catch |err| switch (err) {
++            error.SystemResources, error.CompletionQueueOvercommitted => 0,
++            else => {
++                au.markFatal();
++                return false;
++            },
++        };
++        if (sub > 0) {
++            backoff_ns = 50 * std.time.ns_per_us;
++            continue;
++        }
++        _ = reapNonBlocking(g, lc, r, au, in_flight, cqes, done_buf, last_progress_ns);
++        if (engram_io.nowNs() -| t0 >= timeout_ns) {
++            au.markFatal();
++            return false;
++        }
++        const ts: linux.timespec = .{ .sec = 0, .nsec = @intCast(backoff_ns) };
++        _ = linux.nanosleep(&ts, null);
++        backoff_ns = @min(backoff_ns * 2, 500 * std.time.ns_per_us);
++    }
++    return true;
++}
++
++fn validCompletion(slots: []const Slot, at: usize, gen: u48) bool {
++    return at < slots.len and slots[at].active and gen != 0 and slots[at].gen == gen;
++}
++
++fn reapNonBlocking(
++    g: *linux.IoUring,
++    lc: *LaneCtx,
++    r: *Rows,
++    au: *AsyncUring,
++    in_flight: *u32,
++    cqes: *[64]linux.io_uring_cqe,
++    done_buf: *[64]DoneNote,
++    last_progress_ns: *u64,
++) u32 {
++    var total_reaped: u32 = 0;
++    var saw_invalid = false;
++    while (true) {
++        const n = g.copy_cqes(cqes, 0) catch {
++            au.markFatal();
++            return total_reaped;
++        };
++        if (n == 0) break;
++        last_progress_ns.* = engram_io.nowNs();
++        var dn: usize = 0;
++        for (cqes[0..n]) |c| {
++            const slot_idx: usize = @intCast(c.user_data & 0xFFFF);
++            const gen: u48 = @intCast(c.user_data >> 16);
++            if (!validCompletion(lc.slots, slot_idx, gen)) {
++                saw_invalid = true;
++                continue;
++            }
++            const item = lc.slots[slot_idx].item;
++            lc.slots[slot_idx].active = false;
++            lc.free_stack[lc.free_top] = @intCast(slot_idx);
++            lc.free_top += 1;
++            in_flight.* -= 1;
++
++            const ok = c.res >= 0 and @as(u64, @intCast(c.res)) >= item.expected();
++            if (!item.direct) {
++                _ = linux.fadvise(item.fd, @intCast(item.off), @intCast(item.buf_len), linux.POSIX_FADV.DONTNEED);
++            }
++            done_buf[dn] = .{ .bi = item.bi, .failed = !ok };
++            dn += 1;
++        }
++        applyDone(r, au, done_buf[0..dn]);
++        total_reaped += n;
++        if (saw_invalid) {
++            au.markFatal();
++            return total_reaped;
++        }
++        if (n < cqes.len) break;
++    }
++    return total_reaped;
++}
++
++fn applyDone(r: *Rows, au: *AsyncUring, notes: []const DoneNote) void {
++    if (notes.len == 0) return;
++    var any_zero = false;
++    au.lock();
++    for (notes) |d| {
++        const bp = &r.batches.items[d.bi];
++        if (d.failed) bp.failed = true;
++        if (bp.left > 0) bp.left -= 1;
++        if (bp.left == 0) any_zero = true;
++    }
++    au.unlock();
++    if (any_zero) _ = std.c.pthread_cond_broadcast(&au.done);
++}
++
++test "mia-async: priority reserves, burst limits and consuming promotion" {
++    const a = std.testing.allocator;
++    var engine: AsyncUring = .{};
++    defer engine.urgent_q.deinit(a);
++    defer engine.pref_q.deinit(a);
++    var out: [128]WorkItem = undefined;
++    const job: WorkItem = .{ .bi = 1, .fd = -1, .size = 517, .off = 512, .direct = true, .buf_ptr = undefined, .buf_len = 512 };
++    try std.testing.expectEqual(@as(u64, 5), job.expected());
++    for (0..140) |i| {
++        var it = job;
++        if (i == 81 or i == 134) it.bi = 4;
++        try engine.pref_q.items.append(a, it);
++    }
++    try std.testing.expectEqual(@as(usize, 64), engine.dispatch(&out, 128, 0));
++    try std.testing.expectEqual(@as(usize, 0), engine.dispatch(&out, 128, 96));
++    try engine.urgent_q.items.append(a, job);
++    try engine.promote(a, &.{ 4, 8 });
++    try std.testing.expectEqual(@as(usize, 3), engine.dispatch(&out, 128, 96));
++    try std.testing.expectEqual(@as(u32, 1), out[0].bi);
++    try std.testing.expectEqual(@as(u32, 4), out[1].bi);
++    try std.testing.expectEqual(@as(u32, 4), out[2].bi);
++    engine.pref_q.compact();
++    try std.testing.expectEqual(@as(usize, 74), engine.pref_q.len());
++    for (engine.pref_q.items.items) |w| try std.testing.expectEqual(@as(u32, 1), w.bi);
++    try std.testing.expectEqual(@as(usize, 1), engine.dispatch(&out, 128, 95));
++    engine.fatal = true;
++    try std.testing.expectEqual(@as(usize, 0), engine.dispatch(&out, 128, 0));
++    try std.testing.expectEqual(@as(usize, 73), engine.pref_q.len());
++}
++test "mia-async: stale, duplicate, zero and out-of-range completions are rejected" {
++    var slots = [_]Slot{.{ .gen = 8, .active = true }};
++    try std.testing.expect(!validCompletion(&slots, 0, 7));
++    try std.testing.expect(!validCompletion(&slots, 0, 0));
++    try std.testing.expect(!validCompletion(&slots, 1, 8));
++    try std.testing.expect(validCompletion(&slots, 0, 8));
++    slots[0].active = false;
++    try std.testing.expect(!validCompletion(&slots, 0, 8));
++}
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -161,6 +161,7 @@
+
+ /// Native AIO in place of io_uring or the pool (tests, the probe): every read async through one context.
+ pub fn startAio(r: *Rows) !void {
++    if (@hasField(Rows, "async_uring") and r.async_uring != null) return error.EngramPool;
+     if (r.ring) |*g| g.deinit();
+     r.ring = null;
+     r.stopPool();
+@@ -169,6 +170,7 @@
+
+ /// The reader threads (no io_uring): `n` workers waiting for extents.
+ pub fn startPool(r: *Rows, n: u32) !void {
++    if (@hasField(Rows, "async_uring") and r.async_uring != null) return error.EngramPool;
+     if (r.ring != null) return error.EngramPool;
+     return spawnPool(r, n, 0, worker);
+ }
+@@ -248,6 +250,7 @@
+ pub const bulk_min = 512;
+
+ pub fn startBulk(r: *Rows, n: u32, min: usize) !void {
++    if (@hasField(Rows, "async_uring") and r.async_uring != null) return error.EngramPool;
+     if (r.ring == null or r.aio != null or min == 0 or n > 64) return error.EngramPool;
+     return spawnPool(r, n, min, bulkWorker);
+ }
+@@ -419,6 +422,15 @@
+
+ /// Recover failed destinations before callers classify cached/pending ids or remember reusable batch indices.
+ pub fn recover(r: anytype) !void {
++    if (@hasField(@TypeOf(r.*), "async_uring")) if (r.async_uring) |au| {
++        au.lock();
++        defer au.unlock();
++        if (au.fatal or au.stop) return error.EngramReadFailed;
++        for (r.batches.items, 0..) |*b, i| if (b.in_use and b.failed and b.left == 0) {
++            discard(r, @intCast(i));
++        };
++        return;
++    };
+     // A previously failed drain still owns its destinations and map entries until completion.
+     if (r.pool) |p| {
+         if (p.bulk_min == 0) return;
+@@ -435,7 +447,7 @@
+
+ /// A batch for sorted unique `rows` of table `ti`, its extents submitted; `urgent`: runs before queued read-ahead.
+ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+-    try recover(r);
++    if (!@hasField(@TypeOf(r.*), "async_uring") or r.async_uring == null) try recover(r);
+     const t = &r.tables[ti];
+     const gpa = r.gpa;
+     var ext: std.ArrayList(Extent) = .empty;
+@@ -481,6 +493,14 @@
+     errdefer if (!published) gpa.free(extents);
+     const b: Batch = .{ .table = ti, .rows = owned, .ext = extents, .buf = buf, .left = 0 };
+     try t.map.ensureUnusedCapacity(gpa, @intCast(owned.len));
++    if (@hasField(@TypeOf(r.*), "async_uring")) if (r.async_uring) |au| {
++        // Everything that can allocate comes before publication. Completion
++        // only updates counters. The pending map stays single writer.
++        const bi = try au.enqueue(r, t, b, urgent);
++        published = true;
++        for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
++        return bi;
++    };
+     if (pooled) {
+         const p = r.pool.?;
+         // the batch's slot and its extents queued under the pool's lock (a worker settles batches.items[bi])
+@@ -696,6 +716,10 @@
+
+ /// Takes finished reads off the ring (waiting for at least `at_least`).
+ pub fn reap(r: *Rows, at_least: u32) !void {
++    if (r.async_uring != null) {
++        if (at_least != 0) return error.EngramReadFailed;
++        return;
++    }
+     r.noteReap(at_least);
+     if (r.aio != null) return r.aioReap(at_least);
+     const g = &(r.ring orelse return);
+@@ -735,6 +759,7 @@
+
+ /// Completes every accepted or queued request. Errors leave the full owner published for retry/close.
+ pub fn drain(r: *Rows, bi: u32) !void {
++    if (r.async_uring) |au| return au.waitBatch(r, bi, false, &.{});
+     if (r.batches.items[bi].pooled) {
+         const p = r.pool orelse return error.EngramReadFailed;
+         p.lock();
+@@ -771,6 +796,7 @@
+
+ /// Blocks for a demanded batch's reads.
+ pub fn wait(r: *Rows, bi: u32, demand: []const u32) !void {
++    if (r.async_uring) |au| return au.waitBatch(r, bi, true, demand);
+     if (r.batches.items[bi].pooled) {
+         const p = r.pool orelse return error.EngramReadFailed;
+         if (p.bulk_min == 0) return waitPool(r, p, bi, demand);
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -13,6 +13,7 @@
+ const page = format.page;
+ const fillTable = format.fillTable;
+ const engram_io = @import("engram_io.zig");
++const ea = @import("engram_async.zig");
+ const work = @import("engram_work.zig");
+ const Batch = engram_io.Batch;
+ const Table = engram_io.Table;
+@@ -39,6 +40,7 @@
+     gpa: std.mem.Allocator,
+     tables: []Table,
+     ring: ?linux.IoUring,
++    async_uring: ?*ea.AsyncUring = null,
+     reap_ns: u64 = 45 * std.time.ns_per_s,
+     /// no io_uring: the reader threads (null: serial reads on the engine thread)
+     pool: ?*Pool = null,
+@@ -100,6 +102,14 @@
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
+         const bulk = try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_BULK", 0);
+         const uring_off = !try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_URING", true);
++        if (try ea.asyncEnv()) {
++            if (uring_off or bulk != 0) return error.EngramAsyncConflict;
++            const trace = try ea.traceEnv();
++            const au = try ea.AsyncUring.start(r, try ea.lanesEnv(), try ea.depthEnv(), trace);
++            r.async_uring = au;
++            if (!quiet) std.log.scoped(.dsv41).info("engram async active lanes={d} depth={d} trace={any}", .{ au.lanes.len, au.lanes[0].depth, trace });
++            return r;
++        }
+         r.ring = (if (uring_off) error.PermissionDenied else initRing()) catch |e| blk: {
+             if ((try aioEnv())) {
+                 if (Aio.init()) |a| {
+@@ -149,11 +159,20 @@
+         r.closeChecked() catch {}; // Failed drains retain the Rows owner, tables, fd and every destination.
+     }
+     pub fn closeChecked(r: *Rows) !void {
++        errdefer if (r.async_uring) |au| {
++            // Keep buffer ownership on timeout even if kernel reads are still in flight.
++            au.markFatal();
++            au.stopAndDeinit(r.gpa) catch {};
++        };
+         // every read in flight lands before its buffer goes
+         for (r.batches.items, 0..) |*b, i| if (b.in_use) {
+             try r.drain(@intCast(i));
+             b.read = true;
+         };
++        if (r.async_uring) |au| {
++            try au.stopAndDeinit(r.gpa);
++            r.async_uring = null;
++        }
+         r.settle(null);
+         for (r.spares[0..r.spare_len]) |buf| r.gpa.free(buf);
+         r.spare_len = 0;
+@@ -413,9 +432,12 @@
+
+     /// Finished batches into the caches (bulk read through); `li`: the table whose `rows` call settles (null: none).
+     pub fn settle(r: anytype, li: ?usize) void {
+-        // the pool's workers write `left` / `failed`: settled under its lock (the batches' list stays put)
++        // the pool's / async_uring's workers write `left` / `failed`: settled under their lock (the batches' list stays put)
+         if (r.pool) |p| p.lock();
+         defer if (r.pool) |p| p.unlock();
++        const has_au = @hasField(@TypeOf(r.*), "async_uring");
++        if (has_au) if (r.async_uring) |au| au.lock();
++        defer if (has_au) if (r.async_uring) |au| au.unlock();
+         for (r.batches.items) |*b| {
+             if (!b.in_use or b.left > 0) continue;
+             const t = &r.tables[b.table];
+@@ -549,10 +571,12 @@
+                     work.linkContig(t, fb.rows, fused_s0);
+                     work.decodeDedupFused(wp, r.lut, u, r.recs.items, r.rep.items, slots_out, t.recs, &t.map, dim, out);
+                     if (r.pool) |p| p.lock();
++                    if (@hasField(@TypeOf(r.*), "async_uring")) if (r.async_uring) |au| au.lock();
+                     r.gpa.free(fb.rows);
+                     r.gpa.free(fb.ext);
+                     r.releaseBuf(fb.buf, false);
+                     fb.in_use = false;
++                    if (@hasField(@TypeOf(r.*), "async_uring")) if (r.async_uring) |au| au.unlock();
+                     if (r.pool) |p| p.unlock();
+                     fused = true;
+                 };
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -604,3 +604,68 @@
+ test {
+     if (@import("builtin").os.tag == .linux) _ = @import("engram_dedup_test.zig");
+ }
++
++test "engram rows: TF_DSV41_ENGRAM_ASYNC=1 parked multi-lane io_uring matches exact records and handles short reads" {
++    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const sys = @import("sys");
++    const ea = @import("engram_async.zig");
++    _ = sys.env.unsetenv("TF_DSV41_ENGRAM_URING");
++    try testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_ENGRAM_ASYNC", "1", 1));
++    try testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_ENGRAM_IO_DEPTH", "256", 1));
++    defer {
++        _ = sys.env.unsetenv("TF_DSV41_ENGRAM_ASYNC");
++        _ = sys.env.unsetenv("TF_DSV41_ENGRAM_IO_LANES");
++        _ = sys.env.unsetenv("TF_DSV41_ENGRAM_IO_DEPTH");
++    }
++    try testing.expect(try ea.asyncEnv());
++    try testing.expectEqual(@as(u32, 256), try ea.depthEnv());
++
++    const a = testing.allocator;
++    const io = testing.io;
++    const fx: Fx = .{ .lo = 1000, .rows = 512, .total = 2000, .sets = undefined };
++    for ([_][:0]const u8{ "1", "2" }) |lanes_str| {
++        try testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_ENGRAM_IO_LANES", lanes_str, 1));
++        var tmp = testing.tmpDir(.{});
++        defer tmp.cleanup();
++        try writeShard(a, io, tmp.dir, fx);
++        const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++        defer a.free(dir);
++
++        const r = try er.Rows.open(a, dir, 0, 2, &.{1}, 4096);
++        errdefer r.close();
++        try testing.expect(r.async_uring != null and r.pool == null and r.ring == null and r.aio == null);
++        try testing.expectError(error.EngramPool, r.startPool(1));
++        try testing.expectError(error.EngramPool, r.startAio());
++        const q_pref = [_]i64{ 1000, 1030, 1060, 1090, 1120, 1150, 1180, 1210 };
++        const q_urg = [_]i64{ 1005, 1035, 1065, 1095, 1125, 1155, 1185, 1215 };
++        const q_fail = [_]i64{ 1240, 1270, 1300, 1330, 1360, 1390, 1420, 1450 };
++        const out = try a.alloc(u16, q_pref.len * 256);
++        defer a.free(out);
++
++        try r.issue(0, &q_pref);
++        try r.rows(0, &q_urg, 256, out);
++        for (q_urg, 0..) |x, i| {
++            const row: u64 = @intCast(x);
++            try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256)) << 8 | recordByte(row, 0)], out[i * 256]);
++        }
++        try r.rows(0, &q_pref, 256, out);
++        for (q_pref, 0..) |x, i| {
++            const row: u64 = @intCast(x);
++            try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256)) << 8 | recordByte(row, 0)], out[i * 256]);
++        }
++        var end = er.header_bytes + 400 * er.row_bytes + 100;
++        if (end % er.sector == 0) end += 1;
++        {
++            const f = try tmp.dir.openFile(io, "engram-l1-r0of2.bin", .{ .mode = .read_write });
++            defer f.close(io);
++            try f.setLength(io, end);
++        }
++        try testing.expectError(error.EngramReadFailed, r.rows(0, &q_fail, 256, out));
++        try r.rows(0, &.{1260}, 256, out[0..256]);
++        try testing.expectEqual(r.lut[@as(usize, recordByte(1260, 256)) << 8 | recordByte(1260, 0)], out[0]);
++        // Pending prefetch at shutdown must drain cleanly without leaks or hangs.
++        const q_close = [_]i64{ 1012, 1044, 1076, 1108 };
++        try r.issue(0, &q_close);
++        try r.closeChecked();
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,18 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 193, 101, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 195, 103, 44, 70 }, counts);
++    try check("TF_DSV41_ENGRAM_IO_LANES", "0", false);
++    try check("TF_DSV41_ENGRAM_IO_LANES", "8", true);
++    try check("TF_DSV41_ENGRAM_IO_LANES", "9", false);
++    try check("TF_DSV41_ENGRAM_IO_DEPTH", "127", false);
++    try check("TF_DSV41_ENGRAM_IO_DEPTH", "128", true);
++    try check("TF_DSV41_ENGRAM_IO_DEPTH", "4096", true);
++    try check("TF_DSV41_ENGRAM_IO_DEPTH", "4097", false);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_ENGRAM_ASYNC", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_ENGRAM_ASYNC", raw, false);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_ENGRAM_TRACE", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_ENGRAM_TRACE", raw, false);
+     for ([_][]const u8{ "0", "0.5", "1.25" }) |v| try check("TF_DSV41_DRAFT_TEMP_FLOOR", v, true);
+     for ([_][]const u8{ "-1", "inf", "nan" }) |v| try check("TF_DSV41_DRAFT_TEMP_FLOOR", v, false);
+     for ([_][]const u8{ "0", "0.5", "1.25" }) |v| try check("TF_DSV41_DRAFT_TEMP_SCALE_TOPK", v, true);
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -87,7 +87,7 @@
+                     f.engram_rows.?.spare_cap = er.Rows.max_spare_bufs;
+                 };
+             }
+-            std.log.scoped(.dsv41).info("engram: rows from {s} (io_uring {s}, {d} records a layer cached)", .{ dir, if (@hasField(er.Rows, "ring") and f.engram_rows.?.ring != null) "on" else "off", cap });
++            std.log.scoped(.dsv41).info("engram: rows from {s} (io_uring {s}, {d} records a layer cached)", .{ dir, if (@hasField(er.Rows, "async_uring") and f.engram_rows.?.async_uring != null) "async" else if (@hasField(er.Rows, "ring") and f.engram_rows.?.ring != null) "on" else "off", cap });
+         } else if (!quiet) std.log.scoped(.dsv41).warn("engram: TF_DSV41_ENGRAM_DIR unset: synthetic index rows (the forward gate's), not the model's table", .{});
+         try (try hooks.gate()).open(f, h);
+     }
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -105,7 +105,20 @@
+     const temp_policy = try @import("draft/dspark.zig").ProposalTemp.read();
+     const proposal_temp = temp_policy.floor != 0 or temp_policy.topk != 0;
+     if (proposal_temp) wire[0] ^= 1 << 25;
++    const async_engram = try env.read(bool, "TF_DSV41_ENGRAM_ASYNC", false);
++    _ = try env.read(u32, "TF_DSV41_ENGRAM_IO_LANES", 1);
++    _ = try env.read(u32, "TF_DSV41_ENGRAM_IO_DEPTH", 1024);
++    const trace_engram = try env.read(bool, "TF_DSV41_ENGRAM_TRACE", false);
++    if (async_engram) wire[0] ^= 1 << 26;
++    if (trace_engram) wire[0] ^= 1 << 27;
+     try agree(plan, fitted.protocol(wire));
++    if (async_engram) {
++        try agree(plan, settingsWire(&trialRaw, 326, &.{
++            "TF_DSV41_ENGRAM_IO_LANES", "TF_DSV41_ENGRAM_IO_DEPTH", "TF_DSV41_ENGRAM_BULK",        "TF_DSV41_ENGRAM_URING",
++            "TF_DSV41_ENGRAM_GATE",     "TF_DSV41_ENGRAM_OFF_PLAN", "TF_DSV41_ENGRAM_IDLE_TRIM_S",
++        }));
++        if (try env.read(u32, "TF_DSV41_ENGRAM_BULK", 0) != 0 or !try env.read(bool, "TF_DSV41_ENGRAM_URING", true)) return error.EngramAsyncConflict;
++    }
+     if (proposal_temp) try agree(plan, settingsWire(&trialRaw, 325, &.{
+         "TF_DSV41_DRAFT_TEMP_FLOOR",  "TF_DSV41_DRAFT_TEMP_SCALE_TOPK", "TF_DSV41_DRAFT_TEMP_SCALE", "TF_DSV41_DRAFT_TEMP_ADAPT",
+         "TF_DSV41_DRAFT_FULL_MARKOV", "TF_DSV41_BLOCK_VERIFY",          "TF_DSV41_DRAFT_TOPK",       "TF_DSV41_SPEC_DRAFT",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -88,6 +88,10 @@
+     .{ .name = "TF_DSV41_FAST_BPE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TEMP_FLOOR", .scope = .dsv41, .kind = .real, .forms = "a finite nonnegative proposal parameter (0 disables)" },
+     .{ .name = "TF_DSV41_DRAFT_TEMP_SCALE_TOPK", .scope = .dsv41, .kind = .real, .forms = "a finite nonnegative proposal parameter (0 disables)" },
++    .{ .name = "TF_DSV41_ENGRAM_IO_LANES", .scope = .dsv41, .kind = .u32, .min = 1, .max = 8, .forms = "1..8 parked lanes (default 1)" },
++    .{ .name = "TF_DSV41_ENGRAM_IO_DEPTH", .scope = .dsv41, .kind = .u32, .min = 128, .max = 4096, .forms = "128..4096 entries rounded up to a power of two (default 1024)" },
++    .{ .name = "TF_DSV41_ENGRAM_ASYNC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ENGRAM_TRACE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

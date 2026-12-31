@@ -1,0 +1,145 @@
+Subject: [PATCH] ArcFlash 0329 Extend a verified literal prediction within its original token span for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.0 a80ec72, patch 0172 by neon and 0188 by TensorFold Dev inspired this independent extension to 0320. No new row shapes or price extrapolation.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/src/families/deepseek_v41/draft/copy_adapt.zig b/zig/src/families/deepseek_v41/draft/copy_adapt.zig
+--- a/zig/src/families/deepseek_v41/draft/copy_adapt.zig
++++ b/zig/src/families/deepseek_v41/draft/copy_adapt.zig
+@@ -21,30 +21,41 @@
+         s.asked = null;
+         const r = &p.req;
+         // Keep the ranked candidate, price and source selected for this exact position.
+-        if (r.kind != .lookup or r.last_json or r.rewrite.pending != null or r.prompt_offset != 0 or
++        if (r.kind != .lookup or r.last_json or r.rewrite.pending != null or
+             r.band == 0 or !r.doubled and base.len < 6 or p.synced != context.len or
+             base.len == 0 or base.len != p.kept_k or base.ptr != r.out.items.ptr or
+             base.len > 63 or limit < 1 or p.planner.set.max_rows < 2) return base;
+         if (p.records) |records| if (records.active) return base;
+         const at = r.index.source orelse return base;
+         const n = context.len;
+-        if (r.prompt_len > n or at < 10 or at >= r.prompt_len or n < 10) return base;
++        if (r.prompt_len > n or n < 10) return base;
++        // Prediction coordinates are in [separator, prediction, separator, prompt, reply].
++        // Never continue through either sentinel or from a prompt match in this mode.
++        const predicted = r.prompt_offset != 0;
++        const source: []const u32 = if (predicted) blk: {
++            const t = r.index.tokens.items;
++            const sep = @import("lookup.zig").pred_sep;
++            if (!p.planner.set.copy_predict or r.prompt_offset < 3 or r.prompt_offset > t.len or
++                t.len - r.prompt_offset != n or t[0] != sep or t[r.prompt_offset - 1] != sep) return base;
++            break :blk t[0 .. r.prompt_offset - 1];
++        } else context[0..r.prompt_len];
++        if (at < (if (predicted) @as(usize, 11) else 10) or at >= source.len) return base;
+         const bound: usize = @intCast(@min(limit, p.planner.set.max_rows - 1, 63));
+-        const cap = @min(bound, r.prompt_len - at, r.out.items.len);
+-        if (base.len > cap or !std.mem.eql(u32, context[at - 10 .. at], context[n - 10 ..])) return base;
++        const cap = @min(bound, source.len - at, r.out.items.len);
++        if (base.len > cap or !std.mem.eql(u32, source[at - 10 .. at], context[n - 10 ..])) return base;
+         if (std.mem.findNone(u32, context[n - 10 ..], &.{context[n - 1]}) == null) return base;
+-        if (!std.mem.eql(u32, base, context[at..][0..base.len])) return base;
++        if (!std.mem.eql(u32, base, source[at..][0..base.len])) return base;
+         s.original = base.len;
+         s.asked = .{ .source = at, .history = n, .count = base.len };
+         const old = s.confirmed orelse return base;
+         if (!r.doubled or n != old.history + old.count + 1 or at != old.source + old.count + 1 or
+-            !std.mem.eql(u32, context[old.source..at], context[old.history..n])) return base;
++            !std.mem.eql(u32, source[old.source..at], context[old.history..n])) return base;
+         // Stage by total rows (including the pending token). Never shrink the parent offer.
+         const goal: usize = if (base.len >= 48 or old.count >= 47) 63 else if (base.len >= 40 or old.count >= 31) 47 else 31;
+         var end = base.len;
+         while (end < @min(goal, cap)) : (end += 1) {
+             const token = r.out.items[end];
+-            if (token >= (1 << 24) or token != context[at + end] or
++            if (token >= (1 << 24) or token != source[at + end] or
+                 std.mem.indexOfScalar(u32, p.eos, token) != null) break;
+         }
+         if (end == base.len) return base;
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -52,6 +52,7 @@
+     copy_chain: bool = false,
+     copy_dot: bool = false,
+     copy_adapt: bool = false,
++    copy_predict: bool = false,
+     rewrite: u32 = 0,
+     template_draft: bool = false,
+     grammar_copy: u32 = 0,
+@@ -97,6 +98,7 @@
+         if (s.rewrite > 0 and !s.copy_drafter) return error.CopyRewriteRequiresCopyDrafter;
+         s.copy_dot = try @import("sys").environment.read(bool, "TF_DSV41_COPY_DOT", false);
+         s.copy_adapt = try @import("sys").environment.read(bool, "TF_DSV41_COPY_ADAPT", false);
++        s.copy_predict = try @import("sys").environment.read(bool, "TF_DSV41_COPY_PREDICT", false);
+         if (s.copy_dot and (s.rewrite != 4 or !try @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", true)))
+             return error.CopyDotRequiresDraftsAndRewriteFour;
+         s.template_draft = try @import("sys").environment.read(bool, "TF_DSV41_C1_TEMPLATE_DRAFT", false);
+@@ -581,11 +583,15 @@
+             .ptr = x,
+             .vtable = &vtable,
+             .solo_copy = if (x.planner.set.template_draft) solo else null,
+-            .greedy_span = if (x.planner.set.copy_drafter and x.planner.set.copy_adapt) stretch else null,
++            .greedy_span = if (x.planner.set.copy_drafter and x.adaptiveEnabled()) stretch else null,
+             .check_grammar_copy = x.planner.set.grammar_copy != 0,
+             .reuse_chain = x.planner.set.copy_chain,
+             .grammar_solo_copy = if (x.planner.set.grammar_copy == 2) solo else null,
+         };
++    }
++
++    fn adaptiveEnabled(x: *const Proposer) bool {
++        return if (x.req.prompt_offset == 0) x.planner.set.copy_adapt else x.planner.set.copy_predict;
+     }
+
+     fn stretch(ptr: *anyopaque, context: []const u32, limit: i64, base: []const u32) []const u32 {
+@@ -636,7 +642,7 @@
+     fn round(p: *anyopaque, rows: u32, kept: u32) void {
+         const x = self(p);
+         if (x.asked == null) x.req.kind = .serial; // not asked this round: a stream that does not draft
+-        if (x.planner.set.copy_adapt) x.adaptive.finish(rows, kept);
++        if (x.adaptiveEnabled()) x.adaptive.finish(rows, kept);
+         x.asked = null;
+         if (x.records) |r| if (r.active) {
+             r.observe(rows, kept);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 197, 103, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 198, 103, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_COPY_PREDICT", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_COPY_PREDICT", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CALIB_COMM", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_CALIB_COMM", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_L39_PRUNE", raw, true);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -113,8 +113,14 @@
+     if (trace_engram) wire[0] ^= 1 << 27;
+     if (try env.read(bool, "TF_DSV41_L39_PRUNE", false)) wire[0] ^= 1 << 28;
+     if (try env.read(bool, "TF_DSV41_CALIB_COMM", false)) wire[0] ^= 1 << 29;
++    const predict = try env.read(bool, "TF_DSV41_COPY_PREDICT", false);
++    if (predict) wire[0] ^= 1 << 30;
+     try agree(plan, fitted.protocol(wire));
+-
++    if (predict) try agree(plan, settingsWire(&trialRaw, 329, &.{
++        "TF_DSV41_COPY_DRAFTER", "TF_DSV41_LOOKUP",              "TF_DSV41_MAX_ROWS",   "TF_DSV41_HYBRID_MAX_ROWS", "TF_DSV41_COPY_SKIP_DRAFT",
++        "TF_DSV41_ROWS_CAP",     "TF_DSV41_VERIFY40",            "TF_DSV41_COPY_CHAIN", "TF_DSV41_COPY_DOT",        "TF_DSV41_GRAMMAR_COPY",
++        "TF_DSV41_DRAFTS",       "TF_DSV41_HYBRID_FULL_HISTORY",
++    }));
+     if (async_engram) {
+         try agree(plan, settingsWire(&trialRaw, 326, &.{
+             "TF_DSV41_ENGRAM_IO_LANES", "TF_DSV41_ENGRAM_IO_DEPTH", "TF_DSV41_ENGRAM_BULK",        "TF_DSV41_ENGRAM_URING",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -94,6 +94,7 @@
+     .{ .name = "TF_DSV41_ENGRAM_TRACE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L39_PRUNE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CALIB_COMM", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_COPY_PREDICT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
