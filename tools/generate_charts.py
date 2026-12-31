@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Generate all 12 publication charts for ArcFlash v1.7.0 (2x retina PNGs).
+"""Generate all 12 publication charts for ArcFlash v1.8.0 (2x retina PNGs).
 
 Visual honesty rule:
   - SOLID bars / lines = Unpruned 6/6 routing + Pure FP8 or native compressed KV (zero compromises)
   - HATCHED (///) bars / dashed lines = Expert top-p pruning, sub-2.8bpw QAD, 4-bit KV, or Coal6
 
 All numbers come directly from verified hardware receipts:
-  - SparkModelBench Protocol 6 r3 + #281 (commit 2447c70, image b12bb769b9ca, Plus-Ten sprint)
-  - ReceiptBench 0.4.1 (commit 2447c70, image b12bb769b9ca, BeastLlama 3.00bpw rb-quality 4.0M Pure FP8, run_id bb0d167a)
+  - SparkModelBench Protocol 6 v1.8.0 r2 (commit 182954e, image 9175258e331a, Plus-Ten sprint) & v1.7.0 r3 (2447c70, b12bb769b9ca)
+  - ReceiptBench 0.4.1 v1.8.0 (commit 182954e, image 9175258e331a, BeastLlama 3.00bpw rb-quality 4.0M Pure FP8, run_id 0a5792a5)
 """
 from pathlib import Path
 import matplotlib
@@ -77,21 +77,21 @@ def hatch_barh(ax, *args, hatched=False, **kwargs):
 def make_scorecard():
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.6))
     fig.suptitle(
-        "ArcFlash v1.7.0 (310 Clean Patches · Full-Vocab GPU Markov + GM_FIXED + PACK12 + BUS_PIECES) on 2x DGX Spark",
-        fontsize=13.5, fontweight="bold", y=0.985, color="#0f172a",
+        "ArcFlash v1.8.0 (314 Clean Patches · WSP + Row Splits + Engram Bulk + PF_IX + Full Markov) on 2x DGX Spark",
+        fontsize=13.2, fontweight="bold", y=0.985, color="#0f172a",
     )
     fig.text(
         0.5, 0.948,
-        "Image b12bb769b9ca (commit 2447c70): #1 SparkModelBench P6 (77.18 SI 2.3 / 76.65 SI 2.4 pre-review) + ReceiptBench 0.4.1 4.0M Pure FP8 (level: valid, 22/22 rank checks)",
-        ha="center", fontsize=9.8, color="#475569",
+        "Image 9175258e331a (182954e): #1 SMB P6 (76.90 SI 2.3 / 76.48 SI 2.4, 25.0/25.0 Quality, 8/8+8/8 native #281) + RB 0.4.1 4.0M Pure FP8 (65.26 C1d, 51.40 C1a, 183.4ms gap)",
+        ha="center", fontsize=9.5, color="#475569",
     )
 
     # Panel A: SMB SI 2.3 & 2.4
     ax = axes[0, 0]
     style_ax(ax, "y")
-    labels = ["v1.7.0 Sprint\n(P6, 2447c70)", "v1.6.0 Sprint\n(P5)", "v1.5.0 Turbo\n(P5, 4.0M)", "RAD v0.102.0\nTurbo (P5)"]
-    si23 = [77.18, 75.98, 75.99, 75.95]
-    si24 = [76.65, 76.04, 75.85, 76.15]
+    labels = ["v1.8.0 Sprint\n(P6, 182954e)", "v1.7.0 Sprint\n(P6, 2447c70)", "v1.6.0 Sprint\n(P5)", "RAD v0.102.0\nTurbo (P5)"]
+    si23 = [76.90, 77.18, 75.98, 75.95]
+    si24 = [76.48, 76.65, 76.04, 76.15]
     x = np.arange(len(labels))
     w = 0.36
     b1 = hatch_bar(ax, x - w/2, si23, w, color=BLUE, hatched=True, label="SparkIndex 2.3 (default)")
@@ -104,18 +104,18 @@ def make_scorecard():
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=8.6)
     ax.set_ylabel("SparkIndex Score (higher is better)", fontsize=9.2)
-    ax.set_title("A. #1 SparkModelBench Protocol 6 (+1.20 vs v1.6.0 / +1.23 vs RAD)", fontsize=10.5, fontweight="bold", pad=8)
+    ax.set_title("A. #1 SparkModelBench Protocol 6 (v1.8.0 +0.95 / v1.7.0 +1.23 vs RAD)", fontsize=10.3, fontweight="bold", pad=8)
     ax.legend(loc="upper right", fontsize=8.3, frameon=True, facecolor="white")
 
     # Panel B: ReceiptBench 0.4.1 4.0M Pure FP8 throughput leap
     ax = axes[0, 1]
     style_ax(ax, "y")
     rb_m = ["C1 Adv\n(tok/s)", "C1 Draft\n(tok/s)", "C4 Agg\n(tok/s)", "C8 Agg\n(tok/s)"]
-    v17 = [51.33, 63.77, 120.14, 148.08]
+    v18 = [51.40, 65.26, 118.24, 144.64]
     v16 = [44.54, 60.68, 109.92, 138.68]
-    deltas = ["+15.2%", "+5.1%", "+9.3%", "+6.8%"]
+    deltas = ["+15.4%", "+7.5%", "+7.6%", "+4.3%"]
     x = np.arange(len(rb_m))
-    b1 = hatch_bar(ax, x - w/2, v17, w, color=TEAL, hatched=False, label="v1.7.0 4.0M Pure FP8 (6/6 exact)")
+    b1 = hatch_bar(ax, x - w/2, v18, w, color=TEAL, hatched=False, label="v1.8.0 4.0M Pure FP8 (6/6 exact, 0a5792a5)")
     b2 = hatch_bar(ax, x + w/2, v16, w, color=GRAY, hatched=False, label="v1.6.0 4.0M Pure FP8 (live #30)")
     for i, r in enumerate(b1):
         h = r.get_height()
@@ -156,16 +156,16 @@ def make_scorecard():
     # Panel D: Verification & Feature Gates
     ax = axes[1, 1]
     ax.axis("off")
-    ax.set_title("D. v1.7.0 Verification & Feature Gates (b12bb769b9ca / 2447c70)", fontsize=10.5, fontweight="bold", pad=8)
+    ax.set_title("D. v1.8.0 Verification & Feature Gates (9175258e331a / 182954e)", fontsize=10.5, fontweight="bold", pad=8)
     rows = [
-        ("[PASS] SMB SI 2.3 #1:", "77.18 (12/12 quality, +1.20 vs v1.6.0, +1.23 vs RAD)"),
-        ("[PASS] SMB SI 2.4 #1:", "76.65 pre-review (S=18.65 vs RAD 18.33, ded={})"),
-        ("[PASS] #281 Gen Capture:", "8/8 serial + 8/8 four-client usable pairs (0 warn)"),
+        ("[PASS] SMB SI 2.3 #1:", "76.90 (25.0/25.0 Quality 12/12, +0.95 vs RAD)"),
+        ("[PASS] SMB SI 2.4 #1:", "76.48 pre-review (S=18.48 vs RAD 18.33, ded={})"),
+        ("[PASS] Native #281 Gen:", "8/8 serial + 8/8 four-client first pass (0 warn)"),
         ("[PASS] RB 0.4.1 4.0M:", "level: valid (22/22 rank checks, 0 err, 1M ctx PASS)"),
-        ("[PASS] RB 4.0M Gains:", "+15.2% C1a, +9.3% C4, +6.8% C8, 183.7ms stagger"),
-        ("[PASS] Full Markov Gate:", "17/17 greedy + 3/3 sampled bit-exact (6/6), 0 VRAM"),
+        ("[PASS] RB New Records:", "65.26 C1d (+2.3%), 51.40 C1a, 4657 32K, 183.4ms gap"),
+        ("[PASS] 0312-0315 Gates:", "21/21 SHAs vs v1.7.0; WSP smoke; PF_IX 32/32 PASS"),
         ("[PASS] Fidelity / Tools:", "20.0/20 SMB, 24/24 needles, 1.642861 NLL, 94/93 tools"),
-        ("[PASS] Full Features:", "6/6 + 4/4 numeric effort + 0309 DSML + GPU Vision"),
+        ("[PASS] Full Features:", "6/6 + 4/4 numeric effort + 181/181 Linux tests"),
     ]
     y = 0.90
     for tag, desc in rows:
@@ -509,18 +509,18 @@ def make_kv_capacity():
 # 11. receiptbench_standings.png (honest measured 4.0M Pure FP8 throughput & latency progression)
 def make_rb_standings():
     metrics = ["C1 Adversarial\n(tok/s)", "C1 Draftable\n(tok/s)", "C4 Aggregate\n(tok/s)", "C8 Aggregate\n(tok/s)"]
+    v18 = [51.40, 65.26, 118.24, 144.64]
     v17 = [51.33, 63.77, 120.14, 148.08]
     v16 = [44.54, 60.68, 109.92, 138.68]
-    v15 = [45.40, 60.86, 108.66, 138.20]
-    deltas = ["+15.2%", "+5.1%", "+9.3%", "+6.8%"]
+    deltas = ["+15.4%", "+7.5%", "+7.6%", "+4.3%"]
 
     fig, ax = plt.subplots(figsize=(11.8, 6.2))
     style_ax(ax, "y")
     x = np.arange(len(metrics))
     w = 0.25
-    b1 = hatch_bar(ax, x - w, v17, w, color=TEAL, hatched=False, label="ArcFlash v1.7.0 4.0M Pure FP8 (level: valid, 22/22 rank checks)")
-    b2 = hatch_bar(ax, x, v16, w, color=BLUE, hatched=False, label="ArcFlash v1.6.0 4.0M Pure FP8 (live #30: 86.92 Shared / 88.22 Full)")
-    b3 = hatch_bar(ax, x + w, v15, w, color=GRAY, hatched=False, label="ArcFlash v1.5.0 4.0M Pure FP8 (86.67 Shared / 87.96 Full)")
+    b1 = hatch_bar(ax, x - w, v18, w, color=TEAL, hatched=False, label="ArcFlash v1.8.0 4.0M Pure FP8 (0a5792a5, level: valid, 22/22)")
+    b2 = hatch_bar(ax, x, v17, w, color=BLUE, hatched=False, label="ArcFlash v1.7.0 4.0M Pure FP8 (bb0d167a, HF PR #31)")
+    b3 = hatch_bar(ax, x + w, v16, w, color=GRAY, hatched=False, label="ArcFlash v1.6.0 4.0M Pure FP8 (live #30: 86.92 Shared / 88.22 Full)")
 
     for i, r in enumerate(b1):
         h = r.get_height()
@@ -535,7 +535,7 @@ def make_rb_standings():
     ax.set_xticklabels(metrics, fontsize=9.8)
     ax.set_ylabel("Measured Certified Throughput (tok/s, higher is better)", fontsize=10)
     ax.set_title("ReceiptBench 0.4.1 Full 4.0M Pure FP8 Progression (BeastLlama 3.00bpw, 6/6 Exact)", fontsize=12.5, fontweight="bold", loc="left", pad=16)
-    ax.text(0.0, 1.015, "Solid = 100% Pure FP8 KV, Unpruned 6/6 Exact Routing, 0.000000 NLL drift (1.642861), 94/93 Tool-Eval, 1.0000 C8-vs-C1 parity, <3.8% noise",
+    ax.text(0.0, 1.015, "Solid = 100% Pure FP8 KV, Unpruned 6/6 Exact Routing, 0.000000 NLL drift (1.642861), 94/93 Tool-Eval, 1.0000 C8-vs-C1 parity, <=6.7% noise",
             transform=ax.transAxes, fontsize=8.8, color="#475569")
     ax.legend(loc="upper left", fontsize=8.6, frameon=True, facecolor="white")
     fig.savefig(OUT / "receiptbench_standings.png")
@@ -552,17 +552,17 @@ def make_rb_pillars():
         "Stagger Gap\n(1000 / ms)",
         "32K Warm\n(1000 / ms)",
     ]
+    v18 = [5.14, 6.53, 11.82, 14.46, 1000 / 183.42, 1000 / 284.6]
     v17 = [5.13, 6.38, 12.01, 14.81, 1000 / 183.73, 1000 / 282.2]
     v16 = [4.45, 6.07, 10.99, 13.87, 1000 / 191.56, 1000 / 292.2]
-    v15 = [4.54, 6.09, 10.87, 13.82, 1000 / 213.43, 1000 / 320.0]
 
     fig, ax = plt.subplots(figsize=(12.8, 6.2))
     style_ax(ax, "y")
     x = np.arange(len(metrics))
     w = 0.27
-    b1 = hatch_bar(ax, x - w, v17, w, color=TEAL, hatched=False, label="ArcFlash v1.7.0 4.0M Pure FP8 (bb0d167a, level: valid)")
-    b2 = hatch_bar(ax, x, v16, w, color=BLUE, hatched=False, label="ArcFlash v1.6.0 4.0M Pure FP8 (live #30)")
-    b3 = hatch_bar(ax, x + w, v15, w, color=GRAY, hatched=False, label="ArcFlash v1.5.0 4.0M Pure FP8")
+    b1 = hatch_bar(ax, x - w, v18, w, color=TEAL, hatched=False, label="ArcFlash v1.8.0 4.0M Pure FP8 (0a5792a5, level: valid)")
+    b2 = hatch_bar(ax, x, v17, w, color=BLUE, hatched=False, label="ArcFlash v1.7.0 4.0M Pure FP8 (bb0d167a, HF PR #31)")
+    b3 = hatch_bar(ax, x + w, v16, w, color=GRAY, hatched=False, label="ArcFlash v1.6.0 4.0M Pure FP8 (live #30)")
 
     for bars in (b1, b2, b3):
         for r in bars:
@@ -573,8 +573,8 @@ def make_rb_pillars():
     ax.set_xticks(x)
     ax.set_xticklabels(metrics, fontsize=9.2)
     ax.set_ylabel("Scaled Throughput / Inverse Latency (higher is better)", fontsize=10)
-    ax.set_title("ReceiptBench 0.4.1 Serving & Tail-Latency Gains (ArcFlash v1.7.0 vs v1.6.0 vs v1.5.0)", fontsize=12.5, fontweight="bold", loc="left", pad=16)
-    ax.text(0.0, 1.015, "v1.7.0 beats v1.6.0 across every throughput, stagger-gap (183.7 vs 191.6 ms), and 32K warm-replay (282.2 vs 292.2 ms) metric on 4.0M Pure FP8",
+    ax.set_title("ReceiptBench 0.4.1 Serving & Tail-Latency Gains (ArcFlash v1.8.0 vs v1.7.0 vs v1.6.0)", fontsize=12.5, fontweight="bold", loc="left", pad=16)
+    ax.text(0.0, 1.015, "v1.8.0 hits new records on C1d (65.26), C1a (51.40), 32K prefill (4,657 tok/s), and stagger gap (183.4 ms) on 4.0M Pure FP8",
             transform=ax.transAxes, fontsize=8.8, color="#475569")
     ax.legend(loc="upper left", fontsize=8.8, frameon=True, facecolor="white")
     fig.savefig(OUT / "receiptbench_pillars.png")
