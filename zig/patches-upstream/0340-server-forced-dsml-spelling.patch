@@ -1,0 +1,178 @@
+Subject: [PATCH] ArcFlash 0340 Spell forced DSML calls as V4.1 writes them for TensorFold 1ce28b9630b8
+A required or named tool choice, and calls beside a response format, now hold the model to <｜DSML｜ calls> and <｜DSML｜ invoke>, spaced like the parameters xgrammar's deepseek_v4_1_xml writes. The auto triggers of 0332 are unchanged.
+SPDX-License-Identifier: Apache-2.0
+
+diff --git a/zig/src/server/tool_grammar.zig b/zig/src/server/tool_grammar.zig
+--- a/zig/src/server/tool_grammar.zig
++++ b/zig/src/server/tool_grammar.zig
+@@ -153,7 +153,9 @@ pub fn build(a: Allocator, s: Style, tools: []const Value, parallel: bool) Alloc
+ 
+ /// The call-block format node: one call (or one or more when `parallel`), optionally surrounded by short blanks.
+ fn buildFormat(a: Allocator, s: Style, tools: []const Value, all: bool, parallel: bool) Allocator.Error!Value {
+-    const one = try anyCall(a, s, tools, all, "");
++    // DSML: V4.1's own spelling, spaced in every tag. Unspaced invokes around deepseek_v4_1_xml's spaced parameters led the
++    // model to close a parameter unspaced; the grammar took that closer as the value's text and the call never ended.
++    const one = try anyCall(a, s, tools, all, " ");
+     const ws = try node(a, "regex", &.{.{ "pattern", .{ .string = blanks } }});
+     if (s == .minimax) { // one block: its invokes back to back, as the template writes parallel calls
+         var inner: std.ArrayList(Value) = .empty;
+@@ -164,11 +166,11 @@ fn buildFormat(a: Allocator, s: Style, tools: []const Value, all: bool, parallel
+     }
+     var parts: std.ArrayList(Value) = .empty;
+     try parts.append(a, ws);
+-    if (s == .deepseek) try parts.appendSlice(a, &.{ try constant(a, dsml_open), ws });
++    if (s == .deepseek) try parts.appendSlice(a, &.{ try constant(a, dsml_calls_open), ws });
+     try parts.append(a, one);
+     if (parallel) try parts.append(a, try more(a, ws, one));
+     try parts.append(a, ws);
+-    if (s == .deepseek) try parts.appendSlice(a, &.{ try constant(a, dsml_close), ws });
++    if (s == .deepseek) try parts.appendSlice(a, &.{ try constant(a, dsml_calls_close), ws });
+     return node(a, "sequence", &.{.{ "elements", .{ .array = parts.items } }});
+ }
+ 
+diff --git a/zig/src/server/tool_grammar_deepseek_test.zig b/zig/src/server/tool_grammar_deepseek_test.zig
+--- a/zig/src/server/tool_grammar_deepseek_test.zig
++++ b/zig/src/server/tool_grammar_deepseek_test.zig
+@@ -48,27 +48,33 @@ test "required tools: DeepSeek required and named schemas keep one envelope and
+         try std.testing.expectEqualStrings("structural_tag", root.strField("type").?);
+         const parts = root.get("format").?.get("elements").?.array;
+         try std.testing.expectEqual(@as(usize, if (parallel) 8 else 7), parts.len);
+-        try std.testing.expectEqualStrings("<｜DSML｜function_calls>", parts[1].strField("value").?);
+-        try std.testing.expectEqualStrings("</｜DSML｜function_calls>", parts[parts.len - 2].strField("value").?);
++        try std.testing.expectEqualStrings("<｜DSML｜ calls>", parts[1].strField("value").?);
++        try std.testing.expectEqualStrings("</｜DSML｜ calls>", parts[parts.len - 2].strField("value").?);
+         const choices = parts[3].get("elements").?.array;
+         try std.testing.expectEqual(@as(usize, 2), choices.len);
+         const args = choices[0].get("elements").?.array[2];
+         try std.testing.expectEqualStrings("deepseek_v4_1_xml", args.strField("style").?);
+         try std.testing.expectEqualStrings("q", args.get("json_schema").?.get("required").?.array[0].string);
+-        try has(text, "<｜DSML｜invoke name=\\\"lookup\\\">");
+-        try has(text, "<｜DSML｜invoke name=\\\"now\\\">");
++        try has(text, "<｜DSML｜ invoke name=\\\"lookup\\\">");
++        try has(text, "<｜DSML｜ invoke name=\\\"now\\\">");
+         try std.testing.expectEqual(parallel, std.mem.indexOf(u8, text, "\"type\":\"star\"") != null);
++        // every tag the grammar forces is spaced, as deepseek_v4_1_xml's parameters are: one spelling a block
++        var rest: []const u8 = text;
++        while (std.mem.indexOf(u8, rest, "｜DSML｜")) |at| {
++            rest = rest[at + "｜DSML｜".len ..];
++            try std.testing.expect(rest.len > 0 and rest[0] == ' ');
++        }
+     }
+     var cx: errors.Cx = .{ .a = a };
+     const named = try specs.active(&cx, tools, try value(a, "{\"type\":\"function\",\"function\":{\"name\":\"now\"}}"));
+     const only = try grammar.build(a, .deepseek, named, false);
+-    try has(only, "<｜DSML｜invoke name=\\\"now\\\">");
++    try has(only, "<｜DSML｜ invoke name=\\\"now\\\">");
+     try std.testing.expect(std.mem.indexOf(u8, only, "lookup") == null);
+     try std.testing.expect(std.mem.indexOf(u8, only, "\"type\":\"or\"") == null);
+ }
+ 
+-const lookup = "<｜DSML｜invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">hello</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜invoke>";
+-const now = "<｜DSML｜invoke name=\"now\"></｜DSML｜invoke>";
++const lookup = "<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">hello</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>";
++const now = "<｜DSML｜ invoke name=\"now\"></｜DSML｜ invoke>";
+ 
+ test "required tools: DeepSeek grammar shaped single and parallel replies reach the real parser" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+@@ -76,7 +82,7 @@ test "required tools: DeepSeek grammar shaped single and parallel replies reach
+     const a = arena.allocator();
+     const tools = (try value(a, offered)).array;
+     for ([_][]const u8{ lookup, lookup ++ "\n" ++ now }) |calls| {
+-        const text = try std.mem.concat(a, u8, &.{ "\n<｜DSML｜function_calls>\n", calls, "\n</｜DSML｜function_calls>\n" });
++        const text = try std.mem.concat(a, u8, &.{ "\n<｜DSML｜ calls>\n", calls, "\n</｜DSML｜ calls>\n" });
+         const result = try parse.parse(a, text, tools, null);
+         try std.testing.expectEqualStrings("", result.content);
+         try std.testing.expectEqual(@as(usize, if (calls.len == lookup.len) 1 else 2), result.calls.?.len);
+@@ -97,7 +103,7 @@ test "required tools: DeepSeek grammar shaped single and parallel replies reach
+         };
+         try std.testing.expectEqualStrings(expected.items, sent.items);
+     }
+-    const named = try parse.parse(a, "<｜DSML｜function_calls>" ++ now ++ "</｜DSML｜function_calls>", tools[1..], null);
++    const named = try parse.parse(a, "<｜DSML｜ calls>" ++ now ++ "</｜DSML｜ calls>", tools[1..], null);
+     try std.testing.expectEqual(@as(usize, 1), named.calls.?.len);
+ }
+ 
+diff --git a/zig/src/server/tool_grammar_xgrammar_test.zig b/zig/src/server/tool_grammar_xgrammar_test.zig
+--- a/zig/src/server/tool_grammar_xgrammar_test.zig
++++ b/zig/src/server/tool_grammar_xgrammar_test.zig
+@@ -98,6 +98,11 @@ fn dsml(comptime name: []const u8, comptime params: []const u8) []const u8 {
+     return "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"" ++ name ++ "\">\n" ++ params ++ "</｜DSML｜invoke>\n</｜DSML｜function_calls>";
+ }
+ 
++/// V4.1's own spelling, spaced in every tag: the one a forced call is held to.
++fn native(comptime name: []const u8, comptime params: []const u8) []const u8 {
++    return "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"" ++ name ++ "\">\n" ++ params ++ "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
++}
++
+ fn param(comptime key: []const u8, comptime string: bool, comptime v: []const u8) []const u8 {
+     return "<｜DSML｜ parameter name=\"" ++ key ++ "\" string=\"" ++ (if (string) "true" else "false") ++ "\">" ++ v ++ "</｜DSML｜ parameter>\n";
+ }
+@@ -275,31 +280,31 @@ test "forced tools through xgrammar: local $defs, unanchored pattern search, and
+         defer l.f.free(g);
+         if (st == .deepseek) {
+             // Multi-character + multiline string for \S, required id before optional description, optional tag omitted
+-            try std.testing.expect(try l.admits(g, "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++            try std.testing.expect(try l.admits(g, "<｜DSML｜ calls><｜DSML｜ invoke name=\"plan\">" ++
+                 "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">Line 1\nLine 2</｜DSML｜ parameter>" ++
+                 "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1,\"description\":\"first step\"},{\"id\":2}]</｜DSML｜ parameter>" ++
+-                "</｜DSML｜invoke></｜DSML｜function_calls>"));
++                "</｜DSML｜ invoke></｜DSML｜ calls>"));
+             // Optional tag anchored ^[a-z]+$ accepts lowercase, rejects digits
+-            try std.testing.expect(try l.admits(g, "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++            try std.testing.expect(try l.admits(g, "<｜DSML｜ calls><｜DSML｜ invoke name=\"plan\">" ++
+                 "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
+                 "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
+                 "<｜DSML｜ parameter name=\"tag\" string=\"true\">alpha</｜DSML｜ parameter>" ++
+-                "</｜DSML｜invoke></｜DSML｜function_calls>"));
+-            try std.testing.expect(!try l.admits(g, "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++                "</｜DSML｜ invoke></｜DSML｜ calls>"));
++            try std.testing.expect(!try l.admits(g, "<｜DSML｜ calls><｜DSML｜ invoke name=\"plan\">" ++
+                 "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
+                 "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
+                 "<｜DSML｜ parameter name=\"tag\" string=\"true\">bad1</｜DSML｜ parameter>" ++
+-                "</｜DSML｜invoke></｜DSML｜function_calls>"));
++                "</｜DSML｜ invoke></｜DSML｜ calls>"));
+             // Whitespace-only conclusion violates \S
+-            try std.testing.expect(!try l.admits(g, "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++            try std.testing.expect(!try l.admits(g, "<｜DSML｜ calls><｜DSML｜ invoke name=\"plan\">" ++
+                 "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">   </｜DSML｜ parameter>" ++
+                 "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
+-                "</｜DSML｜invoke></｜DSML｜function_calls>"));
++                "</｜DSML｜ invoke></｜DSML｜ calls>"));
+             // Missing required id in PlanStep is rejected
+-            try std.testing.expect(!try l.admits(g, "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++            try std.testing.expect(!try l.admits(g, "<｜DSML｜ calls><｜DSML｜ invoke name=\"plan\">" ++
+                 "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
+                 "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"description\":\"no id\"}]</｜DSML｜ parameter>" ++
+-                "</｜DSML｜invoke></｜DSML｜function_calls>"));
++                "</｜DSML｜ invoke></｜DSML｜ calls>"));
+         } else {
+             // .json style hoists $defs to root and enforces the same normalized schema
+             try std.testing.expect(try l.admits(g, "<tool_call>{\"name\":\"plan\",\"arguments\":{\"conclusion\":\"multi char\",\"steps\":[{\"id\":1,\"description\":\"step one\"}]}}</tool_call>"));
+@@ -335,18 +340,18 @@ test "auto tools combined with structured output through xgrammar (#385)" {
+         \\{"both":"orca","empty":"ant","unset":"DeepSeek-V4.1-Flash-1214"}
+     ;
+ 
+-    const call_dsml_ok = comptime dsml("read_source", param("file", true, "client.py"));
+-    const call_dsml_bad_enum = comptime dsml("read_source", param("file", true, "other.py"));
++    const call_dsml_ok = comptime native("read_source", param("file", true, "client.py"));
++    const call_dsml_bad_enum = comptime native("read_source", param("file", true, "other.py"));
+     const p_client = comptime param("file", true, "client.py");
+     const p_served = comptime param("file", true, "served_model.py");
+-    const call_dsml_parallel = "<｜DSML｜function_calls>\n" ++
+-        "<｜DSML｜invoke name=\"read_source\">\n" ++
++    const call_dsml_parallel = "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"read_source\">\n" ++
+         p_client ++
+-        "</｜DSML｜invoke>\n" ++
+-        "<｜DSML｜invoke name=\"read_source\">\n" ++
++        "</｜DSML｜ invoke>\n" ++
++        "<｜DSML｜ invoke name=\"read_source\">\n" ++
+         p_served ++
+-        "</｜DSML｜invoke>\n" ++
+-        "</｜DSML｜function_calls>";
++        "</｜DSML｜ invoke>\n" ++
++        "</｜DSML｜ calls>";
+     const call_json_ok = comptime hermes("read_source", "{\"file\":\"client.py\"}");
+     const call_json_bad = comptime hermes("read_source", "{\"file\":\"other.py\"}");
+     const call_xml_ok = comptime qwen("read_source", qp("file", "client.py"));
