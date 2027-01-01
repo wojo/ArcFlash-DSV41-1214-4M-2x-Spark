@@ -131,7 +131,7 @@ class V180SpeedKnobTests(unittest.TestCase):
             r = run_env({"PROFILE": prof})
             self.assertEqual(r.returncode, 0, f"{prof}: {r.stderr}")
             lines = r.stdout.splitlines()
-            for key in ("FAST_BPE", "L39_PRUNE", "CED_PREFIX", "TOOL_KEY_ORDER", "HOST_MEMORY", "CALIB_COMM", "PF_DENSE_NARROW"):
+            for key in ("FAST_BPE", "L39_PRUNE", "CED_PREFIX", "CED_REPLY_LOGPROBS", "TOOL_KEY_ORDER", "HOST_MEMORY", "CALIB_COMM", "PF_DENSE_NARROW"):
                 self.assertEqual(lines.count(f"TF_DSV41_{key}=1"), 1, f"{prof}:{key}")
             for key in (
                 "BLOCK_VERIFY",
@@ -144,7 +144,6 @@ class V180SpeedKnobTests(unittest.TestCase):
                 "MAX_DRAFT_B8",
                 "PF_YIELD_ACTIVE_ROWS",
                 "STREAM_GROUP",
-                "CED_REPLY_LOGPROBS",
             ):
                 self.assertFalse([ln for ln in lines if f"TF_DSV41_{key}=" in ln], f"{prof}:{key}")
             self.assertFalse([ln for ln in lines if "TF_TP_ROCE_WFE=" in ln])
@@ -156,14 +155,16 @@ class V180SpeedKnobTests(unittest.TestCase):
         self.assertIn("TF_DSV41_EXPERT_TOPP=0.85", sl)
         self.assertIn("TF_DSV41_PF_SEARCH_SPLIT=all", sl)
         self.assertIn("TF_DSV41_PF_ROUTER_SPLIT=1", sl)
+        self.assertIn("TF_DSV41_GRAPHS_PRIME=1", sl)
 
-        rse = run_env({"PROFILE": "sprint", "EXPERT_TOPP": ""})
+        rse = run_env({"PROFILE": "sprint", "EXPERT_TOPP": "", "CED_REPLY_LOGPROBS": "0"})
         self.assertEqual(rse.returncode, 0, rse.stderr)
         sel = rse.stdout.splitlines()
         self.assertFalse([ln for ln in sel if "TF_DSV41_EXPERT_TOPP=" in ln])
         self.assertFalse([ln for ln in sel if "TF_DSV41_PF_EXPERT_TOPP=" in ln])
+        self.assertFalse([ln for ln in sel if "TF_DSV41_CED_REPLY_LOGPROBS=" in ln])
 
-        # explicit empty nullable override suppresses inherited TF_DSV41_* alias
+        # explicit empty nullable override suppresses inherited TF_DSV41_* alias; CED_DEVICE=0 suppresses CED_PREFIX and CED_REPLY_LOGPROBS
         rnull = run_env({
             "PROFILE": "quality",
             "DRAFT_TEMP_FLOOR": "",
@@ -176,7 +177,7 @@ class V180SpeedKnobTests(unittest.TestCase):
         })
         self.assertEqual(rnull.returncode, 0, rnull.stderr)
         nl = rnull.stdout.splitlines()
-        for key in ("BLOCK_VERIFY", "DRAFT_TEMP_FLOOR", "THINKINGLESS_PATH", "FAST_BPE", "CED_PREFIX"):
+        for key in ("BLOCK_VERIFY", "DRAFT_TEMP_FLOOR", "THINKINGLESS_PATH", "FAST_BPE", "CED_PREFIX", "CED_REPLY_LOGPROBS"):
             self.assertFalse([ln for ln in nl if f"TF_DSV41_{key}=" in ln], key)
 
     def test_opt_in_forwarding(self):

@@ -151,7 +151,7 @@ MAX_DRAFT_B6="${MAX_DRAFT_B6-${TF_DSV41_MAX_DRAFT_B6-0}}"
 MAX_DRAFT_B8="${MAX_DRAFT_B8-${TF_DSV41_MAX_DRAFT_B8-0}}"
 PF_YIELD_ACTIVE_ROWS="${PF_YIELD_ACTIVE_ROWS-${TF_DSV41_PF_YIELD_ACTIVE_ROWS-0}}"
 STREAM_GROUP="${STREAM_GROUP-${TF_DSV41_STREAM_GROUP-0}}"
-CED_REPLY_LOGPROBS="${CED_REPLY_LOGPROBS-${TF_DSV41_CED_REPLY_LOGPROBS-0}}"
+CED_REPLY_LOGPROBS="${CED_REPLY_LOGPROBS-${TF_DSV41_CED_REPLY_LOGPROBS-}}"
 LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
 # Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
 _explicit_front_split="${FRONT_SPLIT-${TF_DSV41_FRONT_SPLIT-}}"
@@ -299,6 +299,7 @@ case "$PROFILE" in
     GM_GU2="${GM_GU2:-1}"
     COEF_LATE="${COEF_LATE:-1}"
     MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-2}"
+    GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-1}}"
     CALIB="${CALIB:-measure}"
     ROCE_CPU="${ROCE_CPU:-18}"
     NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-8}"
@@ -971,7 +972,7 @@ v170_defaults
 v180_defaults() {
   local active=0
   case "$PROFILE" in turbo|quality|rb-quality|sprint) active=1 ;; esac
-  local fast_bpe_def=0 l39_def=0 ced_pfx_def=0 tko_def=0 hmem_def=0 ccomm_def=0 pfd_narrow_def=0
+  local fast_bpe_def=0 l39_def=0 ced_pfx_def=0 ced_lp_def=0 tko_def=0 hmem_def=0 ccomm_def=0 pfd_narrow_def=0
   local pf_search_def=0 pf_router_def=0
   if (( active )); then
     fast_bpe_def=1
@@ -990,6 +991,11 @@ v180_defaults() {
   _v170_set_default FAST_BPE "$fast_bpe_def"
   _v170_set_default L39_PRUNE "$l39_def"
   _v170_set_default CED_PREFIX "$ced_pfx_def"
+  # 0339: CED prefix reuse on reply-logprobs requests (0.00000000 max_abs_lp_delta cold-vs-warm top-20 on GB10)
+  if (( active )) && [[ "${CED_DEVICE:-0}" == 1 && "${CED_PREFIX:-0}" == 1 && "${CED_FINAL:-0}" == 1 && ( "${CED_CHAT:-0}" == 1 || "${CED_CHAT:-0}" == 2 ) ]]; then
+    ced_lp_def=1
+  fi
+  _v170_set_default CED_REPLY_LOGPROBS "$ced_lp_def"
   _v170_set_default TOOL_KEY_ORDER "$tko_def"
   _v170_set_default HOST_MEMORY "$hmem_def"
   _v170_set_default CALIB_COMM "$ccomm_def"
