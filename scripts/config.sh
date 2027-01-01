@@ -1585,11 +1585,13 @@ check_v171_knobs() {
 check_v180_knobs() {
   local extra key
   for key in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX COPY_ADAPT TOOL_KEY_ORDER HOST_MEMORY \
-             FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT; do
+             FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT PF_DENSE_NARROW; do
     local val="${!key}" tf="TF_DSV41_$key"
     [[ "$val" =~ ^[01]$ ]] || die "$key must be 0 or 1, not $val"
     [[ "${!tf:-$val}" == "$val" ]] || die "$key conflicts with $tf"
   done
+  [[ "$TOOL_NAME_ALIAS" =~ ^[01]$ ]] || die "TOOL_NAME_ALIAS must be 0 or 1, not $TOOL_NAME_ALIAS"
+  [[ "${TENSORFOLD_TOOL_NAME_ALIAS:-$TOOL_NAME_ALIAS}" == "$TOOL_NAME_ALIAS" ]] || die "TOOL_NAME_ALIAS conflicts with TENSORFOLD_TOOL_NAME_ALIAS"
   [[ "$ROCE_WFE" =~ ^[01]$ ]] || die "ROCE_WFE must be 0 or 1, not $ROCE_WFE"
   [[ "${TF_TP_ROCE_WFE:-$ROCE_WFE}" == "$ROCE_WFE" ]] || die "ROCE_WFE conflicts with TF_TP_ROCE_WFE"
   if [[ -n "$ROCE_WFE_SPIN" ]]; then
@@ -1625,7 +1627,8 @@ check_v180_knobs() {
       TF_DSV41_COPY_ADAPT|TF_DSV41_TOOL_KEY_ORDER|TF_DSV41_HOST_MEMORY|TF_DSV41_ENGRAM_IDLE_TRIM_S|\
       TF_TP_ROCE_WFE|TF_TP_ROCE_WFE_SPIN|TF_DSV41_FAST_BPE|TF_DSV41_DRAFT_TEMP_SCALE_TOPK|\
       TF_DSV41_DRAFT_TEMP_FLOOR|TF_DSV41_ENGRAM_ASYNC|TF_DSV41_ENGRAM_IO_LANES|TF_DSV41_ENGRAM_IO_DEPTH|\
-      TF_DSV41_ENGRAM_TRACE|TF_DSV41_L39_PRUNE|TF_DSV41_CALIB_COMM|TF_DSV41_COPY_PREDICT)
+      TF_DSV41_ENGRAM_TRACE|TF_DSV41_L39_PRUNE|TF_DSV41_CALIB_COMM|TF_DSV41_COPY_PREDICT|\
+      TF_DSV41_PF_DENSE_NARROW|TENSORFOLD_TOOL_NAME_ALIAS)
         die "Set ${extra%%=*} directly so both ranks validate it" ;;
     esac
   done

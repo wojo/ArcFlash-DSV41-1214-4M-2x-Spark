@@ -121,6 +121,7 @@ class V180SpeedKnobTests(unittest.TestCase):
                 "DRAFT_TEMP_FLOOR": "0.7",
                 "ENGRAM_IO_LANES": "2",
                 "ENGRAM_IO_DEPTH": "1024",
+                "TOOL_NAME_ALIAS": "1",
             }
         )
         r = run_env(cfg)
@@ -128,6 +129,7 @@ class V180SpeedKnobTests(unittest.TestCase):
         lines = r.stdout.splitlines()
         for key in V180_DSV41_FLAGS:
             self.assertIn(f"TF_DSV41_{key}=1", lines)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=1", lines)
         self.assertIn("TF_DSV41_ENGRAM_IDLE_TRIM_S=300", lines)
         self.assertIn("TF_TP_ROCE_WFE=1", lines)
         self.assertIn("TF_TP_ROCE_WFE_SPIN=2048", lines)
@@ -186,10 +188,18 @@ class V180SpeedKnobTests(unittest.TestCase):
             {"L39_PRUNE": "2"},
             {"CALIB_COMM": "2"},
             {"COPY_PREDICT": "2"},
+            {"PF_DENSE_NARROW": "off"},
+            {"PF_DENSE_NARROW": "2"},
+            {"PF_DENSE_NARROW": "1", "TF_DSV41_PF_DENSE_NARROW": "0"},
+            {"TOOL_NAME_ALIAS": "false"},
+            {"TOOL_NAME_ALIAS": "2"},
+            {"TOOL_NAME_ALIAS": "1", "TENSORFOLD_TOOL_NAME_ALIAS": "0"},
             {"EXTRA_TF_ENV": "TF_TP_ROCE_WFE=1"},
             {"EXTRA_TF_ENV": "TF_DSV41_ENGRAM_ASYNC=1"},
             {"EXTRA_TF_ENV": "TF_DSV41_FAST_BPE=1"},
             {"EXTRA_TF_ENV": "TF_DSV41_COPY_PREDICT=1"},
+            {"EXTRA_TF_ENV": "TF_DSV41_PF_DENSE_NARROW=0"},
+            {"EXTRA_TF_ENV": "TENSORFOLD_TOOL_NAME_ALIAS=1"},
         ):
             with self.subTest(bad=bad):
                 r = run_env(bad)
