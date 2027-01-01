@@ -1,0 +1,683 @@
+Subject: [PATCH] ArcFlash 0337 Subdivide active replay turns with parent ownership for TensorFold 1ce28b9630b8
+PF_YIELD_ACTIVE_ROWS preserves planner grants and the FP8 owner split. Require workspace and Engram checks. Check exact device bytes before promotion.
+Opt-in only, default off. Modified for ArcFlash. SPDX-License-Identifier: Apache-2.0
+
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -347,7 +347,18 @@
+             }
+         }.of;
+         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
+-        if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) try @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank);
++        if (try @import("serve_knobs.zig").engramX8(&@import("serve_knobs.zig").env)) {
++            const enabled = try @import("sys").environment.read(u32, "TF_DSV41_PF_YIELD_ACTIVE_ROWS", 0) != 0;
++            var receipt: [32]u8 = @splat(0);
++            const installed = @import("engram_x8_load.zig").install(&m.driver, &m.kernels, &m.weights, m.tcfg.rank, if (enabled) &receipt else null);
++            if (enabled) {
++                if (world > 1) try comm.barrier();
++                const agreed = @import("session_protocol.zig").agreeYield(&m.session.plan, if (installed) |_| receipt else |_| null);
++                try installed;
++                try agreed;
++                std.log.info("dsv41 yield Engram probes agreed on rank {d}", .{m.tcfg.rank});
++            } else try installed;
++        }
+         if (try @import("serve_knobs.zig").ixWpKernel(&@import("serve_knobs.zig").env)) try @import("ix_wp_load.zig").install(&m.driver, &m.kernels, &m.weights, gpa, m.tcfg.rank);
+         if (m.dev_arena) |x| try x.endPageSort(m.tcfg.rank);
+         tr.step("weights", cuda.usage(false));
+diff --git a/zig/src/families/deepseek_v41/engram_x8_load.zig b/zig/src/families/deepseek_v41/engram_x8_load.zig
+--- a/zig/src/families/deepseek_v41/engram_x8_load.zig
++++ b/zig/src/families/deepseek_v41/engram_x8_load.zig
+@@ -10,9 +10,11 @@
+
+ /// Every engram.wkv this rank holds, packed; the order of its sums asked, and its bytes compared with the GEMM's, at
+ /// every row count: an unknown order or another byte stops the boot here, not a window later.
+-pub fn install(d: *const cuda.Driver, k: *const dk.Kernels, weights: *Weights, rank: u32) !void {
++pub fn install(d: *const cuda.Driver, k: *const dk.Kernels, weights: *Weights, rank: u32, receipt: ?*[32]u8) !void {
+     const pb = k.plain_blas orelse return error.EngramX8NeedsCublasLt;
+     const f = try k.engramX8();
++    const test_yield = receipt != null;
++    const limit = if (test_yield) try @import("sys").environment.read(usize, "TF_DSV41_PREFILL_DECODE_ROWS", 0) else 0;
+     var added: usize = 0;
+     var it = weights.map.iterator();
+     while (it.next()) |e| if (std.mem.endsWith(u8, e.key_ptr.*, ".engram.wkv.plain")) {
+@@ -36,6 +38,17 @@
+             p.* = order.parts;
+         }
+         try pb.compareTwin(d, weights.gpa, twin);
++        if (test_yield) {
++            const sample = try pb.compareYield(d, weights.gpa, twin, limit);
++            // Weight map iteration order can differ. Bind each sample to
++            // its unique full name before folding the set on this rank.
++            var h = std.crypto.hash.sha2.Sha256.init(.{});
++            h.update(e.key_ptr.*);
++            h.update(&sample);
++            const bound = h.finalResult();
++            for (receipt.?, bound) |*byte, b| byte.* ^= b;
++            log.info("yield Engram check passed on rank {d} for {s}, M=512..{d} step 8", .{ rank, e.key_ptr.*, limit / 2 });
++        }
+         try pb.addTwin(twin);
+         if (rank == 0) log.info("engram x8: {s} also in 8 bits, every value exact, the same bytes out at 2-16 rows; parts of k at 2-16 rows as cuBLASLt cuts it: {any}", .{ e.key_ptr.*, parts });
+     };
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 199, 106, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 199, 107, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1", "2048" }) |raw| try check("TF_DSV41_PF_YIELD_ACTIVE_ROWS", raw, true);
++    for ([_][]const u8{ "-1", "2049", "1.5" }) |raw| try check("TF_DSV41_PF_YIELD_ACTIVE_ROWS", raw, false);
+     for ([_][]const u8{ "0", "1", "5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B6", raw, true);
+     for ([_][]const u8{ "-1", "6", "1.5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B6", raw, false);
+     for ([_][]const u8{ "0", "1", "5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B8", raw, true);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -51,6 +51,7 @@
+     cfg: *const Config,
+     widths: *const block.Widths,
+     opts: block.Options,
++    pf_owner0: ?u32 = null, // scoped to a single yielded piece on both ranks
+     runner: *run.Runner,
+     comm: tp.collective.Collective,
+     /// the window's calls by row count, emitted once (arena-owned)
+@@ -272,6 +273,7 @@
+     pub fn prefill(f: *Forward, ids: []const u32) !void {
+         if (f.slot.pending != null) return error.BadWindow;
+         if (ids.len == 0) return;
++        if (f.pf_owner0) |cut| try @import("kv").sched.slicing.check(ids.len, cut);
+         f.gated = false; // prompt segments read their rows on the old path
+         if (f.leads()) {
+             // [op, total, offset, ids...] frames (planlink takes up to 64M words a frame; a prompt is a few)
+@@ -283,7 +285,7 @@
+                 const m = @min(frame, ids.len - at);
+                 msg[0] = op_prefill;
+                 msg[1] = @intCast(ids.len);
+-                msg[2] = @intCast(at);
++                msg[2] = if (f.pf_owner0) |cut| -1 - @as(i64, cut) else @intCast(at);
+                 for (ids[at .. at + m], msg[3 .. 3 + m]) |t, *y| y.* = t;
+                 try f.link.?.send(msg[0 .. 3 + m]);
+             }
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -98,6 +98,7 @@
+ /// 69: [op, total, offset, score_total, keep_last, ids...] prefill with prompt_logprobs; 70: [op, count] window logits
+ pub const op_prefill_lp: i64 = 69;
+ pub const op_window_lp: i64 = 70;
++pub const op_yield_capacity: i64 = 72;
+
+ /// A timed run's start or end on every rank: the leader sends the mark, then this rank syncs and reads its clock.
+ pub fn calibMark(f: *Forward) !u64 {
+@@ -292,9 +293,20 @@
+             try picks.resize(f.gpa, @intCast(msg[1]));
+             try f.greedy(picks.items);
+         },
++        op_yield_capacity => {
++            if (msg.len != 1 or try @import("sys").environment.read(u32, "TF_DSV41_PF_YIELD_ACTIVE_ROWS", 0) == 0) return error.BadPlan;
++            _ = try @import("forward_prefill.zig").yieldCapacity(f);
++        },
+         op_prefill => {
++            if (msg.len < 3 or msg[1] < 0) return error.BadPlan;
+             const total: usize = @intCast(msg[1]);
+-            const at: usize = @intCast(msg[2]);
++            const tagged = msg[2] < 0;
++            if (tagged) {
++                const goal = try @import("sys").environment.read(u32, "TF_DSV41_PF_YIELD_ACTIVE_ROWS", 0);
++                f.pf_owner0 = try @import("kv").sched.slicing.decode(msg[2], total, msg.len - 3, goal != 0);
++            }
++            defer f.pf_owner0 = null;
++            const at: usize = if (tagged) 0 else @intCast(msg[2]);
+             if (at == 0) prompt.clearRetainingCapacity();
+             if (at != prompt.items.len) return error.BadPlan;
+             for (msg[3..]) |t| try prompt.append(f.gpa, @intCast(t));
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -328,6 +328,14 @@
+ pub const K4 = pf_k4.K4;
+ pub const segmentRows = pf_k4.segmentRows;
+ const wsAgreed = pf_k4.wsAgreed;
++
++/// Same rank-wide capacity decision as a parent prefill. Children then
++/// fit in the base forward even when the larger slab is later released.
++pub fn yieldCapacity(f: *Forward) !usize {
++    const st = state(f);
++    if (st.k4) st.ws_ok = try wsAgreed(f);
++    return segmentRows(f);
++}
+ pub const k4Options = pf_k4.k4Options;
+ const k4OptionsRows = pf_k4.k4OptionsRows;
+ pub const wsPair = pf_k4.wsPair;
+@@ -366,6 +374,7 @@
+     st.ws_ok = true;
+     if (st.k4 or (st.mode == .replay and f.opts.pf_tbo)) st.ws_ok = try wsAgreed(f);
+     const seg: usize = segmentRows(f);
++    if (f.pf_owner0 != null and (ids.len > seg or st.mode != .replay or f.opts.pf_tbo)) return error.BadPlan;
+     st.prefetched_next = false;
+     defer st.prefetched_next = false;
+     defer st.next.clearRetainingCapacity();
+@@ -634,7 +643,10 @@
+     st.prefetched_next = false;
+     // TF_DSV41_PF_4K: a segment past the forward's rows runs in the workspace (its own roles: block_prefill.ownCalls)
+     const big = part != .rewind and st.k4 and st.ws_ok and n > f.opts.prefill_rows;
+-    const o = if (big) k4OptionsRows(image_opts.segmentOptions(f, ids), st.k4ws.activeRows()) else image_opts.segmentOptions(f, ids);
++    var o = if (big) k4OptionsRows(image_opts.segmentOptions(f, ids), st.k4ws.activeRows()) else image_opts.segmentOptions(f, ids);
++    // Force the regular TP split path for the 2048 boundary too. Its
++    // mhc_swap handles both partials using the original FP8 ownership.
++    if (f.pf_owner0 != null) o.cqsp.stage = .off;
+     const emitted = if (replay) block_prefill.emitReplay(a, f.cfg, f.widths, o, layers, n, @intCast(start), part) else block_prefill.emitPrefill(a, f.cfg, f.widths, o, layers, n, @intCast(start), head);
+     const plain = emitted catch |e| {
+         if (e == error.Unsupported) if (!quiet) log.warn("prefill: the {d}-row segment at {d} is not on the prefill path (block_prefill: Unsupported)", .{ n, start });
+diff --git a/zig/src/families/deepseek_v41/kv/pf_yield.zig b/zig/src/families/deepseek_v41/kv/pf_yield.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/pf_yield.zig
+@@ -0,0 +1,53 @@
++//! Optional subdivisions of one already budgeted TP2 replay-encoder piece.
++//! A partition carries the parent FP8 ownership boundary, including the
++//! cases where every row of this child belonged to one rank.
++const std = @import("std");
++pub const floor: u64 = 1024;
++pub const ceiling: u64 = 2048;
++pub const Parent = struct { mid: u64, end: u64 };
++pub const Hint = struct { start: u64, end: u64, owner0: u32 };
++pub const Admission = struct {
++    ctx: *anyopaque,
++    capacity: *const fn (*anyopaque) anyerror!usize,
++};
++
++pub fn valid(goal: u64) bool {
++    return goal == 0 or (goal >= floor and goal <= ceiling and goal % 16 == 0);
++}
++
++pub fn begin(start: u64, end: u64, goal: u64) ?Parent {
++    if (goal == 0 or start % 16 != 0 or end % 16 != 0 or end <= start) return null;
++    const n = end - start;
++    if (n <= goal or n < 2 * floor or n > 16256) return null;
++    return .{ .mid = start + n / 2, .end = end };
++}
++
++// Keep the same number of children as the smallest feasible balanced
++// partition, subject to the 1024-row precision floor. A soft goal avoids
++// creating a final child below this floor.
++pub fn next(parent: Parent, start: u64, goal: u64) Hint {
++    const left = parent.end - start;
++    const count = @min(left / floor, 1 + (left - 1) / goal);
++    const rows = std.mem.alignForward(u64, 1 + (left - 1) / count, 16);
++    std.debug.assert(floor <= rows and rows <= ceiling);
++    return .{ .start = start, .end = start + rows, .owner0 = @intCast(@min(rows, parent.mid -| start)) };
++}
++
++pub fn check(n: usize, cut: u32) !void {
++    if (n < floor or n > ceiling or n % 16 != 0 or cut > n or cut % 8 != 0) return error.BadPlan;
++}
++
++// Nonnegative offsets are the original (possibly fragmented) protocol.
++// Only an agreed, whole single-frame piece may use a negative offset.
++pub fn decode(offset: i64, total: usize, words: usize, enabled: bool) !u32 {
++    if (!enabled or offset >= 0 or offset < -2049 or total != words) return error.BadPlan;
++    const cut: u32 = @intCast(-1 - offset);
++    try check(total, cut);
++    return cut;
++}
++
++pub const Span = struct { first: usize, rows: usize };
++pub fn rounded(n: usize, owner0: u32, rank: u32) Span {
++    // Each rank rounds exactly the partial that was remote to the original owner.
++    return if (rank == 0) .{ .first = owner0, .rows = n - owner0 } else .{ .first = 0, .rows = owner0 };
++}
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const sess = @import("sess.zig");
+ const sessions = @import("sessions");
++pub const slicing = @import("pf_yield.zig");
+
+ pub const grid: u64 = 16;
+ pub const GiB: f64 = @floatFromInt(@as(u64, 1) << 30);
+@@ -181,6 +182,7 @@
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+     even_rows: u64 = 0, // Balance a nonzero tail below this threshold (0 disables balancing).
+     decode_rows: u64 = 0, // TF_DSV41_PREFILL_DECODE_ROWS: cap piece rows while any slot is decoding (0: disabled)
++    yield_rows: u64 = 0,
+     debt_bound: bool = false, // TF_DSV41_DEBT_BOUND: a new decoder is owed the last piece alone
+     oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+@@ -208,6 +210,8 @@
+             if (v > 0 and (v < grid or v % grid != 0)) return error.BadSettings;
+             s.decode_rows = v;
+         }
++        s.yield_rows = (try envInt("TF_DSV41_PF_YIELD_ACTIVE_ROWS")) orelse 0;
++        if (!slicing.valid(s.yield_rows)) return error.BadSettings;
+         s.long_512 = try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_LONG_512", false);
+         s.pace2 = try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_PACE2", false);
+         s.debt_bound = try @import("sys").environment.read(bool, "TF_DSV41_DEBT_BOUND", false);
+@@ -267,7 +271,7 @@
+ }
+
+ /// A queued request as the planner sees it (`key`: the host's handle for it).
+-pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, image: bool = false };
++pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, image: bool = false, prompt_lp: bool = false };
+
+ /// The session store's side of an admission (sessions_gpu.zig on the GPU path; the host gate's store in the test).
+ pub const Store = struct {
+@@ -306,6 +310,8 @@
+ pub const Seq = struct {
+     key: usize,
+     image: bool = false,
++    prompt_lp: bool = false,
++    grant: ?struct { order: usize, end: u64, save: bool, parent: ?slicing.Parent } = null,
+     n: u64,
+     submitted: f64,
+     done: u64, // prompt tokens in the slot's state (prefill progress)
+@@ -336,7 +342,7 @@
+ pub const max_cuts: usize = 8;
+
+ /// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
+-pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
++pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true, owner0: ?u32 = null };
+
+ pub const Counts = struct {
+     widened: u64 = 0,
+@@ -392,6 +398,8 @@
+     gpa: std.mem.Allocator,
+     s: Settings,
+     fair: Fairness,
++    yield_admission: ?slicing.Admission = null,
++    yield_fallbacks: u64 = 0,
+     backlog: bool = false,
+     ready: usize = 0,
+     gap: u2 = 2,
+@@ -485,7 +493,7 @@
+         r.longs += @intFromBool(long);
+         if (price) |pr| r.owed += pr.total();
+         r.admitted += 1;
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .image = job.image, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price });
++        try p.seqs.append(p.gpa, .{ .key = job.key, .image = job.image, .prompt_lp = job.prompt_lp, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+
+@@ -569,8 +577,114 @@
+         return true;
+     }
+
++    /// Snapshot the normal round first, including its mark, save, fairness
++    /// and even-tail decisions. A pending entry belongs to its slot, so
++    /// cancellation or reuse of the host job address cannot revive it.
++    pub fn plan(p: *Planner, mem: ?Meminfo, out: *std.ArrayList(Piece), finals: *std.ArrayList(usize)) !void {
++        if (p.s.yield_rows == 0) return p.basePlan(mem, out, finals);
++        if (p.nextGrant()) |x| {
++            out.clearRetainingCapacity();
++            finals.clearRetainingCapacity();
++            p.beside = for (p.seqs.items) |q| {
++                if (q.decoding) break true;
++            } else false;
++            // A newly admitted full-prefix hit never has to wait behind
++            // already granted work. Preserve the stock damaged-slot rule.
++            for (p.seqs.items) |*q| if (!q.decoding and q.grant == null and q.done == q.n - 1) {
++                if (!q.damaged) try finals.append(p.gpa, q.key);
++                q.decoding = true;
++            };
++            if (finals.items.len != 0) return;
++            return p.drain(x, out, finals);
++        }
++        try p.basePlan(mem, out, finals);
++        if (!p.beside or out.items.len == 0 or p.s.long_512 or p.s.pace2 or p.s.adapt != null or p.s.oldest_pct != 0) return;
++
++        var split = false;
++        var largest: u64 = 0;
++        var shorts: usize = 0;
++        for (out.items) |piece| {
++            const x = p.seq(piece.key) orelse return error.BadSettings;
++            if (x.image or x.prompt_lp or x.damaged or !piece.run) return;
++            const n = piece.end - piece.start;
++            if (n < 512) shorts += 1;
++            largest = @max(largest, n);
++            if (slicing.begin(piece.start, piece.end, p.s.yield_rows) != null) split = true;
++        }
++        if (!split) return;
++        // The stock forward can reduce the segment capacity to 2048 under
++        // pressure. Don't infer a single owner cut across fallback segments.
++        const capacity = if (p.yield_admission) |gate| try gate.capacity(gate.ctx) else p.s.rows;
++        if (largest > capacity) {
++            p.yield_fallbacks +|= 1;
++            return;
++        }
++        // Keep all possible SHORT_JOIN pieces together, in stock order.
++        // It scans later pieces by class, skipping every size >= 512.
++        // The general PIECE_RUNS path is excluded at startup.
++        var immediate: usize = 0;
++        for (out.items, 0..) |piece, i| {
++            if (shorts > 1 and piece.end - piece.start < 512) {
++                out.items[immediate] = piece;
++                immediate += 1;
++                continue;
++            }
++            const x = p.seq(piece.key).?;
++            x.grant = .{ .order = i, .end = piece.end, .save = piece.save, .parent = slicing.begin(piece.start, piece.end, p.s.yield_rows) };
++            x.done = piece.start;
++            if (piece.save) x.save_at = piece.end;
++            x.decoding = false;
++        }
++        // Leave unrelated ready hits in this round. Only finals attached
++        // to a split grant move to the end of their own work.
++        var keep: usize = 0;
++        for (finals.items) |key| {
++            const x = p.seq(key).?;
++            if (x.grant != null) continue;
++            finals.items[keep] = key;
++            keep += 1;
++        }
++        finals.shrinkRetainingCapacity(keep);
++        out.shrinkRetainingCapacity(immediate);
++        if (immediate == 0) try p.drain(p.nextGrant().?, out, finals);
++    }
++
++    fn nextGrant(p: *Planner) ?*Seq {
++        var first: ?*Seq = null;
++        for (p.seqs.items) |*x| if (x.grant) |g| {
++            if (first == null or g.order < first.?.grant.?.order) first = x;
++        };
++        return first;
++    }
++
++    fn drain(p: *Planner, x: *Seq, out: *std.ArrayList(Piece), finals: *std.ArrayList(usize)) !void {
++        const g = x.grant.?;
++        // Keep one independent gap for a full CED finish on a large last piece.
++        if (x.done == g.end) {
++            if (g.end != x.n - 1) return error.BadSettings;
++            try finals.append(p.gpa, x.key);
++            x.grant = null;
++            x.decoding = true;
++            return;
++        }
++        if (x.n - 1 - x.done > p.s.short and !p.fair.allow(p.beside)) return;
++        const child = if (g.parent) |parent| slicing.next(parent, x.done, p.s.yield_rows) else null;
++        const end = if (child) |c| c.end else g.end;
++        const save = g.save and end == g.end;
++        try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .owner0 = if (child) |c| c.owner0 else null });
++        x.done = end;
++        if (save) x.save_at = null;
++        if (end < g.end) return;
++        if (end == x.n - 1) {
++            if (child != null and p.beside) return;
++            try finals.append(p.gpa, x.key);
++            x.decoding = true;
++        }
++        x.grant = null;
++    }
++
+     /// This round's pieces (`out`, in order) and the requests whose prompts are in (`finals`); `mem` for adaptive rows.
+-    pub fn plan(p: *Planner, mem: ?Meminfo, out: *std.ArrayList(Piece), finals: *std.ArrayList(usize)) !void {
++    pub fn basePlan(p: *Planner, mem: ?Meminfo, out: *std.ArrayList(Piece), finals: *std.ArrayList(usize)) !void {
+         out.clearRetainingCapacity();
+         finals.clearRetainingCapacity();
+         var decoders: usize = 0;
+@@ -742,6 +856,7 @@
+         for (p.seqs.items) |*x| if (x.damaged) {
+             x.damaged = false;
+             x.even_avail = 0;
++            x.grant = null;
+             x.done = 0;
+             x.decoding = false;
+             x.long = x.n > p.s.long_prompt;
+diff --git a/zig/src/families/deepseek_v41/mhc_split_glue.zig b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+--- a/zig/src/families/deepseek_v41/mhc_split_glue.zig
++++ b/zig/src/families/deepseek_v41/mhc_split_glue.zig
+@@ -67,7 +67,27 @@
+     const p_addr = try r.tensorAddr(part);
+     const r_addr = try r.tensorAddr(recv);
+     const send_addr = p_addr + @as(usize, @intCast(sp.send_row)) * row_bytes;
+-    if (f.opts.mhc_pf_fp8_comm) {
++    const repair = if (f.pf_owner0) |owner0| f.opts.mhc_pf_fp8_comm and owner0 != cut.h0 else false;
++    if (repair) {
++        // Round on the producing rank, then transport BF16. The original
++        // owner still receives [rank0, rank1] rounding semantics even on
++        // rows that change compute rank. Reuse the as-yet dead swap arena.
++        const py = @import("kv").sched.slicing;
++        const owner0 = f.pf_owner0.?;
++        try py.check(@intCast(n), owner0);
++        if (@mod(D, 16) != 0 or !cut.even()) return error.BadGlue;
++        const q = py.rounded(@intCast(n), owner0, rank);
++        const rs = mhc_split.fp8RowStride(@intCast(D));
++        const extent = @as(usize, @intCast(n)) * row_bytes;
++        if (rs * q.rows > extent or (p_addr < r_addr + extent and r_addr < p_addr + extent)) return error.BadGlue;
++        if (q.rows != 0) {
++            const src = p_addr + q.first * row_bytes;
++            const k = r.kernels.others(r.stream);
++            try dk.mhc_pf_fused.quantRowE4m3(k, .{ .src = src, .dst = r_addr, .rows = @intCast(q.rows), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(q.rows) });
++            try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = r_addr, .dst = src, .rows = @intCast(q.rows), .cols = @intCast(D), .row_stride = @intCast(rs), .pad_rows = @intCast(q.rows) });
++        }
++        try f.comm.allGather(send_addr, r_addr, @intCast(sp.count * D), .bf16, r.stream.handle);
++    } else if (f.opts.mhc_pf_fp8_comm) {
+         if (@mod(D, 16) != 0) return error.BadGlue;
+         const rs = mhc_split.fp8RowStride(@intCast(D));
+         const shard_bytes: usize = @as(usize, @intCast(sp.count)) * rs;
+diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
+--- a/zig/src/families/deepseek_v41/plain_blas.zig
++++ b/zig/src/families/deepseek_v41/plain_blas.zig
+@@ -211,6 +211,77 @@
+         return gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
+     }
+
++    /// Empirical guard for the two owned-row Engram projections. Compare
++    /// the same 16 nonconstant inputs at the front, middle and tail of
++    /// every possible M, on this rank with the actual weights and library.
++    /// This detects a changed algorithm. It cannot prove equality for all X.
++    pub fn compareYield(pb: *PlainBlas, d: *const cuda.Driver, gpa: std.mem.Allocator, t: engram_x8.Twin, max_rows: usize) ![32]u8 {
++        if (max_rows < 2048 or max_rows > 8064 or max_rows % 16 != 0 or pb.len >= capacity)
++            return error.BadYieldSettings;
++        const largest = max_rows / 2;
++        const n: usize = @intCast(t.n);
++        const k: usize = @intCast(t.k);
++        if (n == 0 or n > 25600 or k != 6144) return error.BadYieldEngram;
++        const stream: cuda.Stream = .borrowed(d, null);
++        const hx = try gpa.alloc(u16, 16 * k);
++        defer gpa.free(hx);
++        var rng: u64 = 0xcafbb9de45178d29;
++        for (hx) |*v| v.* = engram_x8.probe(&rng);
++        var x = try cuda.DeviceBuffer.allocVia(d, 2 * largest * k, null);
++        defer x.free();
++        var y = try cuda.DeviceBuffer.allocVia(d, 2 * largest * n, null);
++        defer y.free();
++        var row: usize = 0;
++        while (row < largest) : (row += 16)
++            try x.upload(2 * row * k, std.mem.sliceAsBytes(hx[0 .. @min(16, largest - row) * k]));
++        const want = try gpa.alloc(u16, 16 * n);
++        defer gpa.free(want);
++        const got = try gpa.alloc(u16, 16 * n);
++        defer gpa.free(got);
++        var parts: c_int = 0;
++        var scheme: c_int = 0;
++        var m: usize = 512;
++        while (m <= largest) : (m += 8) {
++            // Drop only a temporary append. Never evict a warm serving plan.
++            const prev = pb.len;
++            defer if (pb.len > prev) {
++                pb.entries[prev].gemm.deinit();
++                pb.len = prev;
++            };
++            const gemm = try pb.planned(.{ .m = m, .n = n, .k = k, .x_rs = k, .y_rs = n, .out_dt = .bf16 });
++            const split = try gemm.split();
++            if (m == 512) {
++                parts = split.parts;
++                scheme = split.scheme;
++            } else if (parts != split.parts or scheme != split.scheme) {
++                std.log.scoped(.dsv41).err("yield refused at Engram M={d}, split changed from {d}/{d} to {d}/{d}", .{ m, parts, scheme, split.parts, split.scheme });
++                return error.YieldSplitChanged;
++            }
++            try gemm.run(1.0, t.w, x.ptr, 0.0, y.ptr, pb.ws[0].ptr, pb.ws[0].len, stream.handle);
++            try stream.synchronize();
++            if (m == 512) try y.download(0, std.mem.sliceAsBytes(want));
++            for ([_]usize{ 0, m / 2 - 8, m - 16 }) |offset| {
++                try y.download(2 * offset * n, std.mem.sliceAsBytes(got));
++                for (0..16) |i| {
++                    const j = (offset + i) % 16;
++                    const samples = got[i * n ..][0..n];
++                    if (!std.mem.eql(u16, want[j * n ..][0..n], samples)) {
++                        std.log.scoped(.dsv41).err("yield refused at Engram M={d}, differing row {d}", .{ m, offset + i });
++                        return error.YieldEngramBytes;
++                    }
++                    if (m == 512) for (samples) |value| {
++                        if (value & 0x7f80 == 0x7f80) return error.YieldEngramNonFinite;
++                    };
++                }
++            }
++        }
++        var h = std.crypto.hash.sha2.Sha256.init(.{});
++        h.update(std.mem.asBytes(&parts));
++        h.update(std.mem.asBytes(&scheme));
++        h.update(std.mem.sliceAsBytes(want));
++        return h.finalResult();
++    }
++
+     /// The plan of a shape, made the first time it is asked for; valid until the next call.
+     pub fn planned(pb: *PlainBlas, key: Key) !*const lt_mod.Gemm {
+         for (pb.entries[0..pb.len]) |*e| {
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -60,6 +60,11 @@
+             st.k4ws.engram_reuse == .off and @import("expert_pair.zig").enabled(gt.f.opts);
+         s.sessions = gt.sessions != null;
+         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
++        if (s.yield_rows != 0) {
++            if (s.adapt != null or gt.f.opts.prefill_rows < 2048 or gt.f.opts.pf_tbo or gt.f.opts.pf_overlap != 0 or
++                !gt.f.opts.mhc_pf_split or st.mode != .replay or st.k4ws.engram_reuse != .off) return error.BadYieldSettings;
++            std.log.info("dsv41 active prefill goal={d} rows, parent cap={d}, solo={d}", .{ s.yield_rows, s.decode_rows, s.rows });
++        }
+         return s;
+     }
+
+@@ -113,7 +118,7 @@
+         h.cur = ask;
+         const store: ?sched.Store = if (h.gt.sessions != null) .{ .ctx = h, .vtable = &.{ .look = lookFn, .pool = poolFn } } else null;
+         const before = h.p.counts;
+-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s, .image = ask.images.len != 0 }, store, h.now(), h.memory()) catch |e| {
++        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s, .image = ask.images.len != 0, .prompt_lp = ask.prompt_logprobs }, store, h.now(), h.memory()) catch |e| {
+             words.* = @errorName(e);
+             return .refuse;
+         };
+@@ -214,10 +219,26 @@
+         if (damaged) h.p.damaged(key);
+     }
+
++    fn capacity(ctx: *anyopaque) anyerror!usize {
++        const f = self(ctx).gt.f;
++        if (!f.leads()) return 0;
++        try f.link.?.send(&.{@import("forward_follow.zig").op_yield_capacity});
++        return @import("forward_prefill.zig").yieldCapacity(f);
++    }
++
+     fn plan(ctx: *anyopaque, pieces: *std.ArrayList(api.Rounds.Piece), finals: *std.ArrayList(usize)) anyerror!void {
+         const h = self(ctx);
+         h.admits.clearRetainingCapacity(); // admitted streams that never began left through `left`
++        if (h.p.s.yield_rows != 0) h.p.yield_admission = .{ .ctx = ctx, .capacity = capacity };
++        const old_fallbacks = h.p.yield_fallbacks;
+         try h.p.plan(h.memory(), &h.pieces, &h.finals);
++        if (old_fallbacks != h.p.yield_fallbacks)
++            std.log.warn("dsv41 active prefill kept stock workspace segments, yield fallback count={d}", .{h.p.yield_fallbacks});
++        h.gt.yield_hint = null;
++        if (h.pieces.items.len == 1) {
++            const piece = h.pieces.items[0];
++            if (piece.owner0) |cut| h.gt.yield_hint = .{ .start = piece.start, .end = piece.end, .owner0 = cut };
++        }
+         pieces.clearRetainingCapacity();
+         finals.clearRetainingCapacity();
+         for (h.pieces.items) |x| try pieces.append(h.gpa, .{ .key = x.key, .start = x.start, .end = x.end, .save = x.save, .run = x.run });
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -121,7 +121,36 @@
+     const b6 = try env.read(u32, "TF_DSV41_MAX_DRAFT_B6", 0);
+     const b8 = try env.read(u32, "TF_DSV41_MAX_DRAFT_B8", 0);
+     wire[0] ^= (@as(i64, b6) << 34) | (@as(i64, b8) << 37); // bits 34..39
++    const quantum = try env.read(u32, "TF_DSV41_PF_YIELD_ACTIVE_ROWS", 0);
++    wire[0] ^= @as(i64, quantum) << 40; // bits 40..51
+     try agree(plan, fitted.protocol(wire));
++    if (quantum != 0) {
++        try agree(plan, settingsWire(&trialRaw, 337, &.{
++            "TF_DSV41_PREFILL",             "TF_DSV41_PREFILL_PIECES",    "TF_DSV41_OWN_PREFILL",      "TF_DSV41_PROMPT_TAIL",      "TF_DSV41_SLOTS",
++            "TF_DSV41_PF_16K",              "TF_DSV41_PF_8K",             "TF_DSV41_PF_4K",            "TF_DSV41_PREFILL_CHUNK",    "TF_DSV41_PREFILL_ROWS",
++            "TF_DSV41_PREFILL_DECODE_ROWS", "TF_DSV41_PREFILL_EVEN_ROWS", "TF_DSV41_PF_16K_MEMORY_OK", "TF_DSV41_PF_8K_MEMORY_OK",  "TF_DSV41_PF_4K_MEMORY_OK",
++            "TF_DSV41_PREFILL_OLDEST_PCT",  "TF_DSV41_PREFILL_PACE2",     "TF_DSV41_PREFILL_LONG_512", "TF_DSV41_PIECES_FLOOR",     "TF_DSV41_PF_TBO",
++            "TF_DSV41_PF_OVERLAP",          "TF_DSV41_MHC_PF_SPLIT",      "TF_DSV41_MHC_PF_FP8_COMM",  "TF_DSV41_MHC_PF_FUSED",     "TF_DSV41_ENGRAM_X8",
++            "TF_DSV41_ENGRAM_OWN_PF",       "TF_DSV41_ENGRAM_WKV_FP8",    "TF_DSV41_ENC_CQSP64",       "TF_DSV41_ENC_CQSP64_START", "TF_DSV41_FP8_ACC16",
++            "TF_DSV41_KV_SPLIT",            "TF_DSV41_RG_TC_MIN_ROWS",    "TF_DSV41_ROUTER_OWN",       "TF_DSV41_GM_FP8",           "TF_DSV41_PF_DENSE_FP8",
++            "TF_DSV41_PREFILL_ADAPT",       "TF_DSV41_PF_ENGRAM_REUSE",   "TF_DSV41_PIECE_RUNS",       "TF_DSV41_SHORT_JOIN",
++        }));
++        const active_cap = try env.read(u64, "TF_DSV41_PREFILL_DECODE_ROWS", 0);
++        if (active_cap < 2048 or active_cap > 8064 or active_cap % 16 != 0 or
++            !try env.read(bool, "TF_DSV41_ENGRAM_X8", false) or !try env.read(bool, "TF_DSV41_ENGRAM_OWN_PF", false))
++            return error.BadYieldSettings;
++        const pk = @import("serve_knobs.zig");
++        if ((try pk.prefillRows(&pk.env) orelse 2048) < 2048) return error.BadYieldSettings;
++        if (try env.read(bool, "TF_DSV41_PIECE_RUNS", false) or !@import("kv").sched.slicing.valid(quantum) or plan.world != 2 or try env.read(u32, "TF_DSV41_SLOTS", 1) < 2 or
++            !try env.read(bool, "TF_DSV41_PREFILL_PIECES", false) or !try env.read(bool, "TF_DSV41_OWN_PREFILL", false) or
++            !std.mem.eql(u8, trialRaw("TF_DSV41_PREFILL") orelse "", "replay") or try pk.promptTail(&pk.env) != .verify or
++            try env.read(bool, "TF_DSV41_PF_TBO", false) or try env.read(u32, "TF_DSV41_PF_OVERLAP", 0) != 0 or
++            try env.read(bool, "TF_DSV41_FP8_ACC16", false) or try env.read(u32, "TF_DSV41_PF_ENGRAM_REUSE", 0) != 0 or
++            try env.read(bool, "TF_DSV41_KV_SPLIT", false) or !try env.read(bool, "TF_DSV41_MHC_PF_SPLIT", false) or
++            try env.read(u64, "TF_DSV41_PREFILL_OLDEST_PCT", 0) != 0 or prefill_long_512 or prefill_pace2 or
++            (try env.read(bool, "TF_DSV41_PIECES_FLOOR", false) and try env.read(bool, "TF_DSV41_PREFILL_ADAPT", true)))
++            return error.BadYieldSettings;
++    }
+     if (b6 != 0 or b8 != 0) try agree(plan, settingsWire(&trialRaw, 336, &.{
+         "TF_DSV41_DRAFTS",       "TF_DSV41_DRAFT_DEPTH",    "TF_DSV41_DRAFT_PLAIN_STREAMS", "TF_DSV41_DEPTH_JOINT",
+         "TF_DSV41_LANE_ALLOC",   "TF_DSV41_FORESPARK",      "TF_DSV41_FORESPARK_BLEND",     "TF_DSV41_FORESPARK_HOST_MS",
+@@ -498,6 +527,14 @@
+     for (0..2) |i| try agree(plan, @bitCast(value[16 * i ..][0..16].*));
+ }
+
++/// A child's midline can change the rank computing a row. Both ranks
++/// must agree on the sampled BF16 bytes and reduction settings.
++pub fn agreeYield(plan: *tp.planlink.PlanLink, digest: ?[32]u8) !void {
++    try agree(plan, .{ 0x4453563459465031, @intFromBool(digest != null) });
++    const value = digest orelse return error.BadYieldEngram;
++    for (0..2) |i| try agree(plan, @bitCast(value[16 * i ..][0..16].*));
++}
++
+ pub fn agreeIx(plan: *tp.planlink.PlanLink, ready: bool) !void {
+     try agree(plan, .{ 0x4453563449585031, @intFromBool(ready) });
+ }
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -55,6 +55,7 @@
+
+ pub const GpuTarget = struct {
+     f: *fwd.Forward,
++    yield_hint: ?@import("kv").sched.slicing.Hint = null,
+     prompt_row: ?*LogRow = null,
+     prompt_k: u8 = 0,
+     /// rows a prefill window takes (the decode path's buckets; the forward plans buffers for them)
+@@ -525,6 +526,12 @@
+         const full = pf.state(t.f).mode == .full;
+         const sc = &t.slot_cuts[slot];
+         const cuts = sc.cutsIn(start, end);
++        if (t.yield_hint) |piece_hint| {
++            t.yield_hint = null;
++            if (piece_hint.start != start or piece_hint.end != end or (cuts.len != 0 and cuts[0] != end)) return error.BadPlan;
++            t.f.pf_owner0 = piece_hint.owner0;
++        }
++        defer t.f.pf_owner0 = null;
+         var from: u64 = start;
+         for (cuts) |c| {
+             if (c == end) break;
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -99,6 +99,7 @@
+     .{ .name = "TF_DSV41_FIRST_VERIFY_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 pending only, 2 pending plus at most one draft" },
+     .{ .name = "TF_DSV41_MAX_DRAFT_B6", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0..5 (default 0)" },
+     .{ .name = "TF_DSV41_MAX_DRAFT_B8", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0..5 (default 0)" },
++    .{ .name = "TF_DSV41_PF_YIELD_ACTIVE_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2048, .forms = "0..2048 (default 0)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

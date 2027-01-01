@@ -1,0 +1,117 @@
+Subject: [PATCH] ArcFlash 0339 Reuse pre-query CED for classified reply scoring for TensorFold 1ce28b9630b8
+CED_REPLY_LOGPROBS admits classified chat on a family with a pre-query snapshot. Every draw and reply score still comes from a fresh target row.
+Opt-in only, default off. Modified for ArcFlash. SPDX-License-Identifier: Apache-2.0
+
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -218,7 +218,7 @@
+     }
+
+     /// A family's share store: it keeps prompts as the cache does, and keys them by salt when `salted`.
+-    pub const ShareStore = struct { salted: bool, chat_tail: u8 = 0, ced_prefix: bool = false };
++    pub const ShareStore = struct { salted: bool, chat_tail: u8 = 0, ced_prefix: bool = false, ced_reply_logprobs: bool = false };
+
+     pub fn chatTail(h: *const LaneHost) u8 {
+         const store = h.share_store orelse return 0;
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -93,7 +93,8 @@
+             const can_draw = greedy or (h.cache == null and h.share_store != null and h.share_store.?.salted and h.share_store.?.ced_prefix);
+             const can_reuse = h.admitted.items.len == 0 and h.queued.items.len == 1 and
+                 (h.cache == null or !h.cache.?.confidential_keep) and
+-                @import("replay_chat.zig").eligible(job.request, h.chatTail(), can_draw);
++                @import("replay_chat.zig").eligibleWithReply(job.request, h.chatTail(), can_draw, h.cache == null and
++                    h.share_store != null and h.share_store.?.salted and h.share_store.?.ced_prefix and h.share_store.?.ced_reply_logprobs);
+             const v = rd.vtable.admit(rd.ctx, .{ .allow_tail = can_reuse, .allow_final = can_reuse and can_draw, .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .images = job.request.images, .cache_salt = job.request.cacheSalt(), .prompt_logprobs = job.request.prompt_logprobs != null }, &why);
+             switch (v) {
+                 .admit => {
+diff --git a/zig/src/core/replay_chat.zig b/zig/src/core/replay_chat.zig
+--- a/zig/src/core/replay_chat.zig
++++ b/zig/src/core/replay_chat.zig
+@@ -12,7 +12,18 @@
+ }
+
+ pub fn eligible(r: *const api.Request, mode: u8, greedy: bool) bool {
+-    if (r.scope != 0 or r.keep_s != 0 or r.prompt_logprobs != null or r.logprobs != null or
++    return eligibleWithReply(r, mode, greedy, false);
++}
++
++/// Only a family restoring a pre-query state may score a fresh reply.
++/// Never satisfy a request for prompt rows from a terminal checkpoint.
++/// For scored replies require the classified chat path and its complete key.
++pub fn eligibleWithReply(r: *const api.Request, mode: u8, greedy: bool, before_query: bool) bool {
++    if (r.logprobs) |k| {
++        if (!before_query or k > 20 or (r.chat_replay != .keyed and r.chat_replay != .plain) or
++            (r.chat_replay == .keyed) != r.salted) return false;
++    }
++    if (r.scope != 0 or r.keep_s != 0 or r.prompt_logprobs != null or
+         r.images.len != 0 or r.audios.len != 0 or r.embedding != null or r.readout != null or
+         r.handoff != null or r.memory_query.len != 0 or r.memory_strip != 0 or r.untaught or
+         r.structure != null or r.call != null or r.tools_json.len != 0 or r.max_tokens == 0) return false;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 200, 107, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 201, 107, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CED_REPLY_LOGPROBS", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_CED_REPLY_LOGPROBS", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_STREAM_GROUP", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_STREAM_GROUP", raw, false);
+     for ([_][]const u8{ "0", "1", "2048" }) |raw| try check("TF_DSV41_PF_YIELD_ACTIVE_ROWS", raw, true);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -162,7 +162,12 @@
+         s.x.attach(&s.core);
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
+-        if (m.sessions) |ss| s.host.share_store = .{ .salted = true, .chat_tail = if (ss.reuse) |x| x.chat else 0, .ced_prefix = m.gt.ced_prefix };
++        if (m.sessions) |ss| s.host.share_store = .{
++            .salted = true,
++            .chat_tail = if (ss.reuse) |x| x.chat else 0,
++            .ced_prefix = m.gt.ced_prefix,
++            .ced_reply_logprobs = ss.reuse != null and m.gt.ced_prefix and try @import("sys").environment.read(bool, "TF_DSV41_CED_REPLY_LOGPROBS", false),
++        };
+         publishLogprobs(&s.host.info_, tgt);
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+         s.vision_sc = try @import("vision_sidecar.zig").Sidecar.openFromEnv(gpa, io, dir, vision_open, m.f.cfg.hidden, m.f.images, m.f.image_bias);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -125,7 +125,19 @@
+     wire[0] ^= @as(i64, quantum) << 40; // bits 40..51
+     const stream_group = try env.read(bool, "TF_DSV41_STREAM_GROUP", false);
+     if (stream_group) wire[0] ^= 1 << 52;
++    const reply_lp = try env.read(bool, "TF_DSV41_CED_REPLY_LOGPROBS", false);
++    if (reply_lp) wire[0] ^= 1 << 53;
+     try agree(plan, fitted.protocol(wire));
++    if (reply_lp) {
++        try agree(plan, settingsWire(&trialRaw, 339, &.{
++            "TF_DSV41_CED_DEVICE", "TF_DSV41_CED_FINAL",  "TF_DSV41_CED_DRAFT_VALID",
++            "TF_DSV41_CED_CHAT",   "TF_DSV41_CED_PREFIX", "TF_DSV41_PREFILL_PIECES",
++        }));
++        const chat = try env.read(u32, "TF_DSV41_CED_CHAT", 0);
++        if (!prefix or !try env.read(bool, "TF_DSV41_CED_DEVICE", false) or !try env.read(bool, "TF_DSV41_CED_FINAL", false) or
++            !try env.read(bool, "TF_DSV41_CED_DRAFT_VALID", false) or !try env.read(bool, "TF_DSV41_PREFILL_PIECES", false) or
++            (chat != 1 and chat != 2)) return error.BadReplyReplay;
++    }
+     if (stream_group) {
+         try agree(plan, settingsWire(&trialRaw, 338, &.{
+             "TF_DSV41_STREAM_RB", "TF_DSV41_STREAM_LAYOUT", "TF_DSV41_INDEX_STREAM_MIN", "TF_DSV41_ATTN_PF_CUDA",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -101,6 +101,7 @@
+     .{ .name = "TF_DSV41_MAX_DRAFT_B8", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0..5 (default 0)" },
+     .{ .name = "TF_DSV41_PF_YIELD_ACTIVE_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2048, .forms = "0..2048 (default 0)" },
+     .{ .name = "TF_DSV41_STREAM_GROUP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_CED_REPLY_LOGPROBS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

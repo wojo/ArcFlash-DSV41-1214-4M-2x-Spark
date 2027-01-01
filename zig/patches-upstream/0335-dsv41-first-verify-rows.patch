@@ -1,0 +1,242 @@
+Subject: [PATCH] ArcFlash 0335 Limit rows for newly joined prompts for TensorFold 1ce28b9630b8
+FIRST_VERIFY_ROWS=1 skips the opening drafter and 2 permits one proposal. Leave all later windows alone.
+Opt-in only, default off. Modified for ArcFlash. SPDX-License-Identifier: Apache-2.0
+
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -42,6 +42,7 @@
+     clock: be.Clock,
+     log: ?*ev.Log = null,
+     trim: ?trim.Trim = null, // a family's row policy in place of the built-in allocation (lanes/trim.zig)
++    first_verify_rows: u32 = 0, // Optional ceiling, including a joined prompt last row. Set by the owning family.
+     rule: depth.Rule,
+     live: std.ArrayList(*Stream) = .empty, // admitted streams in admission order (Python `_live`)
+     drafted: u64 = 0,
+diff --git a/zig/src/core/lanes/pieces.zig b/zig/src/core/lanes/pieces.zig
+--- a/zig/src/core/lanes/pieces.zig
++++ b/zig/src/core/lanes/pieces.zig
+@@ -114,6 +114,16 @@
+     return err;
+ }
+
++/// Only a successful tail join leaves the last prompt token pending with no output.
++pub fn firstLimit(e: *const Engine, s: *const Stream) ?u32 {
++    return s.joinedLimit(e.first_verify_rows);
++}
++
++fn joinDepth(e: *Engine, s: *Stream) !u32 {
++    const d = try open.firstDepth(e, s, .head);
++    return if (firstLimit(e, s)) |lim| @min(d, lim) else d;
++}
++
+ /// A joined prompt (Backend.join): its last token pending, drafts asked now, verified in its first shared round.
+ fn joined(e: *Engine, s: *Stream) !void {
+     s.context.shrinkRetainingCapacity(s.prompt_len);
+@@ -121,7 +131,7 @@
+     s.cache_len = s.prompt_len - 1;
+     s.pending = last;
+     const position: u64 = s.prompt_len;
+-    const d = try open.firstDepth(e, s, .head);
++    const d = try joinDepth(e, s);
+     try e.backend.draftIn(e.arena.allocator(), &.{.{ .stream = s, .follow = &.{}, .first = .{ .value = last }, .rows = null, .start = s.cache_len, .position = position, .depth = d }});
+     s.dropHeld(e.gpa);
+     s.next = .{ .count = if (e.backend.proposals()) s.proposal_depth orelse d else d };
+@@ -146,6 +156,6 @@
+     const last = s.context.items[s.prompt_len - 1];
+     s.cache_len = s.prompt_len - 1;
+     s.pending = last;
+-    const d = try open.firstDepth(e, s, .head);
++    const d = try joinDepth(e, s);
+     return .{ .stream = s, .follow = &.{}, .first = .{ .value = last }, .rows = null, .start = s.cache_len, .position = s.prompt_len, .depth = d };
+ }
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -343,6 +343,13 @@
+         return s.embedding != null or s.readout != null;
+     }
+
++    pub fn joinedLimit(s: *const Stream, rows: u32) ?u32 {
++        if (rows == 0 or s.rounds != 0 or s.prompt_len == 0 or
++            s.cache_len != s.prompt_len - 1 or s.emitted().len != 0 or s.pending == null or
++            !s.drafts or s.grammar != null or s.draft_hint != null or s.force.items.len != 0) return null;
++        return rows - 1;
++    }
++
+     pub fn emitted(s: *const Stream) []const u32 {
+         return s.context.items[s.prompt_len..];
+     }
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -84,12 +84,15 @@
+         p.tokens = forced;
+     } else {
+         var copy: Copy = .{};
+-        if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
++        const limited = @import("pieces.zig").firstLimit(e, s) != null;
++        if (!limited) {
++            if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
++        }
+         if (e.cfg.copy_cap) |cap| if (copy.tokens.len > cap) {
+             copy.tokens = copy.tokens[0..cap];
+         };
+         const extend = !e.cfg.root_copies and e.alone and e.cfg.context_copies and !copy.recalled and queued != null and queued.?.count > 0;
+-        if (!extend and lone_copy.enabled(e, s)) {
++        if (!limited and !extend and lone_copy.enabled(e, s)) {
+             const keep = try lone_copy.rows(e, s, copy, true);
+             copy.tokens = copy.tokens[0..keep];
+         }
+@@ -128,7 +131,11 @@
+             if (p.context_copy) p.copy_trusted = trustedCopy(s);
+         }
+     }
+-    if (!p.context_copy and e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
++    if (@import("pieces.zig").firstLimit(e, s)) |lim| {
++        // No copy or graft can replace the first chain, even if the head also offered siblings.
++        if (p.count() > lim) try cut.prefix(a, &p, lim);
++        if (p.count() == 0) p.kind = .none;
++    } else if (!p.context_copy and e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
+     // a depth probe asked one draft past the priced width: this round verifies it, so its estimate can move
+     if (s.depth) |*st| if (st.probe) |rows| {
+         p.probe_rows = @intCast(@min(rows, @as(i64, @intCast(p.count()))));
+@@ -269,7 +276,7 @@
+ pub fn copyAhead(ptr: *anyopaque, w: *const depth.Who) bool {
+     const e: *Engine = @ptrCast(@alignCast(ptr));
+     const s: *Stream = @ptrCast(@alignCast(w.stream.?));
+-    if (e.cfg.root_copies) return false;
++    if (e.cfg.root_copies or @import("pieces.zig").firstLimit(e, s) != null) return false;
+     const copied = copyProposal(e, s) catch return false;
+     // a copy its price leaves off takes no round: the head drafts its own depth
+     if (lone_copy.enabled(e, s)) return (lone_copy.rows(e, s, copied, false) catch copied.tokens.len) > 0;
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -305,6 +305,7 @@
+     s.mode = @fromBackingInt(@intCast(try @import("sys").environment.value(u8, "TF_DSV41_DEPTH", get("TF_DSV41_DEPTH"), 0)));
+     const default_cap: usize = if (s.mode == .cost) (if (s.hybrid.enabled) s.hybrid.max_rows - 1 else 5) else 3;
+     s.cap = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_DEPTH", get("TF_DSV41_DRAFT_DEPTH"), default_cap);
++    s.first_verify_rows = try @import("sys").environment.value(u32, "TF_DSV41_FIRST_VERIFY_ROWS", get("TF_DSV41_FIRST_VERIFY_ROWS"), 0);
+     if (s.cap >= s.hybrid.max_rows) return if (s.hybrid.enabled) error.DraftDepthExceedsRows else error.InvalidEnvironment;
+     s.skip = try @import("sys").environment.value(bool, "TF_DSV41_DRAFT_SKIP", get("TF_DSV41_DRAFT_SKIP"), s.skip);
+     s.joint = try @import("sys").environment.value(u2, "TF_DSV41_DEPTH_JOINT", get("TF_DSV41_DEPTH_JOINT"), s.joint);
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -18,6 +18,7 @@
+     mode: Mode = .cost,
+     learn: u32 = 0,
+     cap: usize = 5,
++    first_verify_rows: u32 = 0, // Joined pending prompt row included. Zero retains normal planning.
+     skip: bool = true,
+     joint: u2 = 1,
+     fair: f64 = joint.fair,
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -186,6 +186,7 @@
+     /// Put the DSpark depth in charge of the engine's rows, unless the core's measured allocator is opted in.
+     pub fn attach(x: *Lanes, e: *lanes.Engine) void {
+         if (!x.opts.lane_alloc) e.trim = x.policy.rows();
++        e.first_verify_rows = x.policy.depth.set.first_verify_rows;
+         x.engine_cfg = e.cfg;
+     }
+     /// What the engine's Config reads of this model: 16 rows a slot, `batch_rows` a shared forward, the table's costs.
+@@ -522,7 +523,7 @@
+         if (x.plainRound(windows)) return; // the plain switch: no pass runs for a round this wide
+         for (windows, segs) |w, g| {
+             const st = x.get(w.stream) catch continue;
+-            if (!dsparkRound(st, w) or !sp.wouldWant(st.slot)) continue;
++            if (!x.specWindow(st, w, windows.len) or !sp.wouldWant(st.slot)) continue;
+             // keyed rows: the sampler's device choice (vsample.choose); a nucleus row's statistics stay on the host
+             const sampled = if (w.stream.sampling) |smp| smp.temperature > 0 else false;
+             if (sampled and spec_mod.isNucleus(w.stream.sampling) and !sp.settings.nucleus) continue;
+@@ -540,6 +541,16 @@
+         if (st.n == 0) return false;
+         if (w.tokens.len == 0) return true;
+         return w.held == 0 and w.parents == null and w.tokens.len <= st.n and std.mem.eql(u32, w.tokens, st.held[0..w.tokens.len]);
++    }
++
++    // A mixed round can still speculate the pending root's *next* pass.
++    // Otherwise the new slot invalidates the whole batch on collection.
++    // The same predicate controls device arming and speculative launch.
++    fn specWindow(x: *Lanes, st: *const St, w: be.Window, count: usize) bool {
++        if (dsparkRound(st, w)) return true;
++        return count > 1 and x.policy.depth.set.first_verify_rows == 1 and w.held == 0 and
++            w.tokens.len == 0 and w.parents == null and w.stream.draftRoom() > 1 and
++            w.stream.joinedLimit(1) != null;
+     }
+
+     /// Collects a speculative pass still running (before any other pass, target or ingest work).
+@@ -566,7 +577,7 @@
+         for (windows, segs, choices) |w, g, c| {
+             const st = try x.get(w.stream);
+             // a DSpark round only (dsparkRound counts chain rounds read back as host tokens)
+-            if (!dsparkRound(st, w)) continue;
++            if (!x.specWindow(st, w, windows.len)) continue;
+             var acc: u32 = 0;
+             while (acc + 1 < g.tokens.len and g.tokens[acc + 1] == c[acc]) acc += 1;
+             if (x.gap) |*k| if (windows.len == 1) k.guess(st.held[0..st.n], g.tokens.len - 1, acc, c[acc]);
+@@ -654,7 +665,8 @@
+             const st = try x.get(r.stream);
+             if (st.learner) |predictor| predictor.finish(r);
+             if (st.fit) |fitted| fitted.finish(r);
+-            const carried = r.depth > 0 and !wide and @import("lane_copy_skip.zig").carries(x, r.stream);
++            const carried = r.depth > 0 and !wide and r.stream.joinedLimit(x.policy.depth.set.first_verify_rows) == null and
++                @import("lane_copy_skip.zig").carries(x, r.stream);
+             x.copy_skips += @intFromBool(carried);
+             const asks_now = r.depth > 0 and !wide and !carried;
+             var at = st.len;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 199, 103, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 199, 104, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_FIRST_VERIFY_ROWS", raw, true);
++    for ([_][]const u8{ "-1", "3", "1.5" }) |raw| try check("TF_DSV41_FIRST_VERIFY_ROWS", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_DENSE_NARROW", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_PF_DENSE_NARROW", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_COPY_PREDICT", raw, true);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -154,6 +154,7 @@
+         s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+         // the depth policy as booted (the reference's "DSpark on (depth ...)"): what a check reads from the log
+         const dset = s.x.policy.depth.set;
++        if (dset.first_verify_rows > 0) std.log.info("dsv41 first verify rows={d} join_tail={}", .{ dset.first_verify_rows, s.cfg.join_tail });
+         std.log.info("dsv41 depth: {t}, cap {d}, skip {s}, joint {d}, drafts priced {s}", .{ dset.mode, dset.cap, if (dset.skip) "on" else "off", dset.joint, if (s.cfg.timed) "by the wall clock" else "from the cost tables" });
+         s.clock = .{ .io = io };
+         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -116,7 +116,12 @@
+     const predict = try env.read(bool, "TF_DSV41_COPY_PREDICT", false);
+     if (predict) wire[0] ^= 1 << 30;
+     if (try env.read(bool, "TF_DSV41_PF_DENSE_NARROW", false)) wire[0] ^= 1 << 31;
++    const first_rows = try env.read(u32, "TF_DSV41_FIRST_VERIFY_ROWS", 0);
++    if (first_rows != 0) wire[0] ^= @as(i64, first_rows) << 32; // bits 32..33
+     try agree(plan, fitted.protocol(wire));
++    if (first_rows != 0) try agree(plan, settingsWire(&trialRaw, 335, &.{
++        "TF_DSV41_TAIL_JOIN", "TF_DSV41_JOIN_DRAFTS", "TF_DSV41_DRAFTS", "TF_DSV41_LANE_ALLOC", "TF_DSV41_BLOCK_VERIFY",
++    }));
+     if (predict) try agree(plan, settingsWire(&trialRaw, 329, &.{
+         "TF_DSV41_COPY_DRAFTER", "TF_DSV41_LOOKUP",              "TF_DSV41_MAX_ROWS",   "TF_DSV41_HYBRID_MAX_ROWS", "TF_DSV41_COPY_SKIP_DRAFT",
+         "TF_DSV41_ROWS_CAP",     "TF_DSV41_VERIFY40",            "TF_DSV41_COPY_CHAIN", "TF_DSV41_COPY_DOT",        "TF_DSV41_GRAMMAR_COPY",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -96,6 +96,7 @@
+     .{ .name = "TF_DSV41_CALIB_COMM", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_COPY_PREDICT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_DENSE_NARROW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_FIRST_VERIFY_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 pending only, 2 pending plus at most one draft" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

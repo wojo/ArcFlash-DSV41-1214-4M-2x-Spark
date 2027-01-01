@@ -1,0 +1,185 @@
+Subject: [PATCH] ArcFlash 0338 Count matching high bytes once per warp for TensorFold 1ce28b9630b8
+STREAM_GROUP uses integer warp counts on the RB8 streaming selector. Retain all row and tie decisions. Native compiler and GPU receipts pending.
+Opt-in only, default off. Modified for ArcFlash. SPDX-License-Identifier: Apache-2.0
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -594,6 +594,9 @@
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb8_view(dsv41_attn::StreamArgs a) {
+     dsv41_attn::st8::search<false>(a);
+ }
++extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb8_group(dsv41_attn::StreamArgs a) {
++    dsv41_attn::st8::search<false, true>(a);
++}
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb8_once(dsv41_attn::StreamArgs a) {
+     dsv41_attn::st8::search<true>(a);
+ }
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_pf_stream8.cuh b/zig/kernels/cuda/deepseek_v41/attn_pf_stream8.cuh
+--- a/zig/kernels/cuda/deepseek_v41/attn_pf_stream8.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf_stream8.cuh
+@@ -29,6 +29,7 @@
+
+ // Local position order is 65535 - (j - lo). Restore the public word at emission.
+ // The top two bytes are zero throughout selection.
++template <bool GroupBins>
+ __device__ __forceinline__ void compact16(uint32_t sm_base, int r, int rtid, uint32_t& n, uint32_t& thr_s,
+                                            uint32_t& thr_p) {
+     const uint32_t bs = sm_base + Scores + static_cast<uint32_t>(r * ST_CAP * 4);
+@@ -45,6 +46,21 @@
+         st_bar(r);
+         for (int k = 0; k < 8; ++k) {
+             const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++            if constexpr (GroupBins) {
++                // The first radix pass admits every live score. Each complete
++                // warp issues one integer reduction per distinct high byte.
++                // Inactive tail lanes join the match with an excluded key.
++                if (shift == 24) {
++                    const uint32_t d = i < n ? (pf_lds32(bs + i * 4u) >> 24) : 256u;
++                    const uint32_t peers = __match_any_sync(FULL, d);
++                    const uint32_t lower = (1u << (rtid & 31)) - 1u;
++                    if (d < 256u && (peers & lower) == 0u) {
++                        const uint32_t count = static_cast<uint32_t>(__popc(peers));
++                        asm volatile("red.shared.add.u32 [%0], %1;" :: "r"(hist + d * 4u), "r"(count) : "memory");
++                    }
++                    continue;
++                }
++            }
+             if (i < n) {
+                 const uint32_t u = pf_lds32(bs + i * 4u);
+                 if ((u & mask_s) == pref_s) st_sm_inc(hist + ((u >> shift) & 255u) * 4u);
+@@ -117,7 +133,7 @@
+     thr_p = pref_p;
+ }
+
+-template <bool Private>
++template <bool Private, bool GroupBins = false>
+ __device__ __forceinline__ void search(StreamArgs a) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+     constexpr int Group = 2;
+@@ -289,7 +305,7 @@
+             uint32_t cnt = 0u;
+             uint32_t off = st_vote128(meta, r, rtid, m, cnt);
+             if (n + cnt > static_cast<uint32_t>(ST_CAP)) {
+-                compact16(sm_base, r, rtid, n, thr_s, thr_p);
++                compact16<GroupBins>(sm_base, r, rtid, n, thr_s, thr_p);
+                 m = ok && st_gt(us, up, thr_s, thr_p);
+                 off = st_vote128(meta, r, rtid, m, cnt);
+             }
+@@ -318,7 +334,7 @@
+         if (r0 + my_r >= a.R) continue;
+         const int ft = pf_ftid(), r = my_r, rtid = ft & 127;
+         st_bar(r);
+-        if (n > static_cast<uint32_t>(ST_K)) compact16(sm_base, r, rtid, n, thr_s, thr_p);
++        if (n > static_cast<uint32_t>(ST_K)) compact16<GroupBins>(sm_base, r, rtid, n, thr_s, thr_p);
+         long long* dst = a.buf + (static_cast<long long>(r0 + r) * a.nsplit + c) * ST_K;
+         const uint32_t bs = sm_base + Scores + static_cast<uint32_t>(r * ST_CAP * 4);
+         const uint32_t bp = sm_base + Places + static_cast<uint32_t>(r * ST_CAP * 2);
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -72,6 +72,7 @@
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_view", 512, 87296, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_once", 512, 87296, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb8_view", 512, 92672, 1, true),
++    pending("dsv41_attn", "tf_dsv41_stream_topk_rb8_group", 512, 92672, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb8_once", 512, 100864, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_prepare", 512, 0, 1, false),
+     pending("dsv41_attn", "tf_dsv41_attn_pf_table_2", 256, 88832, 1, true),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -115,6 +115,7 @@
+     var pf = try dk.attn_pf.Set.resolve(m[7], 262144);
+     @import("catalog_geometry.zig").attnPf(pf);
+     for ([_]u32{ 2, 3, 4, 5 }) |layout| @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolveLayout(m[7], 262144, layout));
++    @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolveVariant(m[7], 262144, 4, true));
+     pf.qk_mode = 2;
+     try pf.installTable(m[7], 262144);
+     @import("catalog_geometry.zig").attnPf(pf);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 199, 107, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 200, 107, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_STREAM_GROUP", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_STREAM_GROUP", raw, false);
+     for ([_][]const u8{ "0", "1", "2048" }) |raw| try check("TF_DSV41_PF_YIELD_ACTIVE_ROWS", raw, true);
+     for ([_][]const u8{ "-1", "2049", "1.5" }) |raw| try check("TF_DSV41_PF_YIELD_ACTIVE_ROWS", raw, false);
+     for ([_][]const u8{ "0", "1", "5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B6", raw, true);
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_pf.zig b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+--- a/zig/src/families/deepseek_v41/kernels_attn_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+@@ -104,10 +104,16 @@
+     }
+
+     pub fn resolve(m_attn: cuda.Module, optin: u32) !Set {
+-        return resolveLayout(m_attn, optin, try @import("sys").environment.read(u32, "TF_DSV41_STREAM_LAYOUT", 0));
++        const env = @import("sys").environment;
++        return resolveVariant(m_attn, optin, try env.read(u32, "TF_DSV41_STREAM_LAYOUT", 0), try env.read(bool, "TF_DSV41_STREAM_GROUP", false));
+     }
+
+     pub fn resolveLayout(m_attn: cuda.Module, optin: u32, layout: u32) !Set {
++        return resolveVariant(m_attn, optin, layout, false);
++    }
++
++    pub fn resolveVariant(m_attn: cuda.Module, optin: u32, layout: u32, group: bool) !Set {
++        if (group and layout != 4) return error.BadKnob;
+         const swa = try m_attn.function(swa_symbol);
+         if (!try fitShared(swa, swa_symbol, smem, optin)) return error.SharedMemoryTooSmall;
+         const comp = try m_attn.function(comp_symbol);
+@@ -125,7 +131,7 @@
+                 s.stream_view = fun;
+                 s.stream_prepare = try m_attn.function(stream.prepare_symbol);
+                 if (layout >= 4) {
+-                    const wide_sym = if (layout == 4) stream.wide_symbol else stream.wide_once_symbol;
++                    const wide_sym = if (group) stream.group_symbol else if (layout == 4) stream.wide_symbol else stream.wide_once_symbol;
+                     const wide = try m_attn.function(wide_sym);
+                     if (!try fitShared(wide, wide_sym, stream.wideBytes(@intCast(layout)), optin)) return error.SharedMemoryTooSmall;
+                     s.stream_wide = wide;
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_stream.zig b/zig/src/families/deepseek_v41/kernels_attn_stream.zig
+--- a/zig/src/families/deepseek_v41/kernels_attn_stream.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_stream.zig
+@@ -10,6 +10,7 @@
+ pub const view_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4_view";
+ pub const once_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4_once";
+ pub const wide_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb8_view";
++pub const group_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb8_group";
+ pub const wide_once_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb8_once";
+ pub const prepare_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4_prepare";
+ pub const tile_bytes: usize = 16896;
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -123,7 +123,16 @@
+     wire[0] ^= (@as(i64, b6) << 34) | (@as(i64, b8) << 37); // bits 34..39
+     const quantum = try env.read(u32, "TF_DSV41_PF_YIELD_ACTIVE_ROWS", 0);
+     wire[0] ^= @as(i64, quantum) << 40; // bits 40..51
++    const stream_group = try env.read(bool, "TF_DSV41_STREAM_GROUP", false);
++    if (stream_group) wire[0] ^= 1 << 52;
+     try agree(plan, fitted.protocol(wire));
++    if (stream_group) {
++        try agree(plan, settingsWire(&trialRaw, 338, &.{
++            "TF_DSV41_STREAM_RB", "TF_DSV41_STREAM_LAYOUT", "TF_DSV41_INDEX_STREAM_MIN", "TF_DSV41_ATTN_PF_CUDA",
++        }));
++        if (try env.read(u32, "TF_DSV41_STREAM_LAYOUT", 0) != 4 or try env.read(u32, "TF_DSV41_STREAM_RB", 0) != 4 or
++            !try env.read(bool, "TF_DSV41_ATTN_PF_CUDA", false)) return error.BadStreamGroup;
++    }
+     if (quantum != 0) {
+         try agree(plan, settingsWire(&trialRaw, 337, &.{
+             "TF_DSV41_PREFILL",             "TF_DSV41_PREFILL_PIECES",    "TF_DSV41_OWN_PREFILL",      "TF_DSV41_PROMPT_TAIL",      "TF_DSV41_SLOTS",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -100,6 +100,7 @@
+     .{ .name = "TF_DSV41_MAX_DRAFT_B6", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0..5 (default 0)" },
+     .{ .name = "TF_DSV41_MAX_DRAFT_B8", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0..5 (default 0)" },
+     .{ .name = "TF_DSV41_PF_YIELD_ACTIVE_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2048, .forms = "0..2048 (default 0)" },
++    .{ .name = "TF_DSV41_STREAM_GROUP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

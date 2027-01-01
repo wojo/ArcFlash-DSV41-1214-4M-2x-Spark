@@ -1,0 +1,114 @@
+Subject: [PATCH] ArcFlash 0336 Bound neural proposals in wide windows for TensorFold 1ce28b9630b8
+MAX_DRAFT_B6 and MAX_DRAFT_B8 restrict the existing cost allocator. Preserve attached copy chains.
+Opt-in only, default off. Modified for ArcFlash. SPDX-License-Identifier: Apache-2.0
+
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -306,6 +306,8 @@
+     const default_cap: usize = if (s.mode == .cost) (if (s.hybrid.enabled) s.hybrid.max_rows - 1 else 5) else 3;
+     s.cap = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_DEPTH", get("TF_DSV41_DRAFT_DEPTH"), default_cap);
+     s.first_verify_rows = try @import("sys").environment.value(u32, "TF_DSV41_FIRST_VERIFY_ROWS", get("TF_DSV41_FIRST_VERIFY_ROWS"), 0);
++    s.max_draft_b6 = try @import("sys").environment.value(u32, "TF_DSV41_MAX_DRAFT_B6", get("TF_DSV41_MAX_DRAFT_B6"), 0);
++    s.max_draft_b8 = try @import("sys").environment.value(u32, "TF_DSV41_MAX_DRAFT_B8", get("TF_DSV41_MAX_DRAFT_B8"), 0);
+     if (s.cap >= s.hybrid.max_rows) return if (s.hybrid.enabled) error.DraftDepthExceedsRows else error.InvalidEnvironment;
+     s.skip = try @import("sys").environment.value(bool, "TF_DSV41_DRAFT_SKIP", get("TF_DSV41_DRAFT_SKIP"), s.skip);
+     s.joint = try @import("sys").environment.value(u2, "TF_DSV41_DEPTH_JOINT", get("TF_DSV41_DEPTH_JOINT"), s.joint);
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -19,6 +19,8 @@
+     learn: u32 = 0,
+     cap: usize = 5,
+     first_verify_rows: u32 = 0, // Joined pending prompt row included. Zero retains normal planning.
++    max_draft_b6: u32 = 0, // Optional neural verification caps by actual number of windows.
++    max_draft_b8: u32 = 0, // Nonzero overrides B6 at eight windows or more.
+     skip: bool = true,
+     joint: u2 = 1,
+     fair: f64 = joint.fair,
+@@ -33,6 +35,14 @@
+     forespark_blend: f64 = 0.35, // TF_DSV41_FORESPARK_BLEND: bucket-transition blend weight (0.0..1.0, default 0.35)
+     forespark_host_ms: f64 = 0.0, // TF_DSV41_FORESPARK_HOST_MS: extra fixed host overhead ms added to ForeSpark fixed_ms (default 0.0)
+     hybrid: hybrid_spark.Settings = .{}, // TF_DSV41_HYBRID_SPARK: opt-in 32/64-row post-MTP copy tail
++
++    /// Before pricing, so the optimizer can spend the remaining rows on other slots.
++    /// Never truncate the neural prefix underneath a Contains or corpus extension.
++    pub fn mainLimit(s: *const Settings, windows: usize, main: u32, mtp: u32) u32 {
++        if (windows < 6 or main > mtp) return main;
++        const cap = if (windows >= 8 and s.max_draft_b8 != 0) s.max_draft_b8 else s.max_draft_b6;
++        return if (cap > 0) @min(main, cap) else main;
++    }
+ };
+
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -88,7 +88,7 @@
+                 other_windows += 1;
+                 continue;
+             }
+-            const main = @min(st.?.n, w.rows - 1);
++            const main = @min(p.depth.set.mainLimit(windows.len, st.?.n, st.?.mtp_n), w.rows - 1);
+             const conf = try arena.dupe(f64, st.?.conf[0..main]);
+             try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+             try at.append(arena, i);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,11 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 199, 104, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 199, 106, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1", "5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B6", raw, true);
++    for ([_][]const u8{ "-1", "6", "1.5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B6", raw, false);
++    for ([_][]const u8{ "0", "1", "5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B8", raw, true);
++    for ([_][]const u8{ "-1", "6", "1.5" }) |raw| try check("TF_DSV41_MAX_DRAFT_B8", raw, false);
+     for ([_][]const u8{ "0", "1", "2" }) |raw| try check("TF_DSV41_FIRST_VERIFY_ROWS", raw, true);
+     for ([_][]const u8{ "-1", "3", "1.5" }) |raw| try check("TF_DSV41_FIRST_VERIFY_ROWS", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_DENSE_NARROW", raw, true);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -155,6 +155,7 @@
+         // the depth policy as booted (the reference's "DSpark on (depth ...)"): what a check reads from the log
+         const dset = s.x.policy.depth.set;
+         if (dset.first_verify_rows > 0) std.log.info("dsv41 first verify rows={d} join_tail={}", .{ dset.first_verify_rows, s.cfg.join_tail });
++        if (dset.max_draft_b6 != 0 or dset.max_draft_b8 != 0) std.log.info("dsv41 verify caps b6={d} b8={d} forespark={} lane_alloc={}", .{ dset.max_draft_b6, dset.max_draft_b8, dset.forespark, lane_alloc });
+         std.log.info("dsv41 depth: {t}, cap {d}, skip {s}, joint {d}, drafts priced {s}", .{ dset.mode, dset.cap, if (dset.skip) "on" else "off", dset.joint, if (s.cfg.timed) "by the wall clock" else "from the cost tables" });
+         s.clock = .{ .io = io };
+         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -118,7 +118,16 @@
+     if (try env.read(bool, "TF_DSV41_PF_DENSE_NARROW", false)) wire[0] ^= 1 << 31;
+     const first_rows = try env.read(u32, "TF_DSV41_FIRST_VERIFY_ROWS", 0);
+     if (first_rows != 0) wire[0] ^= @as(i64, first_rows) << 32; // bits 32..33
++    const b6 = try env.read(u32, "TF_DSV41_MAX_DRAFT_B6", 0);
++    const b8 = try env.read(u32, "TF_DSV41_MAX_DRAFT_B8", 0);
++    wire[0] ^= (@as(i64, b6) << 34) | (@as(i64, b8) << 37); // bits 34..39
+     try agree(plan, fitted.protocol(wire));
++    if (b6 != 0 or b8 != 0) try agree(plan, settingsWire(&trialRaw, 336, &.{
++        "TF_DSV41_DRAFTS",       "TF_DSV41_DRAFT_DEPTH",    "TF_DSV41_DRAFT_PLAIN_STREAMS", "TF_DSV41_DEPTH_JOINT",
++        "TF_DSV41_LANE_ALLOC",   "TF_DSV41_FORESPARK",      "TF_DSV41_FORESPARK_BLEND",     "TF_DSV41_FORESPARK_HOST_MS",
++        "TF_DSV41_BLOCK_VERIFY", "TF_DSV41_GRAPH_ROWS_MAX", "TF_DSV41_HYBRID_SPARK",        "TF_DSV41_HYBRID_MAX_ROWS",
++    }));
++    if ((b6 != 0 or b8 != 0) and try env.read(bool, "TF_DSV41_LANE_ALLOC", false)) return error.WideNeedsPolicy;
+     if (first_rows != 0) try agree(plan, settingsWire(&trialRaw, 335, &.{
+         "TF_DSV41_TAIL_JOIN", "TF_DSV41_JOIN_DRAFTS", "TF_DSV41_DRAFTS", "TF_DSV41_LANE_ALLOC", "TF_DSV41_BLOCK_VERIFY",
+     }));
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -97,6 +97,8 @@
+     .{ .name = "TF_DSV41_COPY_PREDICT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_DENSE_NARROW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FIRST_VERIFY_ROWS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .forms = "0 off, 1 pending only, 2 pending plus at most one draft" },
++    .{ .name = "TF_DSV41_MAX_DRAFT_B6", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0..5 (default 0)" },
++    .{ .name = "TF_DSV41_MAX_DRAFT_B8", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0..5 (default 0)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },

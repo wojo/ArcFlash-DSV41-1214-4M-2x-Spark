@@ -127,7 +127,7 @@ IDX_BLK8="${IDX_BLK8-${TF_DSV41_IDX_BLK8-0}}"
 IDX_DIRECT="${IDX_DIRECT-${TF_DSV41_IDX_DIRECT-0}}"
 PREFILL_LONG_512="${PREFILL_LONG_512-${TF_DSV41_PREFILL_LONG_512-0}}"
 PREFILL_PACE2="${PREFILL_PACE2-${TF_DSV41_PREFILL_PACE2-0}}"
-# ArcFlash v1.7.1 / v1.8.0 opt-in runtime trials (0313..0329). Proven GB10 winners resolve per profile in v180_defaults();
+# ArcFlash v1.7.1 / v1.8.0 opt-in runtime trials (0313..0339). Proven GB10 winners resolve per profile in v180_defaults();
 # all unpromoted trials remain 0/off by default (zero env emitted when off).
 ENGRAM_BULK="${ENGRAM_BULK:-${TF_DSV41_ENGRAM_BULK:-0}}"
 PF_IX="${PF_IX:-${TF_DSV41_PF_IX:-0}}"
@@ -137,15 +137,21 @@ CORPUS_SUFFIX="${CORPUS_SUFFIX:-${TF_DSV41_CORPUS_SUFFIX:-0}}"
 COPY_ADAPT="${COPY_ADAPT:-${TF_DSV41_COPY_ADAPT:-0}}"
 ENGRAM_IDLE_TRIM_S="${ENGRAM_IDLE_TRIM_S:-${TF_DSV41_ENGRAM_IDLE_TRIM_S:-0}}"
 ROCE_WFE="${ROCE_WFE:-${TF_TP_ROCE_WFE:-0}}"
-ROCE_WFE_SPIN="${ROCE_WFE_SPIN:-${TF_TP_ROCE_WFE_SPIN:-}}"
-DRAFT_TEMP_SCALE_TOPK="${DRAFT_TEMP_SCALE_TOPK:-${TF_DSV41_DRAFT_TEMP_SCALE_TOPK:-}}"
-DRAFT_TEMP_FLOOR="${DRAFT_TEMP_FLOOR:-${TF_DSV41_DRAFT_TEMP_FLOOR:-}}"
+ROCE_WFE_SPIN="${ROCE_WFE_SPIN-${TF_TP_ROCE_WFE_SPIN-}}"
+DRAFT_TEMP_SCALE_TOPK="${DRAFT_TEMP_SCALE_TOPK-${TF_DSV41_DRAFT_TEMP_SCALE_TOPK-}}"
+DRAFT_TEMP_FLOOR="${DRAFT_TEMP_FLOOR-${TF_DSV41_DRAFT_TEMP_FLOOR-}}"
 ENGRAM_ASYNC="${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-0}}"
-ENGRAM_IO_LANES="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
-ENGRAM_IO_DEPTH="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
+ENGRAM_IO_LANES="${ENGRAM_IO_LANES-${TF_DSV41_ENGRAM_IO_LANES-}}"
+ENGRAM_IO_DEPTH="${ENGRAM_IO_DEPTH-${TF_DSV41_ENGRAM_IO_DEPTH-}}"
 ENGRAM_TRACE="${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-0}}"
 COPY_PREDICT="${COPY_PREDICT:-${TF_DSV41_COPY_PREDICT:-0}}"
 TOOL_NAME_ALIAS="${TOOL_NAME_ALIAS:-${TENSORFOLD_TOOL_NAME_ALIAS:-0}}"
+FIRST_VERIFY_ROWS="${FIRST_VERIFY_ROWS-${TF_DSV41_FIRST_VERIFY_ROWS-0}}"
+MAX_DRAFT_B6="${MAX_DRAFT_B6-${TF_DSV41_MAX_DRAFT_B6-0}}"
+MAX_DRAFT_B8="${MAX_DRAFT_B8-${TF_DSV41_MAX_DRAFT_B8-0}}"
+PF_YIELD_ACTIVE_ROWS="${PF_YIELD_ACTIVE_ROWS-${TF_DSV41_PF_YIELD_ACTIVE_ROWS-0}}"
+STREAM_GROUP="${STREAM_GROUP-${TF_DSV41_STREAM_GROUP-0}}"
+CED_REPLY_LOGPROBS="${CED_REPLY_LOGPROBS-${TF_DSV41_CED_REPLY_LOGPROBS-0}}"
 LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
 # Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
 _explicit_front_split="${FRONT_SPLIT-${TF_DSV41_FRONT_SPLIT-}}"
@@ -375,7 +381,7 @@ MIN_P="${MIN_P:-}"
 # 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
 TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
 # Opt-in zero-training Thinkingless (WSP / low-rank) steering (@maybegrim, PR #4); unset = zero overhead
-THINKINGLESS_PATH="${THINKINGLESS_PATH:-${TF_DSV41_THINKINGLESS_PATH:-}}"
+THINKINGLESS_PATH="${THINKINGLESS_PATH-${TF_DSV41_THINKINGLESS_PATH-}}"
 THINKINGLESS_SCALE="${THINKINGLESS_SCALE:-${TF_DSV41_THINKINGLESS_SCALE:-1.0}}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
@@ -1590,13 +1596,47 @@ check_v180_knobs() {
     [[ "$val" =~ ^[01]$ ]] || die "$key must be 0 or 1, not $val"
     [[ "${!tf:-$val}" == "$val" ]] || die "$key conflicts with $tf"
   done
+  for key in STREAM_GROUP CED_REPLY_LOGPROBS; do
+    local val="${!key}" tf="TF_DSV41_$key"
+    [[ "$val" =~ ^[01]$ ]] || die "$key must be 0 or 1, not $val"
+    [[ "${!tf-$val}" == "$val" ]] || die "$key conflicts with $tf"
+  done
   [[ "$TOOL_NAME_ALIAS" =~ ^[01]$ ]] || die "TOOL_NAME_ALIAS must be 0 or 1, not $TOOL_NAME_ALIAS"
   [[ "${TENSORFOLD_TOOL_NAME_ALIAS:-$TOOL_NAME_ALIAS}" == "$TOOL_NAME_ALIAS" ]] || die "TOOL_NAME_ALIAS conflicts with TENSORFOLD_TOOL_NAME_ALIAS"
+  [[ "$FIRST_VERIFY_ROWS" =~ ^[012]$ ]] || die "FIRST_VERIFY_ROWS must be 0, 1, or 2, not $FIRST_VERIFY_ROWS"
+  [[ "${TF_DSV41_FIRST_VERIFY_ROWS-$FIRST_VERIFY_ROWS}" == "$FIRST_VERIFY_ROWS" ]] || die "FIRST_VERIFY_ROWS conflicts with TF_DSV41_FIRST_VERIFY_ROWS"
+  for key in MAX_DRAFT_B6 MAX_DRAFT_B8; do
+    local val="${!key}" tf="TF_DSV41_$key"
+    [[ "$val" =~ ^[0-5]$ ]] || die "$key must be 0..5, not $val"
+    [[ "${!tf-$val}" == "$val" ]] || die "$key conflicts with $tf"
+  done
+  if [[ "$MAX_DRAFT_B6$MAX_DRAFT_B8" != 00 ]]; then
+    [[ "${TF_DSV41_LANE_ALLOC:-0}" == 0 ]] || die "MAX_DRAFT_B6/MAX_DRAFT_B8 require TF_DSV41_LANE_ALLOC=0"
+  fi
+  [[ -n "$PF_YIELD_ACTIVE_ROWS" ]] || die "PF_YIELD_ACTIVE_ROWS must be 0 or 1024..2048 in steps of 16, not empty"
+  check_nonneg_int_range PF_YIELD_ACTIVE_ROWS "$PF_YIELD_ACTIVE_ROWS" 2048
+  if (( PF_YIELD_ACTIVE_ROWS != 0 )) && (( PF_YIELD_ACTIVE_ROWS < 1024 || (PF_YIELD_ACTIVE_ROWS % 16) != 0 )); then
+    die "PF_YIELD_ACTIVE_ROWS must be 0 or 1024..2048 in steps of 16, not $PF_YIELD_ACTIVE_ROWS"
+  fi
+  [[ "${TF_DSV41_PF_YIELD_ACTIVE_ROWS-$PF_YIELD_ACTIVE_ROWS}" == "$PF_YIELD_ACTIVE_ROWS" ]] || die "PF_YIELD_ACTIVE_ROWS conflicts with TF_DSV41_PF_YIELD_ACTIVE_ROWS"
+  if (( PF_YIELD_ACTIVE_ROWS != 0 )); then
+    [[ "$KV_SPLIT" == 0 && "$PARALLEL" =~ ^([2-9]|[12][0-9]|3[0-2])$ && "${PF_ENGRAM_REUSE:-0}" == 0 && \
+       "${PREFILL_MODE:-replay}" == replay && "${PF_16K:-0}" == 1 && "${ENGRAM_X8:-0}" != 0 && \
+       "${ENGRAM_OWN_PF:-0}" != 0 && "${MHC_PF_SPLIT:-1}" == 1 && "${SHORT_JOIN:-1}" == 1 ]] || \
+      die "PF_YIELD_ACTIVE_ROWS requires KV_SPLIT=0, PARALLEL>=2, PF_ENGRAM_REUSE=0, PF_16K=1, PREFILL_MODE=replay, ENGRAM_X8=1, ENGRAM_OWN_PF=1, MHC_PF_SPLIT=1, SHORT_JOIN=1"
+  fi
+  if [[ "$STREAM_GROUP" == 1 ]]; then
+    [[ "${STREAM_LAYOUT:-0}" == 4 && "${STREAM_RB:-4}" == 4 && "${ATTN_PF_CUDA:-1}" == 1 ]] || \
+      die "STREAM_GROUP=1 requires STREAM_LAYOUT=4, STREAM_RB=4, and ATTN_PF_CUDA=1"
+  fi
+  if [[ "$CED_REPLY_LOGPROBS" == 1 ]]; then
+    [[ "$CED_DEVICE" == 1 && "$CED_PREFIX" == 1 && "${CED_FINAL:-0}" == 1 && ( "${CED_CHAT:-0}" == 1 || "${CED_CHAT:-0}" == 2 ) ]] || \
+      die "CED_REPLY_LOGPROBS=1 requires CED_DEVICE=1, CED_PREFIX=1, CED_FINAL=1, and CED_CHAT=1|2"
+  fi
   [[ "$ROCE_WFE" =~ ^[01]$ ]] || die "ROCE_WFE must be 0 or 1, not $ROCE_WFE"
   [[ "${TF_TP_ROCE_WFE:-$ROCE_WFE}" == "$ROCE_WFE" ]] || die "ROCE_WFE conflicts with TF_TP_ROCE_WFE"
   if [[ -n "$ROCE_WFE_SPIN" ]]; then
-    [[ "$ROCE_WFE_SPIN" =~ ^[0-9]+$ ]] && (( ROCE_WFE_SPIN >= 0 && ROCE_WFE_SPIN <= 20000000 )) ||
-      die "ROCE_WFE_SPIN must be 0..20000000, not $ROCE_WFE_SPIN"
+    check_nonneg_int_range ROCE_WFE_SPIN "$ROCE_WFE_SPIN" 20000000
     [[ "${TF_TP_ROCE_WFE_SPIN:-$ROCE_WFE_SPIN}" == "$ROCE_WFE_SPIN" ]] || die "ROCE_WFE_SPIN conflicts with TF_TP_ROCE_WFE_SPIN"
   fi
   for key in DRAFT_TEMP_SCALE_TOPK DRAFT_TEMP_FLOOR; do
@@ -1611,24 +1651,36 @@ check_v180_knobs() {
     [[ "${TF_DSV41_ENGRAM_IO_LANES:-$ENGRAM_IO_LANES}" == "$ENGRAM_IO_LANES" ]] || die "ENGRAM_IO_LANES conflicts with TF_DSV41_ENGRAM_IO_LANES"
   fi
   if [[ -n "$ENGRAM_IO_DEPTH" ]]; then
-    [[ "$ENGRAM_IO_DEPTH" =~ ^[0-9]+$ ]] && (( ENGRAM_IO_DEPTH >= 128 && ENGRAM_IO_DEPTH <= 4096 )) ||
-      die "ENGRAM_IO_DEPTH must be 128..4096, not $ENGRAM_IO_DEPTH"
+    check_nonneg_int_range ENGRAM_IO_DEPTH "$ENGRAM_IO_DEPTH" 4096
+    (( ENGRAM_IO_DEPTH >= 128 )) || die "ENGRAM_IO_DEPTH must be 128..4096, not $ENGRAM_IO_DEPTH"
     [[ "${TF_DSV41_ENGRAM_IO_DEPTH:-$ENGRAM_IO_DEPTH}" == "$ENGRAM_IO_DEPTH" ]] || die "ENGRAM_IO_DEPTH conflicts with TF_DSV41_ENGRAM_IO_DEPTH"
   fi
   [[ "$ENGRAM_ASYNC" == 0 || "${ENGRAM_BULK:-0}" == 0 ]] || die "ENGRAM_ASYNC=1 conflicts with ENGRAM_BULK=${ENGRAM_BULK}; set ENGRAM_BULK=0"
-  [[ "$ENGRAM_IDLE_TRIM_S" =~ ^[0-9]+$ ]] && (( ENGRAM_IDLE_TRIM_S >= 0 && ENGRAM_IDLE_TRIM_S <= 86400 )) ||
-    die "ENGRAM_IDLE_TRIM_S must be 0..86400, not $ENGRAM_IDLE_TRIM_S"
+  [[ "$ENGRAM_ASYNC" == 0 || "${TF_DSV41_ENGRAM_URING:-1}" != 0 ]] || die "ENGRAM_ASYNC=1 conflicts with TF_DSV41_ENGRAM_URING=0"
+  check_nonneg_int_range ENGRAM_IDLE_TRIM_S "$ENGRAM_IDLE_TRIM_S" 86400
   [[ "${TF_DSV41_ENGRAM_IDLE_TRIM_S:-$ENGRAM_IDLE_TRIM_S}" == "$ENGRAM_IDLE_TRIM_S" ]] ||
     die "ENGRAM_IDLE_TRIM_S conflicts with TF_DSV41_ENGRAM_IDLE_TRIM_S"
   [[ "$CED_PREFIX" == 0 || "$CED_DEVICE" == 1 ]] || die "CED_PREFIX=1 requires CED_DEVICE=1"
   for extra in ${EXTRA_TF_ENV:-}; do
+    if [[ "$ENGRAM_ASYNC" == 1 ]]; then
+      case "$extra" in
+        TF_DSV41_ENGRAM_URING|TF_DSV41_ENGRAM_URING=0)
+          die "ENGRAM_ASYNC=1 conflicts with $extra in EXTRA_TF_ENV" ;;
+      esac
+    fi
+    if [[ "$MAX_DRAFT_B6$MAX_DRAFT_B8" != 00 && "$extra" == TF_DSV41_LANE_ALLOC=* && "$extra" != "TF_DSV41_LANE_ALLOC=0" ]]; then
+      die "MAX_DRAFT_B6/MAX_DRAFT_B8 conflict with $extra in EXTRA_TF_ENV"
+    fi
     case "${extra%%=*}" in
+      TF_DSV41_EXPERT_TOPP|TF_DSV41_PF_EXPERT_TOPP|\
       TF_DSV41_BLOCK_VERIFY|TF_DSV41_CED_PREFIX|TF_DSV41_TAIL_TIMING|TF_DSV41_CORPUS_SUFFIX|\
       TF_DSV41_COPY_ADAPT|TF_DSV41_TOOL_KEY_ORDER|TF_DSV41_HOST_MEMORY|TF_DSV41_ENGRAM_IDLE_TRIM_S|\
       TF_TP_ROCE_WFE|TF_TP_ROCE_WFE_SPIN|TF_DSV41_FAST_BPE|TF_DSV41_DRAFT_TEMP_SCALE_TOPK|\
       TF_DSV41_DRAFT_TEMP_FLOOR|TF_DSV41_ENGRAM_ASYNC|TF_DSV41_ENGRAM_IO_LANES|TF_DSV41_ENGRAM_IO_DEPTH|\
       TF_DSV41_ENGRAM_TRACE|TF_DSV41_L39_PRUNE|TF_DSV41_CALIB_COMM|TF_DSV41_COPY_PREDICT|\
-      TF_DSV41_PF_DENSE_NARROW|TENSORFOLD_TOOL_NAME_ALIAS)
+      TF_DSV41_PF_DENSE_NARROW|TENSORFOLD_TOOL_NAME_ALIAS|\
+      TF_DSV41_FIRST_VERIFY_ROWS|TF_DSV41_MAX_DRAFT_B6|TF_DSV41_MAX_DRAFT_B8|\
+      TF_DSV41_PF_YIELD_ACTIVE_ROWS|TF_DSV41_STREAM_GROUP|TF_DSV41_CED_REPLY_LOGPROBS)
         die "Set ${extra%%=*} directly so both ranks validate it" ;;
     esac
   done
@@ -2035,8 +2087,12 @@ dsv41_engine_env() {
     [[ "$ENGRAM_BULK" == 0 ]] || _out+=("TF_DSV41_ENGRAM_BULK=$ENGRAM_BULK")
     [[ "$PF_IX" == 0 ]] || _out+=("TF_DSV41_PF_IX=$PF_IX")
     for knob in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX COPY_ADAPT TOOL_KEY_ORDER HOST_MEMORY \
-                FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT PF_DENSE_NARROW; do
+                FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT PF_DENSE_NARROW \
+                STREAM_GROUP CED_REPLY_LOGPROBS; do
       [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=1")
+    done
+    for knob in FIRST_VERIFY_ROWS MAX_DRAFT_B6 MAX_DRAFT_B8 PF_YIELD_ACTIVE_ROWS; do
+      [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=${!knob}")
     done
     [[ "$TOOL_NAME_ALIAS" == 0 ]] || _out+=("TENSORFOLD_TOOL_NAME_ALIAS=1")
     [[ "$ENGRAM_IDLE_TRIM_S" == 0 ]] || _out+=("TF_DSV41_ENGRAM_IDLE_TRIM_S=$ENGRAM_IDLE_TRIM_S")
