@@ -304,7 +304,7 @@ For `IDX_ROWS` use a complete TP2 EXL3 backbone with `PARALLEL>=2 INDEX_BOUND=1`
 
 See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This series includes no `DRAFT_TREE` control.
 
-### v1.8.0 Speed, Cache & Grammar Additions (`0316..0329`, opt-in default `0` except `0319`)
+### v1.8.0 Speed, Cache & Grammar Additions (`0316..0334`, opt-in default `0` except `0319`, `0330..0332`)
 
 | Patch | Origin | Enable | Scope |
 |---|---|---|---|
@@ -322,8 +322,13 @@ See [credits](CREDITS.md#structured-copy-and-index-trials) for provenance. This 
 | `0327-dsv41-replay-l39.patch` | Mia `0171` | `L39_PRUNE=1` (`TF_DSV41_L39_PRUNE=1`) | Opt-in reuse-only Layer-39 CED decoder replay pruning (retains identical SWA ring stores and DSpark taps; full replay preserved when tracing). |
 | `0328-dsv41-calib-comm.patch` | Mia `0163` | `CALIB_COMM=1` (`TF_DSV41_CALIB_COMM=1`) | Opt-in comm-backend-keyed automatic CUDA calibration cache (`meta.comm` + `meta.shape.id`; explicit `CALIB_FILE` untouched). |
 | `0329-dsv41-copy-predict.patch` | Mia `0172`/`0188` | `COPY_PREDICT=1` (`TF_DSV41_COPY_PREDICT=1`) | Opt-in adaptive lone greedy OpenAI `prediction` copy widening within existing hybrid row caps (independent of `0320` `COPY_ADAPT`). |
+| `0330-dsv41-lookup-bounds.patch` | Mia `03b2a8a` (`#338`) | Always on | Saturating history-end bounds and prediction-prefix clipping in `draft/lookup.zig` for JSON copy indexing. |
+| `0331-dsv41-router-rows.patch` | Mia `82ea9ee` (`#343`) | Always on | Active dispatch view/alignment validation for fused router and index projections (`kernels_replay_ops.zig`). |
+| `0332-server-dsml-recovery.patch` | Mia `v1.7.1` `0196` (`#329`/`#353`) | Always on | Three native DSML auto-grammar triggers (`function_calls`, spaced ` calls`, compact `tool_calls`), shared final block boundaries, and strict unambiguous `tool_call` wrapper recovery. |
+| `0333-server-dsml-alias.patch` | Mia `v1.7.1` `0193` (`#297`/`#315`) | `EXTRA_TF_ENV="TENSORFOLD_TOOL_NAME_ALIAS=1"` | Opt-in rank-0 tool-name alias repair (`prefix_name` and bidirectional `bash/shell`, `read_file/read`, `write_file/write`, `edit_file/edit`) guarded by `0332` strict schema checks. |
+| `0334-dsv41-pfdense-narrow.patch` | Mia `v1.7.2` `0200` (isolated tile) | `EXTRA_TF_ENV="TF_DSV41_PF_DENSE_NARROW=1"` | Opt-in SM121 `BM=32, WM=1, WN=8, KS=4, NST=3` FP16 dense tile (config 8) for short prefill prompts and residual tails (`0 < M < 1024`), leaving full `8K`/`16K` FP8 chunks unchanged. |
 
-- **Audited and excluded:** [TensorFold #12644](https://github.com/ashhart/TensorFold/pull/12644) (`SHORT_IDX_SKIP=1` + `mhc_cuda.cu` already cover CUDA); [Mia #382](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/382) MoE repartitioning (TP=2 already splits every expert `1152+1152`); Mia `0184` (`KV_FP4`, lossy 4-bit KV); Mia `0177`/`0179` (`CED_FOLD`, new GEMM row shape + `SHORT_JOIN` excludes `REPLAY_RUNS`); Mia `0185` (`Q_DECAY`, missing compact-width scheduler); Mia `0168`/`0169`/`0173` (already covered by `0209`/`0285`/`0299`/`0313`); and Mia `0180`/`0187`/`0189` (external checkpoint-specific sidecars/trained stop model not shipped in repo).
+- **Audited and excluded:** [TensorFold #12644](https://github.com/ashhart/TensorFold/pull/12644) (`SHORT_IDX_SKIP=1` + `mhc_cuda.cu` already cover CUDA); [Mia #382](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/382) MoE repartitioning (TP=2 already splits every expert `1152+1152`); Mia `0184` (`KV_FP4`, lossy 4-bit KV); Mia `0177`/`0179` (`CED_FOLD`, new GEMM row shape + `SHORT_JOIN` excludes `REPLAY_RUNS`); Mia `0185` (`Q_DECAY`, missing compact-width scheduler); Mia `0168`/`0169`/`0173` (already covered by `0209`/`0285`/`0299`/`0313`); Mia `0180`/`0187`/`0189` (external checkpoint-specific sidecars/trained stop model not shipped in repo); Mia `0191` (dropping XML length bounds weakens schema validation); Mia `0197`/`0198`/`0200` paired scheduler (conflicts with ArcFlash `PF_16K`/FP8/CQSP/split-KV stack); Mia `0201` (`PF_Y16`/`PF_TOPP`, lossy prefill precision/pruning); and global `K <= 7` draft cap (ArcFlash already caps neural drafts at 5 while preserving extended copy drafts).
 
 ---
 

@@ -1,0 +1,43 @@
+Subject: [PATCH] ArcFlash 0330 Clamp both prompt search bounds for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.2 308cad0, patch 0150 correction by volfco (#338), adapted to the ArcFlash prediction index. Saturate length arithmetic.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -459,9 +459,9 @@
+             // Consult JsonCopy when raw suffix missed or matched weakly (<8 tokens), so short raw spans never mask a long JSON-escaped copy.
+             if (r.out.items.len == 0 or length < 8) if (r.codec) |codec| {
+                 const hist = r.index.tokens.items;
+-                const p_end = @min(r.prompt_offset + r.prompt_len, hist.len);
++                const p_end = @min(r.prompt_offset +| r.prompt_len, hist.len);
+                 if (!r.json.built and r.json.checkCue(codec, hist, &.{}, p_end)) {
+-                    r.json.build(codec, hist[r.prompt_offset..p_end], p.n);
++                    r.json.build(codec, hist[@min(r.prompt_offset, p_end)..p_end], p.n);
+                 }
+                 if (r.json.built) {
+                     const jm = r.json.match(hist, &.{}, p.n, p.set.min_match, extend_to);
+@@ -759,6 +759,23 @@
+     defer r.deinit();
+     r.codec = tc.codec();
+     try r.index.extend(reply);
++    // A prediction prefix must never leak into the JSON shadow, even on a shortened history.
++    for ([_]usize{ 0, 1, std.math.maxInt(usize) }) |missing| {
++        var short = try pl.startWithPrediction(gpa, &.{}, reply);
++        defer short.deinit();
++        short.codec = tc.codec();
++        short.prompt_len = prompt.len;
++        short.prompt_offset = short.index.tokens.items.len +| missing;
++        _ = try pl.window(&short, 100, true, &.{});
++        try std.testing.expect(!short.json.built and !short.last_json);
++    }
++    var prefixed = try pl.startWithPrediction(gpa, prompt, &.{ 65, 66, 67 });
++    defer prefixed.deinit();
++    prefixed.codec = tc.codec();
++    try prefixed.index.extend(reply);
++    const copied = try pl.window(&prefixed, 100, true, &.{});
++    try std.testing.expect(prefixed.last_json and copied.len > 0);
++    try std.testing.expectEqualSlices(u32, expected[0..copied.len], copied);
+     // Raw suffix only sees "work_" (5 tokens, < 8); JsonCopy matches the whole JSON-escaped line (> 8) and wins.
+     const ds = try pl.window(&r, 100, true, &.{});
+     try std.testing.expect(r.kind == .lookup and r.last_json);

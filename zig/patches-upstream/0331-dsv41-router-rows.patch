@@ -1,0 +1,83 @@
+Subject: [PATCH] ArcFlash 0331 Check router and index input rows before dispatch for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.2 308cad0, patch 0156 correction by volfco (#343), adapted to the fused router and index projection.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -545,6 +545,19 @@
+     return ops.rg.pruneOf(v[0..items.len]);
+ }
+
++// router_gemv and ix_wp both issue 16-byte loads. The tensor pointers
++// already include any view offset. Check at replay, before selecting a kernel.
++fn routerRows(x: Tensor, w: Tensor, wt: replay.DType) !void {
++    const d = ops.rg.D;
++    if (x.dtype != .bf16 or w.dtype != wt or x.shape.len != 2 or w.shape.len != 2 or
++        x.stride.len != 2 or w.stride.len != 2 or x.shape[0] < 0 or w.shape[0] < 1 or
++        x.shape[1] != d or w.shape[1] != d or w.stride[0] != d or
++        x.stride[1] != 1 or w.stride[1] != 1) return error.WrongArgument;
++    if (x.shape[0] == 0) return;
++    if (x.stride[0] < d or @rem(x.stride[0], 8) != 0 or
++        x.ptr == 0 or w.ptr == 0 or ((x.ptr | w.ptr) & 15) != 0) return error.WrongArgument;
++}
++
+ // tf_dsv41_router_gemv_v2.route (router_gemv.cpp / dsv41_rg_route_cuda)
+ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "B", "pick", "wts", "LG", "cnt", "K", "slots", "scale", "rt", "nw", "ew", "select", "kit", "gid", "gcnt", "gmem", "GE", "group", "prune", "eps" } };
+@@ -554,7 +567,7 @@
+     const cnt = try c.tensor(6);
+     const group = try c.boolean(19, false);
+     const gmem = try c.tensor(17);
+-    if (try dim(x, 1) != ops.rg.D or try dim(w, 1) != ops.rg.D) return error.WrongArgument;
++    try routerRows(x, w, .bf16);
+     const a: ops.rg.Args = .{
+         .x = x.ptr,
+         .xs = x.stride[0],
+@@ -590,10 +603,10 @@
+     const x = try c.tensor(0);
+     const w = try c.tensor(1);
+     const out = try c.tensor(2);
++    try routerRows(x, w, .f32);
+     const R = try dim(x, 0);
+     const N = try dim(w, 0);
+-    if (try dim(x, 1) != ops.rg.D or try dim(w, 1) != ops.rg.D or try dim(out, 0) != R or try dim(out, 1) != N) return error.WrongArgument;
+-    if (out.stride[0] != N or w.stride[0] != ops.rg.D) return error.WrongArgument;
++    if (try dim(out, 0) != R or try dim(out, 1) != N or out.stride.len != 2 or out.stride[0] != N or out.stride[1] != 1) return error.WrongArgument;
+     try o.ixWp(.{ .x = x.ptr, .xs = x.stride[0], .w = w.ptr, .out = out.ptr, .R = @intCast(R), .N = @intCast(N) });
+     return true;
+ }
+@@ -854,3 +867,33 @@
+     try o.lowrankAddSwiglu(g.ptr, u.ptr, gu_bf16, @floatCast(try c.float(2)), a_mat.ptr, b_t.ptr, out.ptr, rows, in_dim, out_dim, try c.usz(6), @floatCast(try c.float(7)));
+     return true;
+ }
++
++test "mia172: BF16 router and indexer reject misaligned views before dispatch" {
++    const t = @import("std").testing;
++    const d = ops.rg.D;
++    const good: Tensor = .{ .ptr = 0x1010, .dtype = .bf16, .shape = &.{ 64, d }, .stride = &.{ d + 8, 1 } };
++    var w = good;
++    w.stride = &.{ d, 1 };
++    try routerRows(good, w, .bf16);
++    var wp = w;
++    wp.dtype = .f32;
++    try routerRows(good, wp, .f32);
++    for (1..16) |off| {
++        var x = good;
++        x.ptr += off;
++        try t.expectError(error.WrongArgument, routerRows(x, w, .bf16));
++        try t.expectError(error.WrongArgument, routerRows(x, wp, .f32));
++        x = good;
++        x.stride = &.{ d + @as(i64, @intCast(off)), 1 };
++        if (off == 8) continue;
++        try t.expectError(error.WrongArgument, routerRows(x, w, .bf16));
++    }
++    var bad = good;
++    bad.stride = &.{ d - 8, 1 };
++    try t.expectError(error.WrongArgument, routerRows(bad, w, .bf16));
++    bad.stride = &.{ d, 2 };
++    try t.expectError(error.WrongArgument, routerRows(bad, w, .bf16));
++    w.ptr += 2;
++    try t.expectError(error.WrongArgument, routerRows(good, w, .bf16));
++    try t.expectError(error.WrongArgument, routerRows(good, wp, .bf16));
++}

@@ -1,0 +1,218 @@
+Subject: [PATCH] ArcFlash 0334 Opt in to one-wave BM32 dense prefill for TensorFold 1ce28b9630b8
+Modified for ArcFlash. Derived from MiaAI-Lab v1.7.2 308cad0, patch 0200 by totallyareaa (#380), narrow configuration only. Retain explicit overrides and the FP8 path. Bind TP peers. Default off.
+Copyright 2026 MiaAI-Lab and contributors. Apache-2.0. See upstream LICENSE and NOTICE.
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_args.h b/zig/kernels/cuda/exl3_block/pfdense_args.h
+--- a/zig/kernels/cuda/exl3_block/pfdense_args.h
++++ b/zig/kernels/cuda/exl3_block/pfdense_args.h
+@@ -32,8 +32,9 @@
+     X(4, 64, 1, 4, 2, 4)   \
+     X(5, 128, 2, 4, 2, 2)  \
+     X(6, 32, 1, 4, 2, 4)   \
+-    X(7, 256, 4, 2, 2, 3)
+-#define DSV41_PFD_NCFG 8
++    X(7, 256, 4, 2, 2, 3)  \
++    X(8, 32, 1, 8, 4, 3)
++#define DSV41_PFD_NCFG 9
+
+ // (BM, WM, WN, KS, NST) of configuration id, or all zeros
+ inline void cfg_of(int id, int (&o)[5]) {
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -11,6 +11,15 @@
+     };
+ }
+ pub const records = [_]registry.CudaRecord{
++    // ArcFlash 0334. BM32 narrow FP16 prefill. Usage awaits SM121 compiler receipts.
++    pending("dsv41_pfdense_k8", "_ZN9dsv41_pfd10pfd_kernelILi8ELb0ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 57344, 1, true),
++    pending("dsv41_pfdense_k8", "_ZN9dsv41_pfd10pfd_kernelILi8ELb1ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 57344, 1, true),
++    pending("dsv41_pfdense_k10", "_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 60416, 1, true),
++    pending("dsv41_pfdense_k10", "_ZN9dsv41_pfd10pfd_kernelILi10ELb1ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 60416, 1, true),
++    pending("dsv41_pfdense_k12", "_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 63488, 1, true),
++    pending("dsv41_pfdense_k12", "_ZN9dsv41_pfd10pfd_kernelILi12ELb1ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 63488, 1, true),
++    pending("dsv41_pfdense_k16", "_ZN9dsv41_pfd10pfd_kernelILi16ELb0ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 69632, 1, true),
++    pending("dsv41_pfdense_k16", "_ZN9dsv41_pfd10pfd_kernelILi16ELb1ENS_3CfgILi32ELi1ELi8ELi4ELi3EEEEEvNS_4ArgsE", 256, 69632, 1, true),
+     // Release kernels
+     pending("dsv41_dense3", "_ZN12dsv41_dense319lanes_linear_kernelILi16ELi2ELi4ELi3EEEvN11dsv41_x3seg8LinTableEii", 128, 24576, 1, false),
+     pending("dsv41_dense3", "_ZN12dsv41_dense319lanes_linear_kernelILi16ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", 128, 24576, 1, false),
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,9 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 198, 103, 44, 70 }, counts);
++    try t.expectEqual([4]usize{ 199, 103, 44, 70 }, counts);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_PF_DENSE_NARROW", raw, true);
++    for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_PF_DENSE_NARROW", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_COPY_PREDICT", raw, true);
+     for ([_][]const u8{ "-1", "2", "yes", " 1 " }) |raw| try check("TF_DSV41_COPY_PREDICT", raw, false);
+     for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_CALIB_COMM", raw, true);
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -472,8 +472,10 @@
+
+ pub const pfd = struct {
+     pub const k2s = [_]u32{ 8, 10, 12, 16 };
++    // Mia 0200, narrow FP16 prefill only. Id 8 is private to the switch.
++    pub const narrow_id = 8;
+     /// DSV41_PFD_CFGS: (BM, WM, WN, KS, NST) by id.
+-    pub const cfgs = [_][5]u32{ .{ 128, 2, 4, 2, 3 }, .{ 128, 2, 4, 2, 4 }, .{ 128, 4, 2, 2, 3 }, .{ 64, 2, 2, 2, 4 }, .{ 64, 1, 4, 2, 4 }, .{ 128, 2, 4, 2, 2 }, .{ 32, 1, 4, 2, 4 }, .{ 256, 4, 2, 2, 3 } };
++    pub const cfgs = [_][5]u32{ .{ 128, 2, 4, 2, 3 }, .{ 128, 2, 4, 2, 4 }, .{ 128, 4, 2, 2, 3 }, .{ 64, 2, 2, 2, 4 }, .{ 64, 1, 4, 2, 4 }, .{ 128, 2, 4, 2, 2 }, .{ 32, 1, 4, 2, 4 }, .{ 256, 4, 2, 2, 3 }, .{ 32, 1, 8, 4, 3 } };
+     pub const OutType = enum(c_int) { f16 = 0, bf16 = 1, f32 = 2 };
+
+     pub const Args = extern struct {
+@@ -607,6 +609,12 @@
+         if (a.group < 1 or a.group > 1024) return error.Shape;
+     }
+
++    /// Double the warps on 32-row tiles only while the grid fits one wave.
++    pub fn narrow(k: usize, n: usize, m: usize, sms: usize) bool {
++        if (m == 0 or m >= fp8_min_rows or k == 0 or k % 128 != 0 or n == 0 or n % 128 != 0) return false;
++        return (m + 31) / 32 <= sms / (n / 128);
++    }
++
+     /// pfdense.heuristic: largest BM filling >= 1 wave of sms; at K2=10 pick NST=2 (cfg 5, 37.9 KiB) for 2 CTAs/SM.
+     pub fn heuristic(k: usize, n: usize, k2: u32, m: usize, sms: usize) [2]usize {
+         const nb = n / 128;
+diff --git a/zig/src/families/deepseek_v41/knob_types.zig b/zig/src/families/deepseek_v41/knob_types.zig
+--- a/zig/src/families/deepseek_v41/knob_types.zig
++++ b/zig/src/families/deepseek_v41/knob_types.zig
+@@ -13,6 +13,7 @@
+ /// The fused dense prefill GEMM's choices (pfdense.pick): an override, the JSON table, else the heuristic.
+ pub const PfDense = struct {
+     entries: []const Entry = &.{},
++    narrow: bool = false,
+     /// TF_DSV41_PF_DENSE_CFG: (id, group) for every shape
+     override: ?[2]u32 = null,
+
+@@ -33,6 +34,9 @@
+
+     /// (cfg, group) for an [m, k] @ [k, n] call: override, table, else heuristic priced on `sms` SMs.
+     pub fn pickFor(p: *const PfDense, k: usize, n: usize, k2: u32, m: usize, sms: usize) [2]u32 {
++        // A manual override wins. Opt in ahead of table entries, since the
++        // shipped table covers every common shape even for tiny tails.
++        if (p.narrow and p.override == null and pfd.narrow(k, n, m, sms)) return .{ pfd.narrow_id, 8 };
+         var got: ?[2]u32 = p.override;
+         if (got == null) for (p.entries) |e| {
+             if (e.k != k or e.n != n) continue;
+@@ -40,7 +44,7 @@
+             got = .{ c, e.group };
+             break;
+         };
+-        if (got) |g| if (g[0] < pfd.cfgs.len and k % (16 * pfd.cfgs[g[0]][3]) == 0) return g;
++        if (got) |g| if (g[0] < pfd.narrow_id and k % (16 * pfd.cfgs[g[0]][3]) == 0) return g;
+         const h = pfd.heuristic(k, n, k2, m, @max(sms, 1));
+         return .{ @intCast(h[0]), @intCast(h[1]) };
+     }
+@@ -75,7 +79,7 @@
+     }
+
+     pub fn parseOverride(raw: []const u8) ![2]u32 {
+-        std.debug.assert(@import("sys").environment.rule("TF_DSV41_PF_DENSE_CFG").max + 1 == pfd.cfgs.len);
++        std.debug.assert(@import("sys").environment.rule("TF_DSV41_PF_DENSE_CFG").max + 1 == pfd.narrow_id);
+         return (try @import("sys").environment.pair("TF_DSV41_PF_DENSE_CFG", raw)) orelse error.InvalidEnvironment;
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -17,7 +17,10 @@
+     if (!try @import("sys").environment.value(bool, "TF_DSV41_PF_DENSE", get("TF_DSV41_PF_DENSE"), false)) return null;
+     const p = try a.create(PfDense);
+     errdefer a.destroy(p);
+-    p.* = .{ .override = if (get("TF_DSV41_PF_DENSE_CFG")) |raw| try PfDense.parseOverride(raw) else null };
++    p.* = .{
++        .override = if (get("TF_DSV41_PF_DENSE_CFG")) |raw| try PfDense.parseOverride(raw) else null,
++        .narrow = try @import("sys").environment.value(bool, "TF_DSV41_PF_DENSE_NARROW", get("TF_DSV41_PF_DENSE_NARROW"), false),
++    };
+     if (try @import("sys").environment.path("TF_DSV41_PF_DENSE_TABLE", get("TF_DSV41_PF_DENSE_TABLE"))) |path| {
+         const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 24)) catch |e| {
+             if (!quiet) std.log.warn("TF_DSV41_PF_DENSE_TABLE={s}: {t}", .{ path, e });
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
+@@ -67,6 +67,31 @@
+     Fake.pairs = &.{.{ "TF_DSV41_ROUTER_GROUP_ROT", " 1 " }};
+     try testing.expect((try pk.routerGroupRot(&Fake.get)));
+     Fake.pairs = &.{};
++}
++
++test "mia172: PF_DENSE_NARROW is off unless selected and never overrides manual tuning" {
++    const d = @import("dsv41_kernels").ops.pfd;
++    const dense = knob_types.PfDense;
++    const entries = [_]dense.Entry{.{ .k = 5120, .n = 512, .cfg = 5, .group = 1, .small = 6, .small_rows = 512 }};
++    var p = dense{ .entries = &entries };
++    try testing.expectEqual([2]u32{ 6, 1 }, p.pick(5120, 512, 10, 128));
++    p.narrow = true;
++    try testing.expectEqual([2]u32{ 8, 8 }, p.pick(5120, 512, 10, 384));
++    try testing.expectEqual([2]u32{ 6, 1 }, p.pick(5120, 512, 10, 385));
++    try testing.expectEqual([2]u32{ 6, 1 }, p.pickFor(5120, 512, 10, 128, 15));
++    try testing.expectEqual([2]u32{ 5, 1 }, p.pick(5120, 512, 10, 8064));
++    p.override = .{ 3, 2 };
++    try testing.expectEqual([2]u32{ 3, 2 }, p.pick(5120, 512, 10, 32));
++    try testing.expectError(error.InvalidEnvironment, dense.parseOverride("8,8"));
++    const legacy: dense = .{ .entries = &.{.{ .k = 5120, .n = 512, .cfg = 8 }} };
++    try testing.expectEqual((dense{}).pick(5120, 512, 10, 32), legacy.pick(5120, 512, 10, 32));
++    try testing.expect(!d.narrow(5120, 16384, 32, 48));
++    try testing.expect(!d.narrow(512, 128, 1024, 48));
++    try testing.expect(!d.narrow(5120, 512, 0, 48));
++    try testing.expect(!d.narrow(5120, 512, 32, 0));
++    try testing.expect(!d.narrow(5119, 512, 32, 48));
++    try testing.expectEqual(@as(u32, 256), d.threads(8));
++    for (d.k2s) |k2| try testing.expectEqual(@as(u32, 45056) + 1536 * k2, d.smem(8, k2));
+ }
+
+ test "pfdense.pick: the override, the table (its small config at few rows), the heuristic; stages must divide K" {
+@@ -114,6 +139,11 @@
+     Fake.pairs = &.{ .{ "TF_DSV41_PF_DENSE", "fused" }, .{ "TF_DSV41_PF_DENSE_CFG", "3,16" } };
+     const p = (try pk.pfDense(aa, testing.io, &Fake.get)).?;
+     try testing.expectEqual(@as(?[2]u32, .{ 3, 16 }), p.override);
++    try testing.expect(!p.narrow);
++    Fake.pairs = &.{ .{ "TF_DSV41_PF_DENSE", "fused" }, .{ "TF_DSV41_PF_DENSE_NARROW", "1" } };
++    try testing.expect((try pk.pfDense(aa, testing.io, &Fake.get)).?.narrow);
++    Fake.pairs = &.{ .{ "TF_DSV41_PF_DENSE", "fused" }, .{ "TF_DSV41_PF_DENSE_NARROW", "2" } };
++    try testing.expectError(error.InvalidEnvironment, pk.pfDense(aa, testing.io, &Fake.get));
+     Fake.pairs = &.{.{ "TF_DSV41_PF_DENSE", "tiles" }};
+     try testing.expectError(error.InvalidEnvironment, pk.pfDense(aa, testing.io, &Fake.get));
+     Fake.pairs = &.{.{ "TF_DSV41_PREFILL_ROWS", "1000" }};
+diff --git a/zig/src/families/deepseek_v41/session_identity.zig b/zig/src/families/deepseek_v41/session_identity.zig
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -33,7 +33,10 @@
+                     std.mem.eql(u8, field, "bus_pieces") or std.mem.eql(u8, field, "bus_lead_us") or
+                     std.mem.eql(u8, field, "l2pf_o_late") or std.mem.eql(u8, field, "reindex_first") or std.mem.eql(u8, field, "pf_split"))) continue;
+                 // Keep the 0284 digest until a trial actually changes the reduction.
+-                const save = if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "dense_k12_w8"))
++                // Preserve existing warm sessions with the switch off. Isolate the trial until hardware parity.
++                const save = if (comptime T == @import("knob_types.zig").PfDense and std.mem.eql(u8, field, "narrow"))
++                    item.narrow
++                else if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "dense_k12_w8"))
+                     item.dense_k12_w8
+                 else if (comptime T == @import("block.zig").Options and std.mem.eql(u8, field, "thinkingless"))
+                     item.thinkingless != null
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -115,6 +115,7 @@
+     if (try env.read(bool, "TF_DSV41_CALIB_COMM", false)) wire[0] ^= 1 << 29;
+     const predict = try env.read(bool, "TF_DSV41_COPY_PREDICT", false);
+     if (predict) wire[0] ^= 1 << 30;
++    if (try env.read(bool, "TF_DSV41_PF_DENSE_NARROW", false)) wire[0] ^= 1 << 31;
+     try agree(plan, fitted.protocol(wire));
+     if (predict) try agree(plan, settingsWire(&trialRaw, 329, &.{
+         "TF_DSV41_COPY_DRAFTER", "TF_DSV41_LOOKUP",              "TF_DSV41_MAX_ROWS",   "TF_DSV41_HYBRID_MAX_ROWS", "TF_DSV41_COPY_SKIP_DRAFT",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -95,6 +95,7 @@
+     .{ .name = "TF_DSV41_L39_PRUNE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CALIB_COMM", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_COPY_PREDICT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_DENSE_NARROW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "serial", "par" }, .word_values = &.{ 0, 0, 0, 1 }, .fold = true, .trim = " \t\r\n", .forms = "serial (default), off, 0 or par" },
+     .{ .name = "TF_DSV41_VISION_CUT_IN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
