@@ -18,6 +18,7 @@ V180_DSV41_FLAGS = (
     "L39_PRUNE",
     "CALIB_COMM",
     "COPY_PREDICT",
+    "PF_DENSE_NARROW",
 )
 V180_DSV41_VALS = (
     "ENGRAM_IDLE_TRIM_S",
@@ -68,18 +69,19 @@ class V180SpeedKnobTests(unittest.TestCase):
         rt = run_env({"PROFILE": "turbo"})
         self.assertEqual(rt.returncode, 0, rt.stderr)
         tl = rt.stdout.splitlines()
-        for key in ("FAST_BPE", "L39_PRUNE", "CED_PREFIX", "TOOL_KEY_ORDER", "HOST_MEMORY", "CALIB_COMM"):
+        for key in ("FAST_BPE", "L39_PRUNE", "CED_PREFIX", "TOOL_KEY_ORDER", "HOST_MEMORY", "CALIB_COMM", "PF_DENSE_NARROW"):
             self.assertIn(f"TF_DSV41_{key}=1", tl)
         for key in ("BLOCK_VERIFY", "CORPUS_SUFFIX", "COPY_ADAPT", "ENGRAM_ASYNC", "COPY_PREDICT"):
             self.assertFalse([ln for ln in tl if f"TF_DSV41_{key}=" in ln], key)
         self.assertFalse([ln for ln in tl if "TF_TP_ROCE_WFE=" in ln])
+        self.assertFalse([ln for ln in tl if "TENSORFOLD_TOOL_NAME_ALIAS=" in ln])
 
         # quality & rb-quality: bit-exact winners on; BLOCK_VERIFY stays opt-in (0) to protect C4
         for prof in ("quality", "rb-quality"):
             rq = run_env({"PROFILE": prof})
             self.assertEqual(rq.returncode, 0, rq.stderr)
             ql = rq.stdout.splitlines()
-            for key in ("FAST_BPE", "L39_PRUNE", "CED_PREFIX", "TOOL_KEY_ORDER", "HOST_MEMORY", "CALIB_COMM"):
+            for key in ("FAST_BPE", "L39_PRUNE", "CED_PREFIX", "TOOL_KEY_ORDER", "HOST_MEMORY", "CALIB_COMM", "PF_DENSE_NARROW"):
                 self.assertIn(f"TF_DSV41_{key}=1", ql)
             for key in ("BLOCK_VERIFY", "DRAFT_TEMP_SCALE_TOPK", "DRAFT_TEMP_FLOOR"):
                 self.assertFalse([ln for ln in ql if f"TF_DSV41_{key}=" in ln], key)

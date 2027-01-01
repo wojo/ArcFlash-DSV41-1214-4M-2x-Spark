@@ -145,6 +145,7 @@ ENGRAM_IO_LANES="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
 ENGRAM_IO_DEPTH="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
 ENGRAM_TRACE="${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-0}}"
 COPY_PREDICT="${COPY_PREDICT:-${TF_DSV41_COPY_PREDICT:-0}}"
+TOOL_NAME_ALIAS="${TOOL_NAME_ALIAS:-${TENSORFOLD_TOOL_NAME_ALIAS:-0}}"
 LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"
 # Explicit FRONT_SPLIT overrides still seed matched controls before profile defaults; default FRONT_SPLIT resolves after PROFILE.
 _explicit_front_split="${FRONT_SPLIT-${TF_DSV41_FRONT_SPLIT-}}"
@@ -964,7 +965,7 @@ v170_defaults
 v180_defaults() {
   local active=0
   case "$PROFILE" in turbo|quality|rb-quality|sprint) active=1 ;; esac
-  local fast_bpe_def=0 l39_def=0 ced_pfx_def=0 tko_def=0 hmem_def=0 ccomm_def=0
+  local fast_bpe_def=0 l39_def=0 ced_pfx_def=0 tko_def=0 hmem_def=0 ccomm_def=0 pfd_narrow_def=0
   local pf_search_def=0 pf_router_def=0
   if (( active )); then
     fast_bpe_def=1
@@ -972,6 +973,7 @@ v180_defaults() {
     tko_def=1
     hmem_def=1
     ccomm_def=1
+    pfd_narrow_def=1
     [[ "${CED_DEVICE:-0}" == 1 ]] && ced_pfx_def=1
   fi
   # 0313: dual-rank prefill search & router split (+1.5% 32K, +1.6% 96K, +1.0% 131K, 21/21 SHAs on sprint KV_SPLIT=0)
@@ -985,6 +987,7 @@ v180_defaults() {
   _v170_set_default TOOL_KEY_ORDER "$tko_def"
   _v170_set_default HOST_MEMORY "$hmem_def"
   _v170_set_default CALIB_COMM "$ccomm_def"
+  _v170_set_default PF_DENSE_NARROW "$pfd_narrow_def"
   _v170_set_default PF_SEARCH_SPLIT "$pf_search_def"
   _v170_set_default PF_ROUTER_SPLIT "$pf_router_def"
 }
@@ -2029,9 +2032,10 @@ dsv41_engine_env() {
     [[ "$ENGRAM_BULK" == 0 ]] || _out+=("TF_DSV41_ENGRAM_BULK=$ENGRAM_BULK")
     [[ "$PF_IX" == 0 ]] || _out+=("TF_DSV41_PF_IX=$PF_IX")
     for knob in BLOCK_VERIFY CED_PREFIX TAIL_TIMING CORPUS_SUFFIX COPY_ADAPT TOOL_KEY_ORDER HOST_MEMORY \
-                FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT; do
+                FAST_BPE ENGRAM_ASYNC ENGRAM_TRACE L39_PRUNE CALIB_COMM COPY_PREDICT PF_DENSE_NARROW; do
       [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=1")
     done
+    [[ "$TOOL_NAME_ALIAS" == 0 ]] || _out+=("TENSORFOLD_TOOL_NAME_ALIAS=1")
     [[ "$ENGRAM_IDLE_TRIM_S" == 0 ]] || _out+=("TF_DSV41_ENGRAM_IDLE_TRIM_S=$ENGRAM_IDLE_TRIM_S")
     [[ "$ROCE_WFE" == 0 ]] || _out+=("TF_TP_ROCE_WFE=1")
     [[ -z "$ROCE_WFE_SPIN" ]] || _out+=("TF_TP_ROCE_WFE_SPIN=$ROCE_WFE_SPIN")
