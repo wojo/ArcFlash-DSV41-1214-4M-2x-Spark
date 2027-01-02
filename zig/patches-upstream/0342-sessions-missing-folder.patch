@@ -1,0 +1,114 @@
+Subject: [PATCH] ArcFlash 0342 A missing session folder costs kept conversations, not the save, for TensorFold 1ce28b9630b8
+diskFault names FileNotFound too, as isWriteFault does in TensorFold main (f8d83334d7). No new switch.
+
+diff --git a/zig/src/sessions/park_failure_test.zig b/zig/src/sessions/park_failure_test.zig
+index 28c078f..abc1337 100644
+--- a/zig/src/sessions/park_failure_test.zig
++++ b/zig/src/sessions/park_failure_test.zig
+@@ -1,4 +1,5 @@
+-//! A full disk costs a cache entry, never the request: two ranks on threads, real files, one rank's disk refusing.
++//! A full disk or a missing folder costs a cache entry, never the request: two ranks on threads, real files, one rank's
++//! disk refusing.
+ 
+ const std = @import("std");
+ const testing = std.testing;
+@@ -73,7 +74,9 @@ fn count(d: *dm.Disk) !u32 {
+     return n;
+ }
+ 
+-fn rank(me: u32, root: []const u8, votes: ?*Votes, out: *Ran) !void {
++const Fault = enum { full, gone };
++
++fn rank(me: u32, root: []const u8, votes: ?*Votes, fault: Fault, out: *Ran) !void {
+     const gpa = testing.allocator;
+     var p = try pm.Pool.init(gpa, .{ .families = &fams, .page = 256 }, 64 * 256, if (votes == null) 1 else world, me);
+     defer p.deinit();
+@@ -89,8 +92,17 @@ fn rank(me: u32, root: []const u8, votes: ?*Votes, out: *Ran) !void {
+     defer _ = slot.releaseAll() catch {};
+     const last = p.world - 1; // the failing rank: the other one's writes go through
+     for (0..12) |chat| {
+-        if (chat == 3) d.opts.floor = if (me == last) full else 0;
+-        if (chat == 8) d.opts.floor = 0;
++        switch (fault) {
++            .full => if (chat == 3 or chat == 8) {
++                d.opts.floor = if (chat == 3 and me == last) full else 0;
++            },
++            .gone => if (chat == 3 and me == last) {
++                var top = try std.Io.Dir.openDirAbsolute(testing.io, root, .{});
++                defer top.close(testing.io);
++                var b: [64]u8 = undefined;
++                try top.deleteTree(testing.io, try std.fmt.bufPrint(&b, "0707070707070707/rank{d}", .{me}));
++            },
++        }
+         try slot.ensure(rows);
+         const ids = prompt(@intCast(chat));
+         _ = try s.save(slot, State.bounded(), &ids, 1, 0); // the request: never failed by its evictions
+@@ -103,7 +115,7 @@ fn rank(me: u32, root: []const u8, votes: ?*Votes, out: *Ran) !void {
+         };
+         out.failures = s.stats.park_failures;
+         out.used[at] = d.used;
+-        out.files[at] = try count(d);
++        out.files[at] = if (fault == .full) try count(d) else 0;
+         for (s.index.entries.items) |e| if (e.live) {
+             out.live[at] += 1;
+         };
+@@ -121,8 +133,8 @@ fn rank(me: u32, root: []const u8, votes: ?*Votes, out: *Ran) !void {
+     try testing.expectEqual(@as(usize, 0), s.pending.items.len);
+ }
+ 
+-fn run(me: u32, root: []const u8, votes: ?*Votes, out: *Ran) void {
+-    rank(me, root, votes, out) catch |e| {
++fn run(me: u32, root: []const u8, votes: ?*Votes, fault: Fault, out: *Ran) void {
++    rank(me, root, votes, fault, out) catch |e| {
+         out.err = e;
+     };
+ }
+@@ -137,7 +149,7 @@ test "a full disk on one rank drops the entry on every rank, fails no save, and
+     for (&votes.ranks, 0..) |*k, i| k.* = .{ .v = &votes, .me = @intCast(i) };
+     var out: [world]Ran = @splat(.{});
+     var threads: [world]std.Thread = undefined;
+-    for (&threads, &out, 0..) |*t, *o, i| t.* = try std.Thread.spawn(.{}, run, .{ @as(u32, @intCast(i)), root, &votes, o });
++    for (&threads, &out, 0..) |*t, *o, i| t.* = try std.Thread.spawn(.{}, run, .{ @as(u32, @intCast(i)), root, &votes, .full, o });
+     for (threads) |t| t.join();
+     for (out) |o| if (o.err) |e| return e;
+     try testing.expectEqual(out[0], out[1]); // indexes, files, budgets and hits alike: no rank ran ahead of the other
+@@ -155,7 +167,25 @@ test "a full disk on a single rank drops the entry and fails no save" {
+     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+     defer testing.allocator.free(root);
+     var out: Ran = .{};
+-    try rank(0, root, null, &out);
++    try rank(0, root, null, .full, &out);
+     try testing.expectEqual(@as(u64, 5), out.failures);
+     try testing.expectEqual(@as(u32, 0b11111), out.hits[1] >> 7);
+ }
++
++test "a conversation folder deleted on one rank fails no save, and both ranks go on alike" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
++    defer testing.allocator.free(root);
++    var votes: Votes = .{};
++    for (&votes.ranks, 0..) |*k, i| k.* = .{ .v = &votes, .me = @intCast(i) };
++    var out: [world]Ran = @splat(.{});
++    var threads: [world]std.Thread = undefined;
++    for (&threads, &out, 0..) |*t, *o, i| t.* = try std.Thread.spawn(.{}, run, .{ @as(u32, @intCast(i)), root, &votes, .gone, o });
++    for (threads) |t| t.join();
++    for (out) |o| if (o.err) |e| if (e != error.Timeout) return e; // report the rank that failed, not the Timeout of the one waiting for it
++    try testing.expectEqual(out[0], out[1]);
++    try testing.expectEqual(@as(u64, 9), out[0].failures); // the parks of chats 2 to 10: the folder does not come back
++    try testing.expect(out[0].hits[1] >> 11 & 1 == 1); // the newest chat, in RAM
++}
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index f766003..ddf80f2 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -104,7 +104,7 @@ pub const Agree = struct {
+ /// device, the transport, memory) is still returned.
+ fn diskFault(err: anyerror) bool {
+     return switch (err) {
+-        error.NoSpaceLeft, error.WriteFailed, error.OpenFailed, error.SyncFailed, error.RenameFailed => true,
++        error.NoSpaceLeft, error.WriteFailed, error.OpenFailed, error.FileNotFound, error.SyncFailed, error.RenameFailed => true,
+         else => false,
+     };
+ }
