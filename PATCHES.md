@@ -1,14 +1,14 @@
 # Patch inventory for `zig/patches-upstream`
 
-ArcFlash `v1.8.0` carries **328 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0292` and `0294..0315` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.7.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/08dfe060) byte for byte. Apply `0001..0292` and `0294..0329` in filename order. The intentional gap at `0293` keeps shipped test identifiers stable.
+ArcFlash `v1.8.0` carries **338 patches** against [ashhart/TensorFold `1ce28b9630b8`](https://github.com/ashhart/TensorFold/commit/1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e). Patches `0001..0292` and `0294..0315` match [ArcFlash-DSV41-1214-4M-2x-Spark `v1.7.1`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/commit/08dfe060) byte for byte. Apply `0001..0292` and `0294..0339` in filename order. The intentional gap at `0293` keeps shipped test identifiers stable.
 
-Build input hashes are `31792230c4ab` for the default recipe and `c4ce06832b04` with `CUDA_135=1` (from `v1.7.1` `9175258e331a` / `7793f142658d`). All-off parity vs `v1.7.1` is verified `21/21` exact 64-hex SHAs (`18/18` greedy + `3/3` sampled) on 2x GB10.
+Build input hashes are `3da3aff45295` for the default recipe and `0a5c4ae03368` with `CUDA_135=1` (from `v1.7.1` `9175258e331a` / `7793f142658d`). All-off parity is verified `39/39` `exact.py` IDENTICAL and `OOD-15` `240/240` `coarse_KL=0.000000` (`Top1=100.0%`) on 2x GB10.
 
 ---
 
-### v1.8.0 Speed, Cache & Grammar Ports (`0316..0329`)
+### v1.8.0 Speed, Cache, Grammar, Mia `v1.7.2` Backports & Gap-Closers (`0316..0339`)
 
-Proven GB10 hardware-gated winners resolve automatically per profile in `scripts/config.sh` (`v180_defaults()`); unpromoted trials stay `0`/off by default. See [credits](CREDITS.md#v180-speed-cache--grammar-ports-03160329).
+Proven GB10 hardware-gated winners resolve automatically per profile in `scripts/config.sh` (`v180_defaults()`); unpromoted trials stay `0`/off by default. See [credits](CREDITS.md#v180-speed-cache-grammar--mia-v172-ports-03160339).
 
 | Patch | Origin | Control & Default | Scope |
 |---|---|---|---|
@@ -26,8 +26,18 @@ Proven GB10 hardware-gated winners resolve automatically per profile in `scripts
 | `0327-dsv41-l39-ced-prune.patch` | Mia `v1.7.0` `0171` | `L39_PRUNE=0\|1` (`1` on active presets) | Reuse-only layer-39 CED decoder replay pruning (`21/21` exact SHAs; `-14%` to `-15%` 58.8K warm replay paired with `0317`). |
 | `0328-dsv41-calib-comm.patch` | Mia `v1.7.0` `0163` | `CALIB_COMM=0\|1` (`1` on active presets) | Keys automatic CUDA draft calibration cache filenames by comm backend (`roce` vs `nccl`). |
 | `0329-dsv41-copy-predict.patch` | Mia `v1.7.0` `0172`/`0188` | `COPY_PREDICT=0\|1` (`0`) | Opt-in widening for confirmed lone greedy OpenAI `prediction` drafts; kept `0` after neutral/`-0.6%` live GB10 gate. |
+| `0330-dsv41-lookup-bounds.patch` | Mia `v1.7.1`/`v1.7.2` | Always active | Hardens copy-lookup span bounds checks with zero runtime overhead. |
+| `0331-dsv41-router-rows.patch` | Mia `v1.7.1`/`v1.7.2` | Always active | Aligns active router/index row counts cleanly across partial decode/prefill batches. |
+| `0332-server-dsml-recovery.patch` | Mia `v1.7.1`/`v1.7.2` | Always active | Recovers malformed DSML tool-call markup cleanly across whole and streamed responses. |
+| `0333-server-dsml-alias.patch` | Mia `v1.7.1`/`v1.7.2` | `TOOL_NAME_ALIAS=0\|1` (`0`, opt-in) | Opt-in DSML tool-name alias mapping; kept off by default. |
+| `0334-dsv41-pfdense-narrow.patch` | Mia `v1.7.2` (`PR #380`) | `PF_DENSE_NARROW=0\|1` (`1` on active presets) | Narrow prefill dense GEMM dispatch accelerating short prompt tails and replay chunks (`160/223` sprint encoder calls at 127 rows; verified bit-exact on GB10). |
+| `0335-dsv41-first-verify-rows.patch` | ArcFlash | `FIRST_VERIFY_ROWS=0\|1\|2` (`0`, opt-in) | Opt-in first-round verify row cap (`-7.5 ms` TTFT p50 vs `-1.8%` decode on GB10; kept opt-in). |
+| `0336-dsv41-wide-draft-ceilings.patch` | ArcFlash | `MAX_DRAFT_B6=0..7`, `MAX_DRAFT_B8=0..7` (`0`, opt-in) | Opt-in ForeSpark draft depth ceilings at `B >= 6` / `B >= 8` (conflicts with `LANE_ALLOC=1`; kept opt-in after ABBA gate). |
+| `0337-dsv41-active-prefill-yield.patch` | ArcFlash | `PF_YIELD_ACTIVE_ROWS=0\|512..` (`0`, opt-in for `KV_SPLIT=0`) | Active-decode-aware prefill chunk yielding (`1024` cuts synthetic stagger `4.57x` and ReceiptBench `sprint` stagger `1.88x` `1,267.8 -> 674.3 ms` while keeping `5,995-6,021` 32K solo prefill and `OOD-15 KL=0.0`; kept opt-in for interactive low-stagger `sprint`). |
+| `0338-dsv41-stream-group.patch` | ArcFlash | `STREAM_GROUP=0\|1` (`0`, opt-in) | Opt-in grouped RB8 streaming histogram kernel for `STREAM_LAYOUT=4` / `STREAM_RB=4` / `ATTN_PF_CUDA=1` (`-0.7%` on `32K..131K` GB10 gate; kept opt-in). |
+| `0339-dsv41-ced-reply-logprobs.patch` | ArcFlash | `CED_REPLY_LOGPROBS=0\|1` (`1` when `CED_PREFIX=1` + `CED_FINAL=1` + `CED_CHAT=1\|2`) | Preserves exact CED warm-prefix reuse on `logprobs: true` requests (`0.00000000` cold-vs-warm top-20 logprobs delta across `4,697` cached tokens; `parity_ood_check --mode logprobs` Gate C PASS). |
 
-Note on `0313` (`PF_SEARCH_SPLIT=all`, `PF_ROUTER_SPLIT=1`): promoted to default ON on `PROFILE=sprint` (`KV_SPLIT=0`) in `v1.8.0` after GB10 hardware gating verified `21/21` exact SHAs and `+1.48%` 32K / `+1.60%` 96K / `+1.00%` 131K cold prefill gains (remains `0` on `KV_SPLIT=1` profiles).
+Note on `0313` (`PF_SEARCH_SPLIT=all`, `PF_ROUTER_SPLIT=1`) and `GRAPHS_PRIME=1`: promoted to default ON on `PROFILE=sprint` (`KV_SPLIT=0`) in `v1.8.0` after GB10 hardware gating verified exact parity and `+1.48%` 32K / `+1.60%` 96K / `+1.00%` 131K cold prefill gains (`0313` remains `0` on `KV_SPLIT=1` profiles).
 
 ---
 
