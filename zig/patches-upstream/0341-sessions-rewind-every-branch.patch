@@ -1,4 +1,4 @@
-Subject: [PATCH] ArcFlash 0316 Session rewind searches every branch for TensorFold 1ce28b9630b8
+Subject: [PATCH] ArcFlash 0341 Session rewind searches every branch for TensorFold 1ce28b9630b8
 Adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #316 by @hackenschere (0138 as of 11ddcd862, 25 December). 0221 carries the lookup from before that commit, which follows the first branch only. Added for the background writes of 0258: a conversation in RAM whose write is not settled and that is too long for the prompt no longer hides another one that can be used. No new switch.
 
 diff --git a/zig/src/sessions/prefix.zig b/zig/src/sessions/prefix.zig

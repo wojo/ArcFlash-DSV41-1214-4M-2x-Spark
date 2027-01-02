@@ -1,4 +1,4 @@
-Subject: [PATCH] ArcFlash 0317 A missing session folder costs kept conversations, not the save, for TensorFold 1ce28b9630b8
+Subject: [PATCH] ArcFlash 0342 A missing session folder costs kept conversations, not the save, for TensorFold 1ce28b9630b8
 diskFault names FileNotFound too, as isWriteFault does in TensorFold main (f8d83334d7). No new switch.
 
 diff --git a/zig/src/sessions/park_failure_test.zig b/zig/src/sessions/park_failure_test.zig
