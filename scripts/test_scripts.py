@@ -854,10 +854,10 @@ class RuntimeMemoryGuardrails(StartRestart):
 
     def test_safe_runtime_defaults(self):
         m = self.env_map()
-        self.assertEqual(m["TF_DSV41_FLOOR_HARD_GIB"], "2.0")
-        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "3.2")
+        self.assertEqual(m["TF_DSV41_FLOOR_HARD_GIB"], "1.4")
+        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "1.4")
         self.assertEqual(m["TF_DSV41_GRAPH_FLOOR_GIB"], "3.5")
-        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "24")
+        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "48")
         self.assertEqual(m["TF_DSV41_PROGRAMS_MAX"], "64")
         self.assertNotIn("TF_DSV41_DRAFT_GRAPHS_MAX", m)
         # Verified Championship 4M Turbo production defaults
@@ -879,27 +879,24 @@ class RuntimeMemoryGuardrails(StartRestart):
         self.assertEqual(m["TF_DSV41_DRAFT_PLAIN_STREAMS"], "0")
         self.assertEqual(m["TF_DSV41_SPEC_NUCLEUS"], "1")
         self.assertEqual(m["TF_DSV41_STREAM_LAZY"], "1")
-        self.assertEqual(m["TF_DSV41_EXPERT_TOPP"], "0.85")
+        self.assertNotIn("TF_DSV41_EXPERT_TOPP", m)
         self.assertEqual(m["TF_DSV41_PF_DENSE_FP8"], "1")
 
     def test_profile_presets_and_serve_flags(self):
         m_q = self.env_map({"PROFILE": "quality"})
         self.assertNotIn("TF_DSV41_EXPERT_TOPP", m_q)
         self.assertEqual(m_q["TF_DSV41_PF_DENSE_FP8"], "1")
-        m_b = self.env_map({"PROFILE": "balanced"})
-        self.assertEqual(m_b["TF_DSV41_EXPERT_TOPP"], "0.90")
-        self.assertEqual(m_b["TF_DSV41_PF_DENSE_FP8"], "1")
-        m_s = self.env_map({"PROFILE": "strict"})
-        self.assertNotIn("TF_DSV41_EXPERT_TOPP", m_s)
-        self.assertEqual(m_s["TF_DSV41_PF_DENSE_FP8"], "0")
-        m_sp = self.env_map({"PROFILE": "sprint"})
-        self.assertEqual(m_sp["TF_DSV41_EXPERT_TOPP"], "0.85")
-        self.assertEqual(m_sp["TF_DSV41_KV_SPLIT"], "0")
-        self.assertEqual(m_sp["TF_DSV41_KV_MIRROR"], "0")
-        self.assertEqual(m_sp["TF_DSV41_GM_GU2"], "1")
+        m_t = self.env_map({"PROFILE": "turbo"})
+        self.assertEqual(m_t["TF_DSV41_EXPERT_TOPP"], "0.85")
+        self.assertEqual(m_t["TF_DSV41_PF_DENSE_FP8"], "1")
+        m_bn = self.env_map({"PROFILE": "bench"})
+        self.assertEqual(m_bn["TF_DSV41_EXPERT_TOPP"], "0.85")
+        self.assertEqual(m_bn["TF_DSV41_KV_SPLIT"], "0")
+        self.assertEqual(m_bn["TF_DSV41_KV_MIRROR"], "0")
+        self.assertEqual(m_bn["TF_DSV41_GM_GU2"], "1")
         code_bad, out_bad = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PROFILE": "bogus"})
         self.assertNotEqual(code_bad, 0, out_bad)
-        self.assertIn("PROFILE must be turbo, quality, balanced, strict, or sprint", out_bad)
+        self.assertIn("PROFILE must be quality, turbo, or bench", out_bad)
 
         code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0"})
         self.assertEqual(code, 0, out)
@@ -1546,17 +1543,17 @@ class SwitchScript(unittest.TestCase):
         self.assertIn("PROFILE=quality\n", text)
         self.assertIn("DERISKED=0\n", text)
 
-        # Toggle to balanced and strict without changing DERISKED
-        r2 = self.run_switch("balanced", "--no-restart")
+        # Toggle to turbo and bench without changing DERISKED
+        r2 = self.run_switch("turbo", "--no-restart")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         text2 = local.read_text()
-        self.assertIn("PROFILE=balanced\n", text2)
+        self.assertIn("PROFILE=turbo\n", text2)
         self.assertIn("DERISKED=0\n", text2)
 
-        r3 = self.run_switch("strict", "--no-restart")
+        r3 = self.run_switch("bench", "--no-restart")
         self.assertEqual(r3.returncode, 0, r3.stderr)
         text3 = local.read_text()
-        self.assertIn("PROFILE=strict\n", text3)
+        self.assertIn("PROFILE=bench\n", text3)
         self.assertIn("DERISKED=0\n", text3)
 
     def test_switch_appends_when_local_sh_missing_and_rejects_bad_args(self):

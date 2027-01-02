@@ -110,12 +110,9 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
-#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 (L0..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
-#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=auto (+ ENGRAM_X8_TP=1 & ENGRAM_OWN_PF=auto on plain-BF16 engram.wkv checkpoints), ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
-#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, DRAFT_FULL_MARKOV=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, L2PF_O_LATE=1, REINDEX_FIRST=1, BUS_PIECES=4, BUS_LEAD_US=18, L2PF_O_MB=6, L2PF_F_MB=10.75, L2PF_PACE_GBPS=200, 128/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=3, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
-#   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
-#   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
-#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 L0..19, PF_16K=1, PF_KEEP_WS=1, LIN2_ROT=1, X3LD_COMPACT_TILES=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, DRAFT_FULL_MARKOV=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, L2PF_O_LATE=1, REINDEX_FIRST=1, BUS_PIECES=4, BUS_LEAD_US=18, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
+#   PROFILE=quality  (default): EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=auto (+ ENGRAM_X8_TP=1 & ENGRAM_OWN_PF=auto on plain-BF16 engram.wkv checkpoints), ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1 + SESSION_DISK=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
+#   PROFILE=turbo             : EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 (L0..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, VISION_CUT_IN=1, COPY_CHAIN=1, COPY_DOT=1  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
+#   PROFILE=bench             : benchmark max-tilt preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 L0..19, PF_16K=1, PF_KEEP_WS=1, LIN2_ROT=1, X3LD_COMPACT_TILES=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, PACK12=both, PACK12_L2PF_F=1, DRAFT_TOPK=1, DRAFT_FULL_MARKOV=1, CHOOSE=par, PF_MHC_STORES=1, C1_TEMPLATE_DRAFT=1, GRAMMAR_COPY=2, COPY_CHAIN=1, COPY_DOT=1, L2PF_O_LATE=1, REINDEX_FIRST=1, BUS_PIECES=4, BUS_LEAD_US=18, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
 # ArcFlash v1.7.0. Opt-in trials stay 0/off by default; proven bit-exact winners resolve per profile in v170_defaults().
 ENGRAM_OFF_PLAN="${ENGRAM_OFF_PLAN:-${TF_DSV41_ENGRAM_OFF_PLAN:-0}}"
 GAP="${GAP:-${TF_DSV41_GAP:-0}}"
@@ -177,26 +174,8 @@ _POOL_TOKENS_EXPLICIT=0
 _GRAPHS_MAX_EXPLICIT=0
 [[ -n "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] && _GRAPHS_MAX_EXPLICIT=1
 
-PROFILE="${PROFILE:-turbo}"
+PROFILE="${PROFILE:-quality}"
 case "$PROFILE" in
-  turbo)
-    EXPERT_TOPP="${EXPERT_TOPP-0.85}"
-    PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
-    GM_FP8="${GM_FP8:-1}"
-    GM_FP8_V2="${GM_FP8_V2:-1}"
-    ADAPT_BYPASS="${ADAPT_BYPASS:-0}"
-    ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-1}}"
-    ENGRAM_OWN_PF="${ENGRAM_OWN_PF:-${TF_DSV41_ENGRAM_OWN_PF:-1}}"
-    ENC_CQSP64="${ENC_CQSP64:-${TF_DSV41_ENC_CQSP64:-2}}"
-    ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-0}}"
-    LIN2_ROT="${LIN2_ROT:-${TF_DSV41_LIN2_ROT:-1}}"
-    X3LD_COMPACT_TILES="${X3LD_COMPACT_TILES:-${TF_DSV41_X3LD_COMPACT_TILES:-1}}"
-    HYBRID_FULL_HISTORY="${HYBRID_FULL_HISTORY:-${TF_DSV41_HYBRID_FULL_HISTORY:-1}}"
-    GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-1}}"
-    PREFILL_EVEN_ROWS="${PREFILL_EVEN_ROWS:-${TF_DSV41_PREFILL_EVEN_ROWS:-2048}}"
-    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-8064}}"
-    PREFILL_SHARE="${PREFILL_SHARE:-${TF_DSV41_PREFILL_SHARE:-0.95}}"
-    ;;
   quality)
     EXPERT_TOPP="${EXPERT_TOPP-}"
     PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
@@ -215,63 +194,25 @@ case "$PROFILE" in
     PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-4096}}"
     PREFILL_SHARE="${PREFILL_SHARE:-${TF_DSV41_PREFILL_SHARE:-0.92}}"
     ;;
-  rb-quality)
-    EXPERT_TOPP="${EXPERT_TOPP-}"
-    PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
-    GM_FP8="${GM_FP8:-1}"
-    GM_FP8_V2="${GM_FP8_V2:-1}"
-    ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
-    X3LD_EPI="${X3LD_EPI:-1}"
-    COEF_LATE="${COEF_LATE:-0}"
-    ATTN_WRITE="${ATTN_WRITE:-1}"
-    ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-1}"
-    ROUTER_WIDE="${ROUTER_WIDE:-1}"
-    ROUTER_ROUND="${ROUTER_ROUND:-1}"
-    ROUTER_OWN="${ROUTER_OWN:-1}"
-    IX_WP_KERNEL="${IX_WP_KERNEL:-0}"
-    SEARCH_FIRST="${SEARCH_FIRST:-0}"
-    ENDING_FIRST="${ENDING_FIRST:-1}"
-    DS_HEAD2="${DS_HEAD2:-1}"
-    DS_HEAD2_MAX_ROWS="${DS_HEAD2_MAX_ROWS:-${TF_DSV41_DS_HEAD2_MAX_ROWS:-40}}"
-    ENC_CQSP64="${ENC_CQSP64:-${TF_DSV41_ENC_CQSP64:-2}}"
-    ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-4}}"
-    LIN2_ROT="${LIN2_ROT:-${TF_DSV41_LIN2_ROT:-1}}"
-    X3LD_COMPACT_TILES="${X3LD_COMPACT_TILES:-${TF_DSV41_X3LD_COMPACT_TILES:-1}}"
-    HYBRID_FULL_HISTORY="${HYBRID_FULL_HISTORY:-${TF_DSV41_HYBRID_FULL_HISTORY:-1}}"
-    GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-1}}"
-    PLAN_DRAW="${PLAN_DRAW:-1}"
-    ENGRAM_CPU="${ENGRAM_CPU:-auto}"
-    SHORT_JOIN="${SHORT_JOIN:-1}"
-    KV_SPLIT="${KV_SPLIT:-1}"
-    KV_MIRROR="${KV_MIRROR:-16384}"
-    POOL_TOKENS="${POOL_TOKENS:-4194304}"
-    SESSION_DISK="${SESSION_DISK:-0}"
-    SESSION_REWIND="${SESSION_REWIND:-0}"
-    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-128}"
-    PREFILL_SHARE="${PREFILL_SHARE:-0.50}"
-    BATCH_SHORT="${BATCH_SHORT:-2048}"
-    ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-3}}"
-    ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-5000}"
-    SERVE_DIP_GIB="${SERVE_DIP_GIB:-1.2}"
-    ROCE_CPU="${ROCE_CPU:-18}"
-    NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-8}"
-    export NCCL_MAX_NCHANNELS
-    ;;
-  balanced)
-    EXPERT_TOPP="${EXPERT_TOPP-0.90}"
+  turbo)
+    EXPERT_TOPP="${EXPERT_TOPP-0.85}"
     PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
     GM_FP8="${GM_FP8:-1}"
     GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-0}"
+    ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-1}}"
+    ENGRAM_OWN_PF="${ENGRAM_OWN_PF:-${TF_DSV41_ENGRAM_OWN_PF:-1}}"
+    ENC_CQSP64="${ENC_CQSP64:-${TF_DSV41_ENC_CQSP64:-2}}"
+    ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-0}}"
+    LIN2_ROT="${LIN2_ROT:-${TF_DSV41_LIN2_ROT:-1}}"
+    X3LD_COMPACT_TILES="${X3LD_COMPACT_TILES:-${TF_DSV41_X3LD_COMPACT_TILES:-1}}"
+    HYBRID_FULL_HISTORY="${HYBRID_FULL_HISTORY:-${TF_DSV41_HYBRID_FULL_HISTORY:-1}}"
+    GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-1}}"
+    PREFILL_EVEN_ROWS="${PREFILL_EVEN_ROWS:-${TF_DSV41_PREFILL_EVEN_ROWS:-2048}}"
+    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-8064}}"
+    PREFILL_SHARE="${PREFILL_SHARE:-${TF_DSV41_PREFILL_SHARE:-0.95}}"
     ;;
-  strict)
-    EXPERT_TOPP="${EXPERT_TOPP-}"
-    PF_DENSE_FP8="${PF_DENSE_FP8:-0}"
-    GM_FP8="${GM_FP8:-0}"
-    GM_FP8_V2="${GM_FP8_V2:-0}"
-    ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
-    ;;
-  sprint)
+  bench)
     EXPERT_TOPP="${EXPERT_TOPP-0.85}"
     PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
     GM_FP8="${GM_FP8:-1}"
@@ -305,26 +246,16 @@ case "$PROFILE" in
     export NCCL_MAX_NCHANNELS
     ;;
   *)
-    printf '[config.sh] ERROR: PROFILE must be turbo, quality, rb-quality, balanced, strict, or sprint (got: %s)\n' "$PROFILE" >&2
+    printf '[config.sh] ERROR: PROFILE must be quality, turbo, or bench (got: %s)\n' "$PROFILE" >&2
     exit 1
     ;;
 esac
 
-# v1.3.0 measured presets. Keep balanced and strict on their previous defaults.
+SESSION_MIN="${SESSION_MIN:-${TF_DSV41_SESSION_MIN:-512}}"
+ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-3}}"
+L2PF_ROWS="${L2PF_ROWS:-${TF_DSV41_L2PF_ROWS:-32}}"
 case "$PROFILE" in
-  quality|rb-quality|turbo|sprint)
-    SESSION_MIN="${SESSION_MIN:-${TF_DSV41_SESSION_MIN:-512}}"
-    ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-3}}"
-    L2PF_ROWS="${L2PF_ROWS:-${TF_DSV41_L2PF_ROWS:-32}}"
-    ;;
-  *)
-    SESSION_MIN="${SESSION_MIN:-${TF_DSV41_SESSION_MIN:-}}"
-    ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-0}}"
-    L2PF_ROWS="${L2PF_ROWS:-${TF_DSV41_L2PF_ROWS:-}}"
-    ;;
-esac
-case "$PROFILE" in
-  sprint)
+  bench)
     GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-48}}"
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-1}}"
     ;;
@@ -337,22 +268,13 @@ case "$PROFILE" in
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
     FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-1.4}"
     ;;
-  rb-quality)
-    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-48}}"
-    MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
-    FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-1.4}"
-    ;;
-  *)
-    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-16}}"
-    MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
-    ;;
 esac
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-1048576}"
 _POOL_TOKENS_DEFAULTED=0
-if (( ! _POOL_TOKENS_EXPLICIT )) && [[ "$PROFILE" != sprint ]]; then
+if (( ! _POOL_TOKENS_EXPLICIT )) && [[ "$PROFILE" != bench ]]; then
   _POOL_TOKENS_DEFAULTED=1
 fi
 POOL_TOKENS="${POOL_TOKENS:-4194304}"
@@ -817,18 +739,18 @@ wave_defaults() {
   local name alias eff_qk eff_tbl eff_issue eff_ced_draft eff_ced_dev default_ced_dev=0
   local -A defaults=()
   case "$PROFILE" in
-    quality|rb-quality)
+    quality)
       defaults[SHARED16_COMBINE]=1
       defaults[SHARED16_DUAL]="${SHARED16_COMBINE:-${TF_DSV41_SHARED16_COMBINE:-1}}"
       defaults[GM_FIXED]=1
       if [[ "$DS_HEAD2" == 1 && "$DS_HEAD2_MAX_ROWS" == 40 ]]; then
         defaults[DS_HEAD2_WIDE3]=1
       fi
-      if [[ "$PROFILE" == quality && "$ENGRAM_X8" == 1 ]]; then
+      if [[ "$ENGRAM_X8" == 1 ]]; then
         defaults[ENGRAM_X8_TP]=1
       fi
       ;;
-    turbo|sprint)
+    turbo|bench)
       defaults[GM_FIXED]=1
       [[ "$ENGRAM_X8" != 1 ]] || defaults[ENGRAM_X8_TP]=1
       ;;
@@ -869,7 +791,7 @@ wave_defaults() {
       defaults[X3LD_MIX8]="${X3LD_T8:-${TF_DSV41_X3LD_T8:-1}}"
     fi
   fi
-  if [[ "$PROFILE" != sprint ]] && wave_kv_ready; then defaults[KV_BULK_PREFIX]=1; fi
+  if [[ "$PROFILE" != bench ]] && wave_kv_ready; then defaults[KV_BULK_PREFIX]=1; fi
   for name in "${_WAVE_KNOBS[@]}"; do
     alias=TF_DSV41_$name
     printf -v "$name" '%s' "${!name:-${!alias:-${defaults[$name]:-0}}}"
@@ -895,7 +817,7 @@ wave_defaults
 
 v170_defaults() {
   local active=0
-  case "$PROFILE" in turbo|quality|rb-quality|sprint) active=1 ;; esac
+  case "$PROFILE" in quality|turbo|bench) active=1 ;; esac
   local pack12_def=off pack12_l2f_def=0 topk_def=0 choose_def=serial mhc_st_def=0
   local c1_tpl_def=0 gcopy_def=0 vcut_def=0 cchain_def=0 cdot_def=0
   local max_rows_ok=0
@@ -942,7 +864,7 @@ v170_defaults() {
     fi
     if [[ "$TP" == 2 && "$L2PF" == 1 ]]; then
       bus_pieces_def=4
-      if [[ "$PROFILE" == quality || "$PROFILE" == rb-quality ]]; then
+      if [[ "$PROFILE" == quality ]]; then
         if [[ -z "$_v170_o_mb" ]]; then _v170_o_mb=6; L2PF_O_MB=6; fi
         if [[ -z "$_v170_f_mb" ]]; then _v170_f_mb=10.75; L2PF_F_MB=10.75; fi
         if [[ -z "$_v170_pace_explicit" ]]; then L2PF_PACE_GBPS=200; fi
@@ -970,7 +892,7 @@ v170_defaults
 # and sprint C4 (-5.0%) gates showed host whole-row gather contention at C=4 despite C1 T=0.6 gains.
 v180_defaults() {
   local active=0
-  case "$PROFILE" in turbo|quality|rb-quality|sprint) active=1 ;; esac
+  case "$PROFILE" in quality|turbo|bench) active=1 ;; esac
   local fast_bpe_def=0 l39_def=0 ced_pfx_def=0 ced_lp_def=0 tko_def=0 hmem_def=0 ccomm_def=0 pfd_narrow_def=0
   local pf_search_def=0 pf_router_def=0
   if (( active )); then
@@ -982,8 +904,8 @@ v180_defaults() {
     pfd_narrow_def=1
     [[ "${CED_DEVICE:-0}" == 1 ]] && ced_pfx_def=1
   fi
-  # 0313: dual-rank prefill search & router split (+1.5% 32K, +1.6% 96K, +1.0% 131K, 21/21 SHAs on sprint KV_SPLIT=0)
-  if [[ "$PROFILE" == sprint && "${KV_SPLIT:-0}" == 0 ]]; then
+  # 0313: dual-rank prefill search & router split (+1.5% 32K, +1.6% 96K, +1.0% 131K, 21/21 SHAs on bench KV_SPLIT=0)
+  if [[ "$PROFILE" == bench && "${KV_SPLIT:-0}" == 0 ]]; then
     pf_search_def=all
     pf_router_def=1
   fi
@@ -1033,7 +955,7 @@ check_nonneg_int_range() {
 # floors down onto MEMGUARD_GIB, while preserving explicit overrides (including higher hard/workspace floors).
 resolve_runtime_floors() {
   local hard=2.0 ws default_ws=3.2
-  case "$PROFILE" in quality|rb-quality) default_ws=1.4 ;; esac
+  case "$PROFILE" in quality) default_ws=1.4 ;; esac
   if [[ "$FLOOR_HARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$FLOOR_HARD_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
     hard=$FLOOR_HARD_GIB
   fi
@@ -1176,7 +1098,7 @@ arc_trial_check() {
     def=0
     if [[ "$name" == COPY_REWRITE && "$COPY_DRAFTER" == 1 && "$LOOKUP" == 1 ]]; then
       def=4
-    elif [[ "$name" == PF_EXPERT_PAIR && "$PROFILE" == sprint && "$TP" == 2 && "$KV_SPLIT" == 0 && "$PF_16K" == 1 &&
+    elif [[ "$name" == PF_EXPERT_PAIR && "$PROFILE" == bench && "$TP" == 2 && "$KV_SPLIT" == 0 && "$PF_16K" == 1 &&
             "$ENC_CQSP64" == 2 && "$ENC_CQSP64_START" == 0 && "$PF_EXPERT_TOPP" == 0 &&
             "${PREFILL_MODE:-replay}" == replay && "${PF_TBO:-0}" == 0 && "$PF_OVERLAP" == 0 &&
             "$PF_OVERLAP_SITE" == 0 && "$PF_PHASE_PROFILE" == 0 && "$PF_ENGRAM_REUSE" == 0 &&
@@ -1214,14 +1136,14 @@ arc_trial_check() {
     [[ "$HYBRID_SPARK" == 1 ]] || die "COPY_HISTORY requires HYBRID_SPARK=1"
   fi
   if [[ "$PF_EXPERT_PAIR" != 0 ]]; then
-    [[ "$PROFILE" == sprint && "$TP" == 2 && "$KV_SPLIT" == 0 && "$PF_16K" == 1 &&
+    [[ "$PROFILE" == bench && "$TP" == 2 && "$KV_SPLIT" == 0 && "$PF_16K" == 1 &&
        "$ENC_CQSP64" == 2 && "$ENC_CQSP64_START" == 0 && "$PF_EXPERT_TOPP" == 0 &&
        "${PREFILL_MODE:-replay}" == replay && "${PF_TBO:-0}" == 0 && "$PF_OVERLAP" == 0 &&
        "$PF_OVERLAP_SITE" == 0 && "$PF_PHASE_PROFILE" == 0 && "$PF_ENGRAM_REUSE" == 0 &&
        "${GM_FIXED:-0}" == 0 && "${SHARED16_COMBINE:-0}" == 0 && "${PREFILL_ROWS:-16256}" == 16256 &&
        "$GM_V2" == 1 && "$GM_FP8" == 1 && "$GM_FP8_V2" == 1 && "$PF_DENSE_FP8" == 1 &&
        "$MHC_PF_SPLIT" == 1 && "$MHC_PF_FUSED" == 1 && "$ROUTER_OWN" == 1 && "$ATTN_PF_CUDA" == 1 ]] ||
-      die "PF_EXPERT_PAIR requires the unmodified Sprint TP2 16K replay path with profiling off"
+      die "PF_EXPERT_PAIR requires the unmodified bench TP2 16K replay path with profiling off"
   fi
 }
 

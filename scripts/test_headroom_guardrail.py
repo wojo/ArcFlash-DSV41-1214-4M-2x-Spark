@@ -48,7 +48,7 @@ def parse_kv(stdout):
 
 class HeadroomGuardrailTests(unittest.TestCase):
     def test_headless_with_attic_keeps_4m_untouched(self):
-        for profile in ("quality", "rb-quality", "turbo"):
+        for profile in ("quality", "turbo"):
             with self.subTest(profile=profile):
                 r = run_guardrail(1, 1, "117.3", {"PROFILE": profile})
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -58,7 +58,7 @@ class HeadroomGuardrailTests(unittest.TestCase):
                 self.assertNotIn("Auto-headroom guardrail", r.stderr)
 
     def test_headless_without_attic_caps_to_2m(self):
-        for profile in ("quality", "rb-quality", "turbo"):
+        for profile in ("quality", "turbo"):
             with self.subTest(profile=profile):
                 r = run_guardrail(1, 0, "115.4", {"PROFILE": profile})
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -103,10 +103,10 @@ class HeadroomGuardrailTests(unittest.TestCase):
         self.assertEqual(kv2["GRAPHS_MAX"], "48")
         self.assertEqual(kv2["VISION_IDLE_UNLOAD_S"], "60")
 
-    def test_sprint_and_disable_flag_untouched(self):
-        r_sprint = run_guardrail(0, 0, "109.0", {"PROFILE": "sprint"})
-        self.assertEqual(r_sprint.returncode, 0, r_sprint.stderr)
-        self.assertEqual(parse_kv(r_sprint.stdout)["POOL_TOKENS"], "1894400")
+    def test_bench_and_disable_flag_untouched(self):
+        r_bench = run_guardrail(0, 0, "109.0", {"PROFILE": "bench"})
+        self.assertEqual(r_bench.returncode, 0, r_bench.stderr)
+        self.assertEqual(parse_kv(r_bench.stdout)["POOL_TOKENS"], "1894400")
 
         r_off = run_guardrail(0, 0, "109.0", {"PROFILE": "quality", "AUTO_HEADROOM_GUARDRAIL": "0"})
         self.assertEqual(r_off.returncode, 0, r_off.stderr)

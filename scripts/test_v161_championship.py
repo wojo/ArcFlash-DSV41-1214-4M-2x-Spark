@@ -54,12 +54,10 @@ def _engine_env(env_extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 class ChampionshipProfilesTest(unittest.TestCase):
-    def test_four_profiles_matrix(self):
+    def test_split_profiles_matrix(self):
         cases = {
-            "turbo":    {"topp": "0.85", "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "0"},
-            "balanced": {"topp": "0.90", "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "0"},
-            "quality":  {"topp": None,   "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "4"},
-            "strict":   {"topp": None,   "pf_dense": "0", "gm_fp8": "0", "gm_v2": "0", "bypass": "4"},
+            "quality": {"topp": None,   "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "4"},
+            "turbo":   {"topp": "0.85", "pf_dense": "1", "gm_fp8": "1", "gm_v2": "1", "bypass": "0"},
         }
         for profile, want in cases.items():
             with self.subTest(profile=profile):
@@ -330,8 +328,8 @@ class ChampionshipProfilesTest(unittest.TestCase):
         self.assertEqual(no_split["TF_DSV41_KV_MIRROR"], "0")
         self.assertEqual(no_split["TF_DSV41_SHORT_JOIN"], "1")
 
-    def test_sprint_profile(self):
-        env = _engine_env({"PROFILE": "sprint"})
+    def test_bench_profile(self):
+        env = _engine_env({"PROFILE": "bench"})
         self.assertEqual(env["TF_DSV41_EXPERT_TOPP"], "0.85")
         self.assertEqual(env["TF_DSV41_PF_DENSE_FP8"], "1")
         self.assertEqual(env["TF_DSV41_GM_FP8"], "1")
@@ -352,7 +350,7 @@ class ChampionshipProfilesTest(unittest.TestCase):
         self.assertEqual(env["NCCL_MAX_NCHANNELS"], "8")
         self.assertEqual(env["TF_DSV41_DS_HEAD2"], "1")
         self.assertEqual(env["TF_DSV41_IX_WP_KERNEL"], "1")
-        p = _run_bash("source ./scripts/config.sh; echo \"$ADAPT_BYPASS\"", {"PROFILE": "sprint"})
+        p = _run_bash("source ./scripts/config.sh; echo \"$ADAPT_BYPASS\"", {"PROFILE": "bench"})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.strip(), "0")
 

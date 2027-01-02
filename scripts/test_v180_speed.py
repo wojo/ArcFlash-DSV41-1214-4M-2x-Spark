@@ -83,51 +83,14 @@ def run_env(extra_env, target="E"):
 
 
 class V180SpeedKnobTests(unittest.TestCase):
-    def test_strict_and_balanced_profiles(self):
-        for prof in ("strict", "balanced"):
+    def test_removed_profiles_rejected(self):
+        for prof in ("strict", "balanced", "rb-quality", "sprint"):
             r = run_env({"PROFILE": prof})
-            self.assertEqual(r.returncode, 0, f"{prof}: {r.stderr}")
-            lines = r.stdout.splitlines()
-            for key in (
-                "BLOCK_VERIFY",
-                "FIRST_VERIFY_ROWS",
-                "MAX_DRAFT_B6",
-                "MAX_DRAFT_B8",
-                "PF_YIELD_ACTIVE_ROWS",
-                "STREAM_GROUP",
-                "CED_REPLY_LOGPROBS",
-            ):
-                self.assertFalse([ln for ln in lines if f"TF_DSV41_{key}=" in ln], f"{prof}:{key}")
-
-        r = run_env({"PROFILE": "strict"})
-        lines = r.stdout.splitlines()
-        for key in V180_DSV41_FLAGS + V180_DSV41_VALS:
-            self.assertFalse([ln for ln in lines if f"TF_DSV41_{key}=" in ln], key)
-        for key in V180_TP_KEYS:
-            self.assertFalse([ln for ln in lines if f"TF_TP_{key}=" in ln], key)
-        self.assertFalse([ln for ln in lines if "TENSORFOLD_TOOL_NAME_ALIAS=" in ln])
-        off_cfg = {
-            "PROFILE": "strict",
-            **{
-                k: "0"
-                for k in V180_DSV41_FLAGS
-                + (
-                    "ENGRAM_IDLE_TRIM_S",
-                    "ROCE_WFE",
-                    "TOOL_NAME_ALIAS",
-                    "FIRST_VERIFY_ROWS",
-                    "MAX_DRAFT_B6",
-                    "MAX_DRAFT_B8",
-                    "PF_YIELD_ACTIVE_ROWS",
-                )
-            },
-        }
-        r_off = run_env(off_cfg)
-        self.assertEqual(r_off.returncode, 0, r_off.stderr)
-        self.assertEqual(r_off.stdout, r.stdout)
+            self.assertNotEqual(r.returncode, 0, prof)
+            self.assertIn("PROFILE must be quality, turbo, or bench", r.stderr)
 
     def test_profile_verified_defaults(self):
-        for prof in ("turbo", "quality", "rb-quality", "sprint"):
+        for prof in ("quality", "turbo", "bench"):
             r = run_env({"PROFILE": prof})
             self.assertEqual(r.returncode, 0, f"{prof}: {r.stderr}")
             lines = r.stdout.splitlines()
@@ -149,15 +112,15 @@ class V180SpeedKnobTests(unittest.TestCase):
             self.assertFalse([ln for ln in lines if "TF_TP_ROCE_WFE=" in ln])
             self.assertFalse([ln for ln in lines if "TENSORFOLD_TOOL_NAME_ALIAS=" in ln])
 
-        # sprint default vs sprint exact (EXPERT_TOPP="")
-        rs = run_env({"PROFILE": "sprint"})
+        # bench default vs bench exact (EXPERT_TOPP="")
+        rs = run_env({"PROFILE": "bench"})
         sl = rs.stdout.splitlines()
         self.assertIn("TF_DSV41_EXPERT_TOPP=0.85", sl)
         self.assertIn("TF_DSV41_PF_SEARCH_SPLIT=all", sl)
         self.assertIn("TF_DSV41_PF_ROUTER_SPLIT=1", sl)
         self.assertIn("TF_DSV41_GRAPHS_PRIME=1", sl)
 
-        rse = run_env({"PROFILE": "sprint", "EXPERT_TOPP": "", "CED_REPLY_LOGPROBS": "0"})
+        rse = run_env({"PROFILE": "bench", "EXPERT_TOPP": "", "CED_REPLY_LOGPROBS": "0"})
         self.assertEqual(rse.returncode, 0, rse.stderr)
         sel = rse.stdout.splitlines()
         self.assertFalse([ln for ln in sel if "TF_DSV41_EXPERT_TOPP=" in ln])
@@ -181,8 +144,8 @@ class V180SpeedKnobTests(unittest.TestCase):
             self.assertFalse([ln for ln in nl if f"TF_DSV41_{key}=" in ln], key)
 
     def test_opt_in_forwarding(self):
-        # Test on PROFILE=sprint where PF_YIELD_ACTIVE_ROWS=1024 prerequisites (KV_SPLIT=0, PF_16K=1, ENGRAM_X8=1, etc.) hold
-        cfg = {"PROFILE": "sprint", **{k: "1" for k in V180_DSV41_FLAGS}}
+        # Test on PROFILE=bench where PF_YIELD_ACTIVE_ROWS=1024 prerequisites (KV_SPLIT=0, PF_16K=1, ENGRAM_X8=1, etc.) hold
+        cfg = {"PROFILE": "bench", **{k: "1" for k in V180_DSV41_FLAGS}}
         cfg.update(
             {
                 "ENGRAM_IDLE_TRIM_S": "300",
@@ -217,14 +180,14 @@ class V180SpeedKnobTests(unittest.TestCase):
         self.assertIn("TF_DSV41_MAX_DRAFT_B8=2", lines)
         self.assertIn("TF_DSV41_PF_YIELD_ACTIVE_ROWS=1024", lines)
 
-        # Boundary step-16 values 1040 and 2048 pass on sprint
+        # Boundary step-16 values 1040 and 2048 pass on bench
         for val in ("1040", "2048"):
-            r_step = run_env({"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": val})
+            r_step = run_env({"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": val})
             self.assertEqual(r_step.returncode, 0, r_step.stderr)
             self.assertIn(f"TF_DSV41_PF_YIELD_ACTIVE_ROWS={val}", r_step.stdout.splitlines())
 
     def test_aot_env_unchanged(self):
-        for prof in ("turbo", "quality", "rb-quality", "sprint"):
+        for prof in ("quality", "turbo", "bench"):
             base = run_env({"PROFILE": prof}, target="AOT_ENV")
             cfg = {"PROFILE": prof, **{k: "1" for k in V180_DSV41_FLAGS}}
             cfg.update(
@@ -242,7 +205,7 @@ class V180SpeedKnobTests(unittest.TestCase):
                     "MAX_DRAFT_B8": "2",
                 }
             )
-            if prof == "sprint":
+            if prof == "bench":
                 cfg["PF_YIELD_ACTIVE_ROWS"] = "1024"
             opt = run_env(cfg, target="AOT_ENV")
             self.assertEqual(base.returncode, 0, f"{prof}: {base.stderr}")
@@ -255,13 +218,12 @@ class V180SpeedKnobTests(unittest.TestCase):
             ({"PROFILE": "turbo", "ENGRAM_ASYNC": "1", "ENGRAM_BULK": "16"}, "ENGRAM_BULK"),
             ({"PROFILE": "turbo", "CED_REPLY_LOGPROBS": "1", "CED_DEVICE": "0"}, "CED_DEVICE=1"),
             ({"PROFILE": "turbo", "CED_REPLY_LOGPROBS": "1", "CED_PREFIX": "0"}, "CED_PREFIX=1"),
-            ({"PROFILE": "strict", "CED_REPLY_LOGPROBS": "1"}, "CED_PREFIX=1"),
             ({"PROFILE": "turbo", "PF_YIELD_ACTIVE_ROWS": "1024"}, "KV_SPLIT=0"),
-            ({"PROFILE": "sprint", "PARALLEL": "1", "PF_YIELD_ACTIVE_ROWS": "1024"}, "PARALLEL>=2"),
-            ({"PROFILE": "sprint", "STREAM_GROUP": "1", "STREAM_RB": "2"}, "STREAM_RB=4"),
-            ({"PROFILE": "sprint", "STREAM_GROUP": "1", "ATTN_PF_CUDA": "0"}, "ATTN_PF_CUDA=1"),
-            ({"PROFILE": "sprint", "MAX_DRAFT_B8": "2", "TF_DSV41_LANE_ALLOC": "1"}, "LANE_ALLOC"),
-            ({"PROFILE": "sprint", "MAX_DRAFT_B6": "3", "EXTRA_TF_ENV": "TF_DSV41_LANE_ALLOC=1"}, "LANE_ALLOC"),
+            ({"PROFILE": "bench", "PARALLEL": "1", "PF_YIELD_ACTIVE_ROWS": "1024"}, "PARALLEL>=2"),
+            ({"PROFILE": "bench", "STREAM_GROUP": "1", "STREAM_RB": "2"}, "STREAM_RB=4"),
+            ({"PROFILE": "bench", "STREAM_GROUP": "1", "ATTN_PF_CUDA": "0"}, "ATTN_PF_CUDA=1"),
+            ({"PROFILE": "bench", "MAX_DRAFT_B8": "2", "TF_DSV41_LANE_ALLOC": "1"}, "LANE_ALLOC"),
+            ({"PROFILE": "bench", "MAX_DRAFT_B6": "3", "EXTRA_TF_ENV": "TF_DSV41_LANE_ALLOC=1"}, "LANE_ALLOC"),
             ({"PROFILE": "turbo", "ENGRAM_ASYNC": "1", "TF_DSV41_ENGRAM_URING": "0"}, "TF_DSV41_ENGRAM_URING=0"),
             ({"PROFILE": "turbo", "ENGRAM_ASYNC": "1", "EXTRA_TF_ENV": "TF_DSV41_ENGRAM_URING=0"}, "TF_DSV41_ENGRAM_URING=0"),
             ({"PROFILE": "turbo", "ENGRAM_ASYNC": "1", "EXTRA_TF_ENV": "TF_DSV41_ENGRAM_URING"}, "TF_DSV41_ENGRAM_URING"),
@@ -302,41 +264,41 @@ class V180SpeedKnobTests(unittest.TestCase):
             {"PROFILE": "turbo", "TOOL_NAME_ALIAS": "false"},
             {"PROFILE": "turbo", "TOOL_NAME_ALIAS": "2"},
             {"PROFILE": "turbo", "TOOL_NAME_ALIAS": "1", "TENSORFOLD_TOOL_NAME_ALIAS": "0"},
-            {"PROFILE": "sprint", "FIRST_VERIFY_ROWS": "3"},
-            {"PROFILE": "sprint", "FIRST_VERIFY_ROWS": ""},
-            {"PROFILE": "sprint", "FIRST_VERIFY_ROWS": "", "TF_DSV41_FIRST_VERIFY_ROWS": "2"},
-            {"PROFILE": "sprint", "FIRST_VERIFY_ROWS": "2", "TF_DSV41_FIRST_VERIFY_ROWS": ""},
-            {"PROFILE": "sprint", "FIRST_VERIFY_ROWS": "1", "TF_DSV41_FIRST_VERIFY_ROWS": "2"},
-            {"PROFILE": "sprint", "MAX_DRAFT_B6": "6"},
-            {"PROFILE": "sprint", "MAX_DRAFT_B6": "2", "TF_DSV41_MAX_DRAFT_B6": "3"},
-            {"PROFILE": "sprint", "MAX_DRAFT_B8": "6"},
-            {"PROFILE": "sprint", "MAX_DRAFT_B8": "2", "TF_DSV41_MAX_DRAFT_B8": "3"},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": ""},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": "512"},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": "1025"},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": "2064"},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": "01024"},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": "02000"},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": "18446744073709552640"},
-            {"PROFILE": "sprint", "PF_YIELD_ACTIVE_ROWS": "1024", "TF_DSV41_PF_YIELD_ACTIVE_ROWS": "1152"},
-            {"PROFILE": "sprint", "STREAM_GROUP": "2"},
-            {"PROFILE": "sprint", "STREAM_GROUP": "1", "TF_DSV41_STREAM_GROUP": "0"},
-            {"PROFILE": "sprint", "CED_REPLY_LOGPROBS": "2"},
-            {"PROFILE": "sprint", "CED_REPLY_LOGPROBS": "1", "TF_DSV41_CED_REPLY_LOGPROBS": "0"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_EXPERT_TOPP=0.85"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_PF_EXPERT_TOPP=0.85"},
+            {"PROFILE": "bench", "FIRST_VERIFY_ROWS": "3"},
+            {"PROFILE": "bench", "FIRST_VERIFY_ROWS": ""},
+            {"PROFILE": "bench", "FIRST_VERIFY_ROWS": "", "TF_DSV41_FIRST_VERIFY_ROWS": "2"},
+            {"PROFILE": "bench", "FIRST_VERIFY_ROWS": "2", "TF_DSV41_FIRST_VERIFY_ROWS": ""},
+            {"PROFILE": "bench", "FIRST_VERIFY_ROWS": "1", "TF_DSV41_FIRST_VERIFY_ROWS": "2"},
+            {"PROFILE": "bench", "MAX_DRAFT_B6": "6"},
+            {"PROFILE": "bench", "MAX_DRAFT_B6": "2", "TF_DSV41_MAX_DRAFT_B6": "3"},
+            {"PROFILE": "bench", "MAX_DRAFT_B8": "6"},
+            {"PROFILE": "bench", "MAX_DRAFT_B8": "2", "TF_DSV41_MAX_DRAFT_B8": "3"},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": ""},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": "512"},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": "1025"},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": "2064"},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": "01024"},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": "02000"},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": "18446744073709552640"},
+            {"PROFILE": "bench", "PF_YIELD_ACTIVE_ROWS": "1024", "TF_DSV41_PF_YIELD_ACTIVE_ROWS": "1152"},
+            {"PROFILE": "bench", "STREAM_GROUP": "2"},
+            {"PROFILE": "bench", "STREAM_GROUP": "1", "TF_DSV41_STREAM_GROUP": "0"},
+            {"PROFILE": "bench", "CED_REPLY_LOGPROBS": "2"},
+            {"PROFILE": "bench", "CED_REPLY_LOGPROBS": "1", "TF_DSV41_CED_REPLY_LOGPROBS": "0"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_EXPERT_TOPP=0.85"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_PF_EXPERT_TOPP=0.85"},
             {"PROFILE": "turbo", "EXTRA_TF_ENV": "TF_TP_ROCE_WFE=1"},
             {"PROFILE": "turbo", "EXTRA_TF_ENV": "TF_DSV41_ENGRAM_ASYNC=1"},
             {"PROFILE": "turbo", "EXTRA_TF_ENV": "TF_DSV41_FAST_BPE=1"},
             {"PROFILE": "turbo", "EXTRA_TF_ENV": "TF_DSV41_COPY_PREDICT=1"},
             {"PROFILE": "turbo", "EXTRA_TF_ENV": "TF_DSV41_PF_DENSE_NARROW=0"},
             {"PROFILE": "turbo", "EXTRA_TF_ENV": "TENSORFOLD_TOOL_NAME_ALIAS=1"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_FIRST_VERIFY_ROWS=1"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_MAX_DRAFT_B6=3"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_MAX_DRAFT_B8=2"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_PF_YIELD_ACTIVE_ROWS=1024"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_STREAM_GROUP=1"},
-            {"PROFILE": "sprint", "EXTRA_TF_ENV": "TF_DSV41_CED_REPLY_LOGPROBS=1"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_FIRST_VERIFY_ROWS=1"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_MAX_DRAFT_B6=3"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_MAX_DRAFT_B8=2"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_PF_YIELD_ACTIVE_ROWS=1024"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_STREAM_GROUP=1"},
+            {"PROFILE": "bench", "EXTRA_TF_ENV": "TF_DSV41_CED_REPLY_LOGPROBS=1"},
         ):
             with self.subTest(bad=bad):
                 r = run_env(bad)

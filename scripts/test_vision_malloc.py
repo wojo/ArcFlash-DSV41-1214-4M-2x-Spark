@@ -173,7 +173,7 @@ class VisionMalloc(unittest.TestCase):
                 settings = {raw+k: value for k in keys}
                 if value == "1":
                     settings[raw+"IDX_BLK8"] = "2"
-                p, calls = self.launch(PROFILE="rb-quality", VISION="0", PARALLEL="8", **settings)
+                p, calls = self.launch(PROFILE="quality", VISION="0", PARALLEL="8", **settings)
                 self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
                 self.assertEqual(len(calls), 2)
                 for cmd in calls:

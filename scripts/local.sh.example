@@ -1,11 +1,10 @@
 # Copy to scripts/local.sh (gitignored) and set WORKER / FABRIC_PEER for your 2x DGX Spark pair.
 # Launch with: ./start.sh --top-p 0.95
 #
-# Built-in presets (switch safely with `./scripts/switch.sh <turbo|quality|balanced|strict>`):
-#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, ADAPT_BYPASS=0
-#   PROFILE=quality           : EXPERT_TOPP="" (unpruned 6/6 routed experts), PF_DENSE_FP8=1, ADAPT_BYPASS=4
-#   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, ADAPT_BYPASS=0
-#   PROFILE=strict            : EXPERT_TOPP="" (unpruned 6/6 routed experts), PF_DENSE_FP8=0, ADAPT_BYPASS=4
+# Built-in presets (switch safely with `./scripts/switch.sh <quality|turbo|bench>`):
+#   PROFILE=quality  (default): EXPERT_TOPP="" (unpruned 6/6 routed experts), PF_DENSE_FP8=1, ADAPT_BYPASS=4, 4.0M KV_SPLIT=1 + SESSION_DISK=1
+#   PROFILE=turbo             : EXPERT_TOPP=0.85, PF_DENSE_FP8=1, ADAPT_BYPASS=0, 4.0M KV_SPLIT=1 + SESSION_DISK=1
+#   PROFILE=bench             : Benchmark max tilt (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0)
 #
 # All v1.1.0 ArcFlash defaults are already active in scripts/config.sh:
 #   PARALLEL=8, CONTEXT=1048576, POOL_TOKENS=4194304 (4.0M pure FP8 MLA KV), KV_SPLIT=1,
@@ -23,9 +22,9 @@
 WORKER=user@10.0.0.2
 FABRIC_PEER=10.0.0.2
 
-# Preset selector: turbo (default), quality, balanced, or strict
-# Tip: use `./scripts/switch.sh <turbo|quality|balanced|strict> [--derisked 0|1] [--no-restart]` to toggle safely.
-# PROFILE=quality
+# Preset selector: quality (default), turbo, or bench
+# Tip: use `./scripts/switch.sh <quality|turbo|bench> [--derisked 0|1] [--no-restart]` to toggle safely.
+# PROFILE=turbo
 
 # Supported weight sets (zero image rebuild; prepared slabs & sessions stay isolated per checkpoint):
 # 1) BeastLlama v1.0 (3.00 bpw MIT, 8-bit head/shared/dense, full k2=16 .lanes via 0180+0181+0191)
